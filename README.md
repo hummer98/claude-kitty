@@ -90,6 +90,7 @@ claude-kitty doctor                       # kitty のペインで。NG が無け
 
 `claude-kitty [session]` — kitty を CLAUDE_* 環境変数なしで起動し（Claude Code の中から起動すると、中の claude が子セッション扱いになり会話記録が残らなくなるのを避ける）。設定の `kitty.maximize` で最大化し、`kitty.desktop` で KDE Plasma の仮想デスクトップへ移す（どちらも既定はしない。[docs/config.md](docs/config.md#kittyclaude-kitty-kitty-の起動)）。既定の配置は `kitty/claude3.session`（左 1/4 + 右上下）。
 
+- `claude-kitty -h` / `--help`: 使い方を出す（kitty は起動しない）。ほかの `-` で始まる第 1 引数は使い方を出して終了コード 2。
 - `claude-kitty doctor [--json]`: 入っているもの・動くもの（kitty の版とリモート操作、`layout_state.pairs`、python3・node、コマンドのリンク、hook とそのツールが見つかるか、kitty.conf の watcher、systemd（macOS は launchd）、設定ファイル、KWin（macOS は `lsappinfo`）、Chrome）を 1 行ずつ調べ、足りなければ直し方を出す。読むだけ。NG があれば終了コード 1。
 - `kitty/example.session`: 統括 1 + 担当 5 の例（各ペインが `claude-wait` で待ってから resume する）。手元の版は `kitty/<名前>.session` に置けば git に入らない（`.gitignore`）。
 

@@ -166,6 +166,46 @@ class KittyLaunch(unittest.TestCase):
         _r, args = self.run_bare(XDG_CONFIG_HOME=str(self.root / "elsewhere"))
         self.assertEqual(os.path.realpath(args[-1]), str(ROOT / "kitty/claude3.session"))
 
+    def run_with_fake(self, args):
+        """偽の kitty を CLAUDE_KITTY_KITTY で差して起動する（呼ばれたかは kitty.args の有無で見る）。"""
+        return self.run_bare(args, drop_kitty=False, CLAUDE_KITTY_KITTY=str(self.fake / "kitty"))
+
+    def test_help_prints_usage_without_kitty(self):
+        # 2026-11-28: 「--help」をセッションファイルとして kitty に渡し、空の窓が開いた
+        for opt in ("--help", "-h"):
+            with self.subTest(opt=opt):
+                r, args = self.run_with_fake([opt])
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn("使い方: claude-kitty [セッションファイル]", r.stdout)
+                self.assertIn("doctor [--json]", r.stdout)
+                self.assertIn("--version", r.stdout)
+                self.assertIn("CLAUDE_KITTY_KITTY", r.stdout)
+                self.assertEqual(r.stderr, "")
+                self.assertIsNone(args)                                       # kitty は起動しない
+
+    def test_unknown_option_exits_2_without_kitty(self):
+        for opt in ("--hlep", "-x", "--session", "--version=1"):
+            with self.subTest(opt=opt):
+                r, args = self.run_with_fake([opt, "/x/my.session"])
+                self.assertEqual(r.returncode, 2)
+                self.assertIn(f"知らないオプション: {opt}", r.stderr)
+                self.assertIn("使い方:", r.stderr)
+                self.assertEqual(r.stdout, "")
+                self.assertIsNone(args)
+
+    def test_session_and_no_args_still_launch(self):
+        r, args = self.run_with_fake(["/x/my.session"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(args[-2:], ["--session", "/x/my.session"])
+        (self.log / "kitty.args").unlink()
+        r, args = self.run_with_fake([])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(os.path.realpath(args[-1]), str(ROOT / "kitty/claude3.session"))
+        (self.log / "kitty.args").unlink()
+        r, args = self.run_with_fake(["-"])                                   # 「-」は kitty の標準入力の指定なので通す
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(args[-2:], ["--session", "-"])
+
     def test_qdbus6_is_used_when_qdbus_is_missing(self):
         (self.fake / "qdbus").rename(self.fake / "qdbus6")
         r, args, calls = self.launch({"kitty": {"desktop": 2}})

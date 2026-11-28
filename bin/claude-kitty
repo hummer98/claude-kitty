@@ -26,6 +26,30 @@ if [ "${1:-}" = doctor ]; then  # 入っているもの・動くものを調べ�
 	shift
 	exec python3 "$here/../lib/doctor.py" "$@"
 fi
+usage() {
+	cat <<'EOF'
+使い方: claude-kitty [セッションファイル]   kitty を CLAUDE_* の環境変数なしで起動し、セッションファイルどおりにペインを開く
+          （省くと kitty の設定フォルダ（既定 ~/.config/kitty）の claude3.session、無ければリポジトリの kitty/claude3.session。
+          「-」で始まる名前のファイルは ./-foo.session のように渡す）
+        claude-kitty doctor [--json]   入っているもの・動くものを調べて直し方を出す（読むだけ）
+        claude-kitty --version         版を出す
+        claude-kitty -h | --help       この使い方を出す
+主な環境変数:
+  CLAUDE_KITTY_KITTY     使う kitty（既定は ~/.local/kitty.app、無ければ PATH の kitty、macOS の kitty.app）
+  CLAUDE_KITTY_CLASS     窓のクラス（既定 kitty-claude。Linux だけ）
+  CLAUDE_KITTY_START_AS  起動の形（既定は kitty.maximize が true なら maximized、そうでなければ normal）
+  CLAUDE_KITTY_UNSET     起動の前に消す環境変数を足す（空白区切りで、名前か FOO_* の形の接頭辞）
+  CLAUDE_KITTY_WAIT      macOS で起動の失敗を待つ秒数（既定 2）
+EOF
+}
+# 第 1 引数の「-」で始まるものは、セッションファイルの名前として kitty に渡さない。
+# 渡すと kitty が「--session --help」を受けて空のシェルの窓を開き、kitty が 2 つになって
+# claude-roster の自動保存が止まった（使い方を見たいだけの人に窓を開けていた）。
+# 「-」だけは kitty で標準入力から読む指定なので、今までどおり通す
+case "${1:-}" in
+-h|--help) usage; exit 0 ;;
+-?*) echo "claude-kitty: 知らないオプション: $1" >&2; usage >&2; exit 2 ;;
+esac
 os=${CLAUDE_KITTY_UNAME:-$(uname -s)}   # テストで偽の OS にするため
 session=${1:-${KITTY_CONFIG_DIRECTORY:-${XDG_CONFIG_HOME:-$HOME/.config}/kitty}/claude3.session}
 [ -n "${1:-}" ] || [ -e "$session" ] || session=$here/../kitty/claude3.session
