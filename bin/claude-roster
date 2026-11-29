@@ -859,13 +859,53 @@ def fork_prompt(args):
     return text
 
 
+def role_cwds(data, rost, by_pid, by_sid):
+    """[(役割, フォルダ)]: kitty のペイン（claude のいまのフォルダ、無ければペインのフォルダ）と名簿の役割。"""
+    out = []
+    for osw in data or []:
+        for t in osw.get("tabs", []):
+            for w in t.get("windows", []):
+                role = (w.get("user_vars") or {}).get("role")
+                if not role:
+                    continue
+                ps = R.pane_session(w, by_pid, by_sid)
+                out.append((role, (ps["session"] or {}).get("cwd") or ps["cwd"] or w.get("cwd")))
+    for role, e in ((rost or {}).get("sessions") or {}).items():
+        out.append((role, e.get("cwd")))
+    return out
+
+
+def real(p):
+    try:
+        return os.path.realpath(p)
+    except OSError:
+        return os.path.normpath(p)
+
+
+def wait_fork_session(sock, new, src_sid, timeout):
+    """開いた NEW のペインの claude の、元と違うセッション ID（見えなければ None）。0.5 秒おきに timeout 秒まで。"""
+    deadline = time.monotonic() + timeout
+    while True:
+        w = find_pane(ls(sock) or [], new)
+        if w:
+            sessions = live_sessions()
+            ps = R.pane_session(w, {s["pid"]: s for s in sessions}, {s.get("sessionId"): s for s in sessions})
+            sid = ps.get("session_id")
+            if sid and sid != src_sid and R.valid_sid(sid):
+                return sid
+        if time.monotonic() + 0.5 > deadline:
+            return None
+        time.sleep(0.5)
+
+
 def cmd_fork(args, view, conf):
     """元の役割の会話を、新しい役割のペインに分ける（claude --resume <ID> --fork-session）。元には何もしない。"""
     src, new = args.src, args.new
     prompt = fork_prompt(args)
     if not args.dry_run and not args.force and guarded_in_front(view["guard"]):
         die("保護する窓（view.guard）が前面にあるので開かない（--force で実行）", 2)
-    lock = roster_lock()  # 名簿に足し終わるまで、自動の保存に半端な名簿を書かせない
+    # 名簿に足し終わるまで、自動の保存に半端な名簿を書かせない。--dry-run は何も書かないので、待たず、.lock も作らない
+    lock = None if args.dry_run else roster_lock()
     rost = load_roster()
     sock, data = find_kitty(args.to, view["left"], (rost or {}).get("sessions", {}).keys())
     if sock is None:
@@ -892,15 +932,24 @@ def cmd_fork(args, view, conf):
     src_cwd = (entry or {}).get("cwd") or (sj or {}).get("cwd") or (pane or {}).get("cwd")
     cwd = args.cwd or (os.path.join(os.path.dirname(os.path.normpath(src_cwd)), new) if src_cwd else None)
     if not cwd:
-        die(f"{src} のフォルダが分からない（--cwd で指定する）")
+        die(f"{src} のフォルダが分からない（--cwd で指定する）", 3)
     cwd = os.path.abspath(os.path.expanduser(cwd))
     if R.has_control(cwd):
-        die(f"フォルダの名前に制御文字がある: {cwd!r}")
+        die(f"フォルダの名前に制御文字がある: {cwd!r}", 3)
+    why = R.fork_cwd_refusal(new, cwd, role_cwds(data, rost, by_pid, by_sid), norm=real)
+    if why:
+        die(why, 3)
     roster_model = (entry.get("model") if same else None) or (pane or {}).get("argv_model")
-    model = args.model or roster_model
+    model = args.model or roster_model  # 起動は --model か名簿
     src_settings = read_json_dict(os.path.join(src_cwd, ".claude", "settings.json")) if src_cwd else None
-    settings = R.fork_settings(src_settings, src, new, roster_model, str(Path.home()))
-    mem = os.path.expanduser(settings["autoMemoryDirectory"])
+    # 新しいフォルダの settings.json は、元のフォルダの settings のモデル（無ければ名簿）
+    settings = R.fork_settings(src_settings, src, new, (settings_model(src_cwd) if src_cwd else None) or roster_model,
+                               str(Path.home()))
+    sfile = os.path.join(cwd, ".claude", "settings.json")
+    present = os.path.exists(sfile)
+    mem, warn = R.fork_memory_plan(present, read_json_dict(sfile) if present else None,
+                                   os.path.expanduser(settings["autoMemoryDirectory"]),
+                                   (src_settings or {}).get("autoMemoryDirectory"), src)
     items = R.fork_items(cwd, mem, os.path.exists)
     config_dir = (entry or {}).get("config_dir") if same else None
     if not config_dir and (pane or {}).get("front_pid"):
@@ -912,12 +961,14 @@ def cmd_fork(args, view, conf):
     print(f"{new}: {src} の会話（{src_sid[:8]}）を分けて、{cwd} / モデル {model or '既定'} で開く（{src} はそのまま）")
     for name, p, what in items:
         print(f"  {name}: {p}（{what}）")
-    if dict((n, w) for n, _, w in items)["settings.json"] == "作る":
+    if not present:
         print("  settings.json の中身:")
         for line in json.dumps(settings, ensure_ascii=False, indent=2).splitlines():
             print("    " + line)
     else:
         print("  settings.json はすでにあるので上書きしない")
+    if warn:
+        print("  " + warn)
     shown = a
     if prompt is not None:
         lines = prompt.strip().splitlines()
@@ -943,10 +994,23 @@ def cmd_fork(args, view, conf):
         else:
             os.makedirs(p, exist_ok=True)
     kitten(sock, *a)
+    # 新しい ID が見えれば名簿に書く（見えなければ null のまま、次の save がペインから拾う）
+    try:
+        wait_s = float(ENV.get("CLAUDE_ROSTER_FORK_WAIT", "15"))
+    except ValueError:
+        wait_s = 15.0
+    new_sid = wait_fork_session(sock, new, src_sid, wait_s) if wait_s > 0 else None
+    if new_sid:
+        print(f"新しいセッション ID: {new_sid[:8]}")
+    else:
+        print(f"新しいセッション ID は {wait_s:.0f} 秒で見えなかった（次の claude-roster save で入る）")
     if rost is not None:
-        R.add_forked(rost, new, R.fork_entry(src, src_sid, new, cwd, model, config_dir, time.time()))
+        e = R.fork_entry(src, src_sid, new, cwd, model, config_dir, time.time())
+        if new_sid:
+            e["session_id"] = new_sid
+        R.add_forked(rost, new, e)
         write_roster(rost, conf["generations"])
-        print(f"開いた: {new}（名簿に足した。新しいセッション ID は次の claude-roster save で入る）")
+        print(f"開いた: {new}（名簿に足した）")
     else:
         print(f"開いた: {new}（名簿が無いので、claude-roster save で載せる）")
     print(f"（-n {new} が分岐で効かなければ、{new} のペインで /rename {new} と打つ）")

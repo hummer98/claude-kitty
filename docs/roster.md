@@ -173,31 +173,40 @@ standby に足して `claude-view rows` で前に出す、kitty が無ければ 
    SRC の claude が動いていれば idle のときだけ（restart と同じ判定: `~/.claude/sessions` の `status` が `idle`、`claude-state get` が
    空・idle・done）。ターンの途中で分けると、NEW がやりかけのターンを持って始まるため。SRC が動いていない（寝ている・ペインが無い・
    シェルに戻った）なら名簿の ID で分ける。その ID がどこかで開かれていれば断る。claude-wait が待っているだけのペインも断る。
+   NEW のフォルダが、名簿か kitty にいるほかの役割（SRC を含む）のフォルダと同じときも断る（2 人が同じメモリと同じ会話記録の
+   置き場に書くため。パスは realpath でそろえる）。フォルダが分からない・名前に制御文字があるときも exit 3。
 2. 保護する窓（`view.guard`）が前面にあるときは開かない（restore・wake と同じ。`--force` で実行、exit 2）。restart・sleep と違って
    止めるものが無いので、保護するプロセスが背面で動いているだけなら開く。
 3. NEW のフォルダ（既定は SRC のフォルダの親/NEW、`--cwd` で指定）を作る。**すでにあるものは上書きせず、足りないものだけ作る**
    （フォルダと CLAUDE.md を先に用意しておいてよい）。`.claude/settings.json` が無ければ作る:
-   - `model`: SRC のフォルダの `.claude/settings.json` の `model`、無ければ名簿の SRC のモデル
+   - `model`: SRC のフォルダの settings の値（`settings.local.json`、無ければ `settings.json`。保存と同じ読み方）、無ければ名簿の SRC のモデル。
+     **settings.json は元のフォルダの値、起動（`--model`）は `--model` か名簿**で、2 つは違うことがある
    - `autoMemoryDirectory`: SRC の値の最後から 2 番目の要素が SRC の名前ならそこを NEW に替えたもの
      （`~/.claude/projects/mod-keeper/memory` → `~/.claude/projects/bhp/memory`）。そうでなければ（共有のメモリなど）
      `~/.claude/projects/<NEW>/memory`。そのフォルダも作る（中身は写さない）
    - `permissions.additionalDirectories`: SRC から写す。ほかの項目は写さない
    - CLAUDE.md は作らない
+   - settings.json がすでにあれば、メモリのフォルダはその中身の `autoMemoryDirectory` で決める（無いものだけ作る）。欄が無い・
+     読めないなら「作らない」と出し、SRC から計算した場所も作らない。その置き場が SRC のものと同じなら注意を出す（断らない）
 4. `kitten @ launch --keep-focus` で standby タブ（無ければ作る）に NEW のペインを足す（`--var role=NEW --cwd <フォルダ>`）。
    ペインでは `bash -lic 'claude --resume <SRC の ID> --fork-session -n NEW --model M [<最初の文>]; exec bash -l'` を開く。
    claude-wait は通さない（claude-wait は引数の ID が終わるまで待つが、SRC は動いたままでよいので）。claude が終わればシェルに戻る。
    モデルは `--model` > 名簿の SRC のモデル（名簿の ID がいまの ID と同じとき）> SRC の起動の `--model`。SRC の `config_dir` があれば
    `CLAUDE_CONFIG_DIR` を付ける。設定の `roster.claude` が NEW のフォルダに当たれば、`claude` の代わりにそのコマンド。
-5. 名簿に NEW を足す（standby のタブ、`session_id` は無し、`forked_from: {"role", "session_id", "at"}`）。新しい ID は起動のあとで
+5. 開いたあと、最大 15 秒（0.5 秒おき）だけ NEW のペインの claude の sessions の JSON を待ち、SRC と違う ID が見えたら名簿に書く。
+   見えなければ「見えなかった」と出して `session_id` は無しのまま続ける。
+   名簿に NEW を足す（standby のタブ、`forked_from: {"role", "session_id", "at"}`）。新しい ID は起動のあとで
    分かるので、次の `save`（5 分ごとの自動の保存）がペインから拾う。`forked_from` は同じ会話のあいだ引き継ぐ（/clear で落ちる）。
    分けた側の claude のコマンド行には SRC の ID が `--resume` で残るが、`--fork-session` があれば SRC の ID を開いているとは数えない
-   （SRC の wake・restore を断らず、NEW に SRC の ID を記録しない）。
+   （SRC の wake・restore を断らず、NEW に SRC の ID を記録しない）。分けた直後の JSON がまだ SRC の ID を持っていても、
+   そのペインの ID とは見なさない（`--fork-session` のコマンド行と、名簿の `forked_from.session_id` の両方で外す。
+   重なりで SRC の ID が消えていれば戻す）。
 
 最初の 1 通: `--prompt TEXT`（短い文）か `--prompt-file FILE`。片方だけ。claude の位置引数（対話のまま最初の文になる）で渡す。
 文は shlex で 1 語にして埋め込むので、引用符・改行・`$`・バッククォートはそのまま届く。ファイルが無い・空（空白だけ）・NUL を含む・
-`-` で始まる（claude がオプションと読む）文は断る（exit 1）。
+`-` で始まる（claude がオプションと読む）・64 KiB（UTF-8 のバイト）を超える文は断る（exit 1）。
 
-`--dry-run` は何も作らず開かず、項目ごとに「すでにある／作る／作らない」、作る settings.json の中身、打つ命令を出す。
+`--dry-run` は何も作らず開かず（名簿のロックも待たず、名簿の置き場も作らない）、項目ごとに「すでにある／作る／作らない」、作る settings.json の中身、打つ命令を出す。
 最初の文は頭の 1 行（60 字まで）と長さ・行数だけ出し、命令の中では `<最初の文>` に置き換える。
 
 NEW は claude-wait から開いていないので、そのままでは `restart` できない（断る）。一度 `sleep` して `wake` すれば claude-wait で開き直す。

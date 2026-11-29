@@ -106,7 +106,9 @@ def parse_argv(argv):
             j += 1
     if out["session_id"] is not None and not valid_sid(out["session_id"]):
         out["session_id"] = None
+    out["fork_of"] = None
     if "--fork-session" in argv[i + 1:]:
+        out["fork_of"] = out["session_id"]  # 分けた元の ID（このプロセスの ID ではない）
         # --resume <元の ID> --fork-session は新しい ID で始まる。元の ID を持っていると見なすと、元の役割を
         # 「どこかで開いている」と取り違えて wake・restore を断り、名簿にも元の ID を記録してしまう
         out["session_id"] = None
@@ -198,6 +200,10 @@ def pane_session(win, sessions_by_pid, sessions_by_sid):
         if js is None and info["session_id"]:
             js = sessions_by_sid.get(info["session_id"])
         sid = (js or {}).get("sessionId") or info["session_id"]
+        if info.get("fork_of") and sid == info["fork_of"]:
+            # 分けた直後、sessions/<pid>.json がまだ元の ID を持っていることがある。元の ID をこのペインの ID と
+            # 見なすと、名簿で元の役割と ID が重なり、dedupe で元の役割の ID が消えうる
+            sid, js = None, None
         out.update(state="running", session_id=sid if valid_sid(sid) else None, session=js,
                    pid=(js or {}).get("pid") or p.get("pid"))
         return out
@@ -302,6 +308,7 @@ def carry_over(new, old, now, keep_seconds, drop_absent=False):
         return new
     out = dict(new)
     sess = {k: dict(v) for k, v in new["sessions"].items()}
+    _drop_fork_source_ids(sess, old["sessions"])
     held = {e.get("session_id") for e in sess.values() if e.get("session_id")}
     for role, e in sess.items():
         prev = old["sessions"].get(role)
@@ -348,6 +355,27 @@ def carry_over(new, old, now, keep_seconds, drop_absent=False):
     out["sessions"], out["tabs"] = sess, tabs
     dedupe_ids(sess)
     return out
+
+
+def _drop_fork_source_ids(sess, old_sessions):
+    """fork で足した役割（前の名簿に forked_from）が、分けた元の ID を持っていたら外す（sess は書き換える）。
+
+    分けた直後の sessions/<pid>.json は元の ID を持っていることがある（pane_session はコマンド行の --fork-session で
+    外すが、コマンド行が読めないときのため）。build_roster の dedupe が元の役割の ID を消していたら（dup_of）戻す。
+    """
+    for role, e in sess.items():
+        ff = (old_sessions.get(role) or {}).get("forked_from")
+        if not isinstance(ff, dict) or not ff.get("session_id") or ff.get("role") == role:
+            continue
+        sid = ff["session_id"]
+        if e.get("session_id") != sid:
+            continue
+        e["session_id"] = None
+        for r2, e2 in sess.items():
+            if (r2 != role and e2.get("dup_of") == role and not e2.get("session_id")
+                    and (old_sessions.get(r2) or {}).get("session_id") == sid):
+                e2["session_id"] = sid
+                e2.pop("dup_of", None)
 
 
 def _side_tab(tabs, title, create=False):
@@ -757,17 +785,16 @@ def fork_memory_dir(src_value, src, new, home):
     return os.path.join(home, ".claude", "projects", new, "memory")
 
 
-def fork_settings(src_settings, src, new, roster_model, home):
+def fork_settings(src_settings, src, new, model, home):
     """新しい役割のフォルダの .claude/settings.json の中身（dict）。
 
-    model は元のフォルダの settings.json、無ければ名簿のモデル（どちらも無ければ書かない）。
+    model: 元のフォルダの settings のモデル（settings_model）、無ければ名簿のモデル。呼ぶ側で決める（無ければ書かない）。
     permissions.additionalDirectories は元を写す（元に無ければ書かない）。ほかの項目は写さない。
     """
     s = src_settings if isinstance(src_settings, dict) else {}
     out = {}
-    m = s.get("model") if isinstance(s.get("model"), str) and s.get("model") else roster_model
-    if m:
-        out["model"] = m
+    if model:
+        out["model"] = model
     out["autoMemoryDirectory"] = fork_memory_dir(s.get("autoMemoryDirectory"), src, new, home)
     dirs = (s.get("permissions") or {}).get("additionalDirectories") if isinstance(s.get("permissions"), dict) else None
     if isinstance(dirs, list) and dirs:
@@ -775,21 +802,63 @@ def fork_settings(src_settings, src, new, roster_model, home):
     return out
 
 
+def fork_memory_plan(settings_present, existing, computed, src_value, src, expand=os.path.expanduser):
+    """作る・見せるメモリの置き場と、注意の文。(パス か None, 注意 か None)。
+
+    settings_present: 新しいフォルダに settings.json がすでにあるか。あれば上書きしないので、効くのはその中身の
+    autoMemoryDirectory（existing。読めなければ None）。欄が無い・読めないなら None（元から計算した場所は作らない）。
+    その置き場が元（src_value）と同じなら注意を返す（断らない。先に用意した人の意図かもしれないので）。
+    """
+    if not settings_present:
+        return computed, None
+    v = existing.get("autoMemoryDirectory") if isinstance(existing, dict) else None
+    if not isinstance(v, str) or not v:
+        return None, None
+    mem = expand(v)
+    warn = None
+    if isinstance(src_value, str) and src_value and os.path.normpath(expand(src_value)) == os.path.normpath(mem):
+        warn = (f"注意: すでにある settings.json の autoMemoryDirectory（{v}）が {src} と同じ。"
+                "2 人が同じメモリに書く（直すなら、開く前にその settings.json を直す）")
+    return mem, warn
+
+
+def fork_cwd_refusal(new, cwd, others, norm=os.path.normpath):
+    """新しいフォルダが、ほかの役割（名簿か kitty にいる。元も含む）のフォルダと同じなら理由。
+
+    others: [(役割, フォルダ)]。同じフォルダだと、2 人が同じメモリ（フォルダの settings）と同じ会話記録の置き場に書く。
+    norm: パスをそろえる関数（呼ぶ側は realpath を渡す。/home と /var/home のような別名をそろえるため）。
+    """
+    me = norm(cwd)
+    for role, other in others:
+        if role != new and isinstance(other, str) and other and norm(other) == me:
+            return (f"{new} のフォルダ {cwd} は {role} のフォルダと同じ（2 人が同じメモリと会話記録の置き場に書くので分けない。"
+                    "--cwd で別のフォルダを指定する）")
+    return None
+
+
 def fork_items(cwd, memory_dir, exists):
     """作るもの・あるものの一覧 [(名前, パス, "作る"|"すでにある"|"作らない")]。exists(path) → bool。
 
     すでにあるものは上書きしない（フォルダや CLAUDE.md を先に用意しておけるように）。CLAUDE.md は作らない。
+    memory_dir が None（すでにある settings.json に autoMemoryDirectory が無い・読めない）なら、メモリのフォルダは作らない。
     """
     items = [("フォルダ", cwd), ("設定のフォルダ", os.path.join(cwd, ".claude")),
-             ("settings.json", os.path.join(cwd, ".claude", "settings.json")), ("メモリのフォルダ", memory_dir)]
+             ("settings.json", os.path.join(cwd, ".claude", "settings.json"))]
     out = [(name, p, "すでにある" if exists(p) else "作る") for name, p in items]
+    if memory_dir is None:
+        out.append(("メモリのフォルダ", "（すでにある settings.json に autoMemoryDirectory が無いか読めない）", "作らない"))
+    else:
+        out.append(("メモリのフォルダ", memory_dir, "すでにある" if exists(memory_dir) else "作る"))
     md = os.path.join(cwd, "CLAUDE.md")
     out.append(("CLAUDE.md", md, "すでにある" if exists(md) else "作らない"))
     return out
 
 
+PROMPT_MAX_BYTES = 64 * 1024  # 最初の文の上限（UTF-8）。コマンド行に載るので、kitty と exec の引数の上限より十分小さく
+
+
 def fork_prompt_refusal(text):
-    """最初の 1 通に使えないなら理由。空・NUL を含む・- で始まる（claude がオプションと読む）ものは断る。"""
+    """最初の 1 通に使えないなら理由。空・NUL を含む・- で始まる（claude がオプションと読む）・長すぎるものは断る。"""
     if text is None:
         return None
     if not text.strip():
@@ -798,6 +867,9 @@ def fork_prompt_refusal(text):
         return "最初の文に NUL がある"
     if text.lstrip().startswith("-"):
         return "最初の文が - で始まる（claude がオプションと読むので、前に何か書く）"
+    n = len(text.encode("utf-8", "surrogatepass"))
+    if n > PROMPT_MAX_BYTES:
+        return f"最初の文が長すぎる（{n} バイト。上限 {PROMPT_MAX_BYTES} バイト）"
     return None
 
 
