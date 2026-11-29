@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+### 追加
+
+- `claude-guard`: `commands` の `{"program"}` の `block` の `unless_any` に「フラグ 値」の形（`"--check 0"`。長いオプションだけ）を書けるようにした。そのフラグの最後の 1 つが `--check 0`（2 語）か `--check=0` なら通す。argparse は `fit --check 0` と `fit --check=0` を同じに読むのに、`unless_any` の照合が 1 語ずつの完全一致だったため、手引きの綴りの `fit --check 0`（読むだけの形）がゲーム中に止まっていた。値は完全一致で、`--check 5`・`--check 00`・`--check 0x`・値なしの `--check`・省略形の `--che 0`・`--check 0 --check 5`（後のものが勝つ）・`--` より後ろには当てない。`if_any` / `but_if_any` に書くと「問題:」に出し、値を見ずにフラグだけで当てる（止める範囲を狭めない）。`allow_commands` に書くとその項目を使わない。空白なしの項目の意味は変わらない（[docs/guard-hook.md](docs/guard-hook.md)）。
+
 ### 修正
 
 - `claude-kitty`: `--help` をセッションファイルの名前として kitty に渡し（`--session --help`）、空のシェルの窓を開いていた。kitty が 2 つになり、claude-roster の自動保存が「対象の kitty が無い」で止まった。`-h` / `--help` は使い方を出して終了コード 0、ほかの `-` で始まる第 1 引数は使い方を stderr に出して 2 で終わり、どちらも kitty を起動しない（`-` だけは kitty の標準入力の指定なので今までどおり渡す）。

@@ -640,6 +640,86 @@ class Commands(Base):
         _, problems = gh.load_guard_config(self.env)
         self.assertEqual(problems, [])
 
+    def test_unless_any_flag_value(self):
+        # "--check 0"（フラグと値の 2 語）は `--check 0` と `--check=0` の両方を通す（argparse は同じに読む）
+        problems = self.road_config({"sub": "fit", "unless_any": ["--check 0"]})
+        self.assertEqual(problems, [])
+        for c in ("gamectl fit --check 0", "gamectl fit --check=0", "gamectl fit 3 --check 0 --x",
+                  "gamectl.py --owner me fit --check 0", "gamectl fit --check 5 --check 0",
+                  "gamectl fit --check 0 --", "gamectl fit --check 0 -- --check 5"):
+            self.assertIsNone(self.bash(c), c)
+        for c in ("gamectl fit", "gamectl fit --check 5", "gamectl fit --check 00", "gamectl fit --check",
+                  "gamectl fit --check 0x", "gamectl fit --check=00", "gamectl fit --che 0", "gamectl fit --che=0",
+                  "gamectl fit --other 0", "gamectl fit --check --other 0", "gamectl fit 0 --check",
+                  "gamectl fit --check 0 --check 5",      # argparse は後のものが勝つ
+                  "gamectl fit --check 0 --che 5",        # 省略形も後の 1 つに数える
+                  "gamectl fit --check=0 --check=1",
+                  "gamectl fit -- --check 0",             # "--" より後ろは位置引数
+                  "gamectl --check=0 fit"):               # サブコマンドより前は見ない
+            self.assertIsNotNone(self.bash(c), c)
+
+    def test_unless_any_flag_value_with_but_if_any(self):
+        problems = self.road_config({"sub": "fit", "unless_any": ["--check 0", "--dry-run"],
+                                     "but_if_any": ["--engine-check"]})
+        self.assertEqual(problems, [])
+        for c in ("gamectl fit --check 0", "gamectl fit --dry-run", "gamectl fit --check=0 --dry-run"):
+            self.assertIsNone(self.bash(c), c)
+        for c in ("gamectl fit --check 0 --engine-check", "gamectl fit --check=0 --eng", "gamectl fit --check 1"):
+            self.assertIsNotNone(self.bash(c), c)
+
+    def test_unless_any_equals_only_unchanged(self):
+        # 今までの `--check=0` だけの項目は今までどおり（空白の綴りは通さない）
+        problems = self.road_config({"sub": "fit", "unless_any": ["--check=0"]})
+        self.assertEqual(problems, [])
+        self.assertIsNone(self.bash("gamectl fit --check=0"))
+        self.assertIsNotNone(self.bash("gamectl fit --check 0"))
+        self.assertIsNotNone(self.bash("gamectl fit --check=5"))
+
+    def test_flag_value_config_problems(self):
+        # unless_any の読めない形はそのフラグだけ捨てる（止める側）
+        for bad in ("--check 0 1", "check 0", "--check=1 0", "--check  0", "--check\t0", " ", "\t",
+                    "-c 0", "- 0", "-- 0", "--check --x"):
+            problems = self.road_config({"sub": "fit", "unless_any": [bad, "--dry-run"]})
+            self.assertTrue(any("block[0] の unless_any" in p and "フラグ 値" in p for p in problems), (bad, problems))
+            self.assertIsNotNone(self.bash("gamectl fit --check 0"), bad)
+            self.assertIsNone(self.bash("gamectl fit --dry-run"), bad)
+        # unless_any が読めない形だけなら空になり、but_if_any の誤りも知らせて止める側で使う
+        problems = self.road_config({"sub": "fit", "unless_any": ["-c 0"], "but_if_any": ["--engine-check"]})
+        self.assertTrue(any("but_if_any は unless_any と一緒に" in p for p in problems), problems)
+        self.assertIsNotNone(self.bash("gamectl fit -c 0"))
+        # 空白だけの if_any / but_if_any は落ちずに知らせる（hook が例外で全部通さないように）
+        for key in ("if_any", "but_if_any"):
+            entry = {"sub": "fit", key: [" ", "\t"]}
+            if key == "but_if_any":
+                entry["unless_any"] = ["--dry-run"]
+            problems = self.road_config(entry)
+            self.assertTrue(any(f"{key} の ' ' はフラグの形でない" in p for p in problems), problems)
+            self.assertIsNone(self.bash("gamectl fit --dry-run"), key)
+        # if_any / but_if_any の値つきの形は知らせて、値を見ずにフラグだけで当てる（止める範囲を狭めない）
+        problems = self.road_config({"sub": "fit", "if_any": ["--mode write"]})
+        self.assertTrue(any("if_any の '--mode write'" in p for p in problems), problems)
+        for c in ("gamectl fit --mode write", "gamectl fit --mode read", "gamectl fit --mo=x"):
+            self.assertIsNotNone(self.bash(c), c)
+        self.assertIsNone(self.bash("gamectl fit"))
+        problems = self.road_config({"sub": "fit", "unless_any": ["--dry-run"], "but_if_any": ["--engine-check 1"]})
+        self.assertTrue(any("but_if_any の '--engine-check 1'" in p for p in problems), problems)
+        for c in ("gamectl fit --dry-run --engine-check 1", "gamectl fit --dry-run --engine-check 0",
+                  "gamectl fit --dry-run --eng"):
+            self.assertIsNotNone(self.bash(c), c)
+        self.assertIsNone(self.bash("gamectl fit --dry-run"))
+        # allow_commands（通す側）では空白を含む項目ごと使わない
+        g = self.default_guards()
+        g["app-running"]["allow_commands"] = [{"program": "^svcctl$", "block": [
+            {"sub": "deploy", "if_any": ["--dry-run 1"]}, {"sub": "scale", "unless_any": ["--check 0"]}, "backup"]}]
+        self.write_config(g)
+        _, problems = gh.load_guard_config(self.env)
+        self.assertTrue(any("allow_commands[0].block[0]" in p and "allow_commands では使えない" in p
+                            for p in problems), problems)
+        self.assertTrue(any("allow_commands[0].block[1]" in p for p in problems), problems)
+        for c in ("svcctl deploy --dry-run 1", "svcctl deploy --dry-run", "svcctl scale 2", "svcctl scale --check 0"):
+            self.assertIsNotNone(self.bash(c), c)
+        self.assertIsNone(self.bash("svcctl backup s1"))      # 同じ項目のほかの block は今までどおり
+
     def test_env_prefix_allow(self):
         self.assertIsNone(self.bash("CLAUDE_GUARD_ALLOW=app-running svcctl.py deploy s1"))
         self.assertIsNone(self.bash("CLAUDE_GUARD_ALLOW=all svcctl.py deploy s1"))

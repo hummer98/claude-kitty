@@ -152,6 +152,53 @@ def _strings(value):
     return None
 
 
+def _spaced(flag):
+    return any(c.isspace() for c in flag)
+
+
+def _flag_values(if_any, unless_any, but_if_any, where, problems, blocking):
+    """block の項目の、空白を含むフラグ（"--check 0" = フラグとその直後の 1 語の値）を読む。
+
+    値つきの形を認めるのは commands（blocking）の unless_any だけで、("--check", "0") の組にする。
+    argparse は `--check 0` と `--check=0` を同じに読むので、空白で 2 語に分けた綴りも読むだけの形として通すため。
+    どこでも止める側に倒す: commands の unless_any の読めない形は、その 1 つを捨てる（通さない）。
+    commands の if_any / but_if_any は値で絞ると止める範囲が狭まるので、値を無視してフラグだけで当てる。
+    allow_commands（通す側）は if_any と but_if_any が通すものを広げ、unless_any の値の形も通すものを広げるので、
+    空白を含む項目があればその項目ごと使わない（例外として通さない）。返すのは (if_any, unless_any, but_if_any) か None。"""
+    if not blocking:
+        problems.append(f"{where} の空白を含むフラグは commands の unless_any にだけ書ける（allow_commands では使えない）。"
+                        "この項目は使わない")
+        return None
+    out = []
+    for name, flags in (("if_any", if_any), ("unless_any", unless_any), ("but_if_any", but_if_any)):
+        kept = []
+        for f in flags:
+            if not _spaced(f):
+                kept.append(f)
+                continue
+            parts = f.split()
+            # 長いオプション（--x）だけ: 短いオプションは -c5・-xc5 の形でも値を変えられ、最後の 1 つを数えきれないため。
+            # 値が - で始まるものは別のフラグと見分けられないので認めない
+            ok = (len(parts) == 2 and " ".join(parts) == f and has_flag_prefix(parts[0]) and "=" not in parts[0]
+                  and not parts[1].startswith("-"))
+            if name == "unless_any":
+                if ok:
+                    kept.append((parts[0], parts[1]))
+                else:
+                    problems.append(f"{where} の unless_any の {f!r} は「--フラグ 値」（空白 1 つで 2 語）の形でない。"
+                                    "このフラグは使わない")
+            elif parts and parts[0].startswith("-"):
+                problems.append(f"{where} の {name} の {f!r}: 値つきの形は unless_any にだけ書ける。"
+                                f"{name} では値を見ずにフラグ {parts[0]!r} だけで当てる")
+                kept.append(parts[0])
+            else:
+                # 空白だけ・フラグで始まらない語は、今までどおりその文字列のまま照らす（変えない）
+                problems.append(f"{where} の {name} の {f!r} はフラグの形でない")
+                kept.append(f)
+        out.append(kept)
+    return tuple(out)
+
+
 def _allow_owner(v, where, problems):
     """{"program"} の項目の allow_owner を読む。誤りがあれば None（例外にしない = 今までどおり止める）。"""
     if not isinstance(v, dict):
@@ -227,6 +274,12 @@ def _compile_entry(e, where, problems, owner_ok=False):
                 if if_any is None or unless_any is None or but_if_any is None:
                     problems.append(f"{where}.block[{i}] の if_any / unless_any / but_if_any は文字列のリスト")
                     continue
+                if any(_spaced(f) for f in if_any + unless_any + but_if_any):
+                    # owner_ok は commands の項目のときだけ真（_entries の呼び出し）なので、止める側かどうかにも使う
+                    pair = _flag_values(if_any, unless_any, but_if_any, f"{where}.block[{i}]", problems, owner_ok)
+                    if pair is None:
+                        continue
+                    if_any, unless_any, but_if_any = pair
                 if but_if_any and not unless_any:
                     # but_if_any は unless_any で通すものの例外。unless_any が無いと意味が無いので書き誤りとして知らせる。
                     # 項目は捨てずに残す（止める側に倒す: but_if_any で止めたかったものを素通りさせない）
@@ -1028,7 +1081,25 @@ def match_entry(entry, words, abbrev=True):
     if_any, unless_any, but_if_any = spec["block"][sub]
 
     def has(flag):
+        if isinstance(flag, tuple):
+            return has_value(*flag)
         return any(r == flag or r.startswith(flag + "=") for r in rest)
+
+    def has_value(flag, value):
+        # unless_any の "--check 0" の形: そのフラグの最後の 1 つが `--check 0` か `--check=0` なら当たり。
+        # argparse は後のものが勝つので、`--check 0 --check 5` や `--check 0 --che 5` は通さない（省略形も最後の 1 つに数える）。
+        # 値は完全一致（`00`・`0x` は当てない）。"--" より後ろは位置引数なので見ない
+        opts = rest[:rest.index("--")] if "--" in rest else rest
+        last = None
+        for j, r in enumerate(opts):
+            key = r.split("=", 1)[0]
+            if key == flag or (has_flag_prefix(key) and flag.startswith(key)):
+                last = j
+        if last is None:
+            return False
+        if opts[last] == f"{flag}={value}":
+            return True
+        return opts[last] == flag and last + 1 < len(opts) and opts[last + 1] == value
 
     def has_abbrev(flag):
         # 止める側（if_any / but_if_any）は省略形にも当てる: argparse は既定で --eng を --engine-check と読むため。
