@@ -11,6 +11,7 @@ claude-roster restore dev-a        # その役割だけ開く
 claude-roster restart dev-a --model sonnet   # 1 人を、同じペインで開き直す（idle のときだけ）
 claude-roster sleep dev-a          # 1 人を寝かせる（claude を止めてペインを閉じ、名簿に残す。idle のときだけ）
 claude-roster wake dev-a           # 寝かせた役割を開き直し、同じ会話を resume する
+claude-roster fork dev-a dev-b     # dev-a の会話を分けて、新しい役割 dev-b のペインで開く（dev-a はそのまま）
 claude-roster show [--from FILE]   # 名簿の中身
 ```
 
@@ -158,6 +159,49 @@ standby に足して `claude-view rows` で前に出す、kitty が無ければ 
 
 `claude-roster status` は「寝ている（2026-11-23 10:00 から）」、`show` も同じ印を出す。`claude-state` の色の見張りと
 `claude-kitty doctor` は名簿の役割を見ないので、寝ている役割を「いない」とは言わない。
+
+## fork
+
+`claude-roster fork SRC NEW [--cwd DIR] [--model M] [--prompt TEXT | --prompt-file FILE] [--dry-run] [--force]`
+
+役割 SRC の会話の経緯を持ったまま、持ち場を分けた新しい役割や番号つきの 2 人目（NEW）を起こす。Claude Code の
+`claude --resume <SRC の ID> --fork-session` を NEW のフォルダで開くので、NEW は新しいセッション ID で始まり、会話記録は NEW の
+フォルダの側に作られる（写す手順は要らない）。**SRC には何もしない**（止めない・ペインも名簿の項目も変えない）。
+
+1. 断る（exit 3）: NEW の名前が英数字とハイフン以外（先頭は英数字。フォルダの名前と `-n` になるので、名簿の名前の決まりより狭い）・
+   SRC と同じ・すでに使われている（kitty のペインか名簿にいる。寝ている・ペインの無い役割も）。SRC が名簿にも kitty にもいない。
+   SRC の claude が動いていれば idle のときだけ（restart と同じ判定: `~/.claude/sessions` の `status` が `idle`、`claude-state get` が
+   空・idle・done）。ターンの途中で分けると、NEW がやりかけのターンを持って始まるため。SRC が動いていない（寝ている・ペインが無い・
+   シェルに戻った）なら名簿の ID で分ける。その ID がどこかで開かれていれば断る。claude-wait が待っているだけのペインも断る。
+2. 保護する窓（`view.guard`）が前面にあるときは開かない（restore・wake と同じ。`--force` で実行、exit 2）。restart・sleep と違って
+   止めるものが無いので、保護するプロセスが背面で動いているだけなら開く。
+3. NEW のフォルダ（既定は SRC のフォルダの親/NEW、`--cwd` で指定）を作る。**すでにあるものは上書きせず、足りないものだけ作る**
+   （フォルダと CLAUDE.md を先に用意しておいてよい）。`.claude/settings.json` が無ければ作る:
+   - `model`: SRC のフォルダの `.claude/settings.json` の `model`、無ければ名簿の SRC のモデル
+   - `autoMemoryDirectory`: SRC の値の最後から 2 番目の要素が SRC の名前ならそこを NEW に替えたもの
+     （`~/.claude/projects/mod-keeper/memory` → `~/.claude/projects/bhp/memory`）。そうでなければ（共有のメモリなど）
+     `~/.claude/projects/<NEW>/memory`。そのフォルダも作る（中身は写さない）
+   - `permissions.additionalDirectories`: SRC から写す。ほかの項目は写さない
+   - CLAUDE.md は作らない
+4. `kitten @ launch --keep-focus` で standby タブ（無ければ作る）に NEW のペインを足す（`--var role=NEW --cwd <フォルダ>`）。
+   ペインでは `bash -lic 'claude --resume <SRC の ID> --fork-session -n NEW --model M [<最初の文>]; exec bash -l'` を開く。
+   claude-wait は通さない（claude-wait は引数の ID が終わるまで待つが、SRC は動いたままでよいので）。claude が終わればシェルに戻る。
+   モデルは `--model` > 名簿の SRC のモデル（名簿の ID がいまの ID と同じとき）> SRC の起動の `--model`。SRC の `config_dir` があれば
+   `CLAUDE_CONFIG_DIR` を付ける。設定の `roster.claude` が NEW のフォルダに当たれば、`claude` の代わりにそのコマンド。
+5. 名簿に NEW を足す（standby のタブ、`session_id` は無し、`forked_from: {"role", "session_id", "at"}`）。新しい ID は起動のあとで
+   分かるので、次の `save`（5 分ごとの自動の保存）がペインから拾う。`forked_from` は同じ会話のあいだ引き継ぐ（/clear で落ちる）。
+   分けた側の claude のコマンド行には SRC の ID が `--resume` で残るが、`--fork-session` があれば SRC の ID を開いているとは数えない
+   （SRC の wake・restore を断らず、NEW に SRC の ID を記録しない）。
+
+最初の 1 通: `--prompt TEXT`（短い文）か `--prompt-file FILE`。片方だけ。claude の位置引数（対話のまま最初の文になる）で渡す。
+文は shlex で 1 語にして埋め込むので、引用符・改行・`$`・バッククォートはそのまま届く。ファイルが無い・空（空白だけ）・NUL を含む・
+`-` で始まる（claude がオプションと読む）文は断る（exit 1）。
+
+`--dry-run` は何も作らず開かず、項目ごとに「すでにある／作る／作らない」、作る settings.json の中身、打つ命令を出す。
+最初の文は頭の 1 行（60 字まで）と長さ・行数だけ出し、命令の中では `<最初の文>` に置き換える。
+
+NEW は claude-wait から開いていないので、そのままでは `restart` できない（断る）。一度 `sleep` して `wake` すれば claude-wait で開き直す。
+`-n NEW` が分岐で効かなければ（resume では効かない）、NEW のペインで `/rename NEW` と打つ（claude-roster は打たない）。
 
 ## 設定
 

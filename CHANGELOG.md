@@ -8,6 +8,7 @@
 
 ### 追加
 
+- `claude-roster fork SRC NEW [--cwd DIR] [--model M] [--prompt TEXT | --prompt-file FILE] [--dry-run]`: 役割の会話の経緯を持ったまま、持ち場を分けた新しい役割や番号つきの 2 人目を起こすため、`claude --resume <SRC の ID> --fork-session -n NEW` を NEW のフォルダ（既定は SRC のフォルダの親/NEW）の新しいペイン（standby タブ）で開く。SRC には触らず、SRC が動いていれば idle のときだけ（ターンの途中で分けると、やりかけのターンを持って始まるため）。NEW の名前が使われている・不正なら断る。フォルダ・`.claude/settings.json`（model、NEW の置き場に替えた autoMemoryDirectory、additionalDirectories）・メモリのフォルダは無いものだけ作り、あるものは上書きしない（CLAUDE.md は作らない）。名簿には `forked_from` を付けて足し、新しい ID は次の save で入る。分けた側のコマンド行の `--resume <SRC の ID>` は、`--fork-session` があれば SRC の ID を開いているとは数えない。最初の 1 通を `--prompt` / `--prompt-file` で渡せる。`claude-roster --help` に使い方の一覧も出すようにした（[docs/roster.md](docs/roster.md#fork)）。
 - `claude-guard`: `commands` の `{"program"}` の `block` の `unless_any` に「フラグ 値」の形（`"--check 0"`。長いオプションだけ）を書けるようにした。そのフラグの最後の 1 つが `--check 0`（2 語）か `--check=0` なら通す。argparse は `fit --check 0` と `fit --check=0` を同じに読むのに、`unless_any` の照合が 1 語ずつの完全一致だったため、手引きの綴りの `fit --check 0`（読むだけの形）がゲーム中に止まっていた。値は完全一致で、`--check 5`・`--check 00`・`--check 0x`・値なしの `--check`・省略形の `--che 0`・`--check 0 --check 5`（後のものが勝つ）・`--` より後ろには当てない。`if_any` / `but_if_any` に書くと「問題:」に出し、値を見ずにフラグだけで当てる（止める範囲を狭めない）。`allow_commands` に書くとその項目を使わない。空白なしの項目の意味は変わらない（[docs/guard-hook.md](docs/guard-hook.md)）。
 
 ### 修正

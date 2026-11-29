@@ -791,6 +791,154 @@ class Sleep(unittest.TestCase):
         self.assertIn("いつからか不明", R.sleep_label({}))
 
 
+class Fork(unittest.TestCase):
+    def pane(self, **kw):
+        p = {"state": "running", "session_id": SID_A, "front_pid": 12, "waiter_pid": None}
+        p.update(kw)
+        return p
+
+    def test_refusals(self):
+        sj = {"status": "idle", "pid": 12, "sessionId": SID_A}
+        e = {"session_id": SID_A, "cwd": "/r/a"}
+        ok = lambda **kw: R.fork_refusal(**dict(dict(src="a", new="bhp", entry=e, pane=self.pane(), session_json=sj,
+                                                     state_word="idle", taken={"a", "lead"}, busy={}), **kw))
+        self.assertIsNone(ok())
+        self.assertIsNone(ok(state_word="done"))
+        self.assertIsNone(ok(entry=None))  # 名簿に無くても、ペインで idle なら分けられる
+        self.assertIsNone(ok(busy={SID_A: "いま動いている"}))  # 動いている元は idle を見る（busy なのは当たり前）
+        self.assertIn("idle でない", ok(session_json=dict(sj, status="busy")))
+        self.assertIn("claude-roster status", ok(session_json=dict(sj, status="shell")))
+        self.assertIn("claude-state=working", ok(state_word="working"))
+        self.assertIn("見つからない", ok(session_json=None))
+        self.assertIn("もう使われている", ok(new="lead"))
+        self.assertIn("もう使われている", ok(new="zz", taken={"zz"}))  # 寝ている・名簿だけの役割も taken に入る
+        self.assertIn("同じ名前", ok(new="a", taken=set()))
+        for bad in ("", "a b", "a/b", "a,b", "-x", "a_b", "ア", "a.b", None):
+            self.assertIn("名前が使えない", ok(new=bad), bad)
+        self.assertIsNone(ok(new="aom-probe-2"))
+        self.assertIn("いない", ok(entry=None, pane=None))
+        # ペインが無い（寝ている）・シェルに戻った: 名簿の ID がどこでも開かれていなければ分けられる
+        self.assertIsNone(ok(pane=None, session_json=None))
+        self.assertIsNone(ok(pane=self.pane(state="shell", session_id=None), session_json=None))
+        self.assertIn("ペインが無く", ok(pane=None, busy={SID_A: "いま動いている (pid 1)"}))
+        self.assertIn("セッション ID も無い", ok(pane=None, entry={"cwd": "/r/a"}))
+        self.assertIn("claude-wait が待っている", ok(pane=self.pane(state="waiting")))
+
+    def test_source_sid(self):
+        self.assertEqual(R.fork_source_sid(self.pane(session_id=SID_C), {"session_id": SID_A}), SID_C)  # /clear のあと
+        self.assertEqual(R.fork_source_sid(None, {"session_id": SID_A}), SID_A)
+        self.assertEqual(R.fork_source_sid(self.pane(state="shell"), {"session_id": SID_B}), SID_B)
+
+    def test_memory_dir(self):
+        h = "/h"
+        self.assertEqual(R.fork_memory_dir("/h/.claude/projects/mod-keeper/memory", "mod-keeper", "bhp", h),
+                         "/h/.claude/projects/bhp/memory")
+        self.assertEqual(R.fork_memory_dir("~/.claude/projects/mod-keeper/memory/", "mod-keeper", "bhp", h),
+                         "~/.claude/projects/bhp/memory")
+        # 想定外の形（共有のメモリ・元の名前が別の位置・空・文字列でない）は新しい置き場
+        for v in ("/h/.claude/projects/-var-home-yamamoto/memory", "/h/mod-keeper/projects/memory/x", "", None, 3,
+                  "memory"):
+            self.assertEqual(R.fork_memory_dir(v, "mod-keeper", "bhp", h), "/h/.claude/projects/bhp/memory", v)
+
+    def test_settings(self):
+        src = {"model": "opus", "autoMemoryDirectory": "/h/.claude/projects/mk/memory",
+               "permissions": {"additionalDirectories": ["/h"], "allow": ["Bash"]}, "hooks": {}}
+        self.assertEqual(R.fork_settings(src, "mk", "bhp", "sonnet", "/h"),
+                         {"model": "opus", "autoMemoryDirectory": "/h/.claude/projects/bhp/memory",
+                          "permissions": {"additionalDirectories": ["/h"]}})
+        # 元の settings が無い: 名簿のモデル、既定のメモリ
+        self.assertEqual(R.fork_settings(None, "mk", "bhp", "sonnet", "/h"),
+                         {"model": "sonnet", "autoMemoryDirectory": "/h/.claude/projects/bhp/memory"})
+        self.assertEqual(R.fork_settings({}, "mk", "bhp", None, "/h"), {"autoMemoryDirectory": "/h/.claude/projects/bhp/memory"})
+        self.assertEqual(R.fork_settings({"permissions": "x", "model": ""}, "mk", "bhp", "m", "/h")["model"], "m")
+        self.assertNotIn("permissions", R.fork_settings({"permissions": "x"}, "mk", "bhp", None, "/h"))
+        # 写したリストは元と別のもの
+        out = R.fork_settings(src, "mk", "bhp", None, "/h")
+        out["permissions"]["additionalDirectories"].append("/y")
+        self.assertEqual(src["permissions"]["additionalDirectories"], ["/h"])
+
+    def test_items(self):
+        have = {"/r/bhp", "/r/bhp/CLAUDE.md"}
+        got = R.fork_items("/r/bhp", "/m/bhp", lambda p: p in have)
+        self.assertEqual(got, [("フォルダ", "/r/bhp", "すでにある"), ("設定のフォルダ", "/r/bhp/.claude", "作る"),
+                               ("settings.json", "/r/bhp/.claude/settings.json", "作る"), ("メモリのフォルダ", "/m/bhp", "作る"),
+                               ("CLAUDE.md", "/r/bhp/CLAUDE.md", "すでにある")])
+        self.assertEqual(R.fork_items("/r/x", "/m", lambda p: False)[-1][2], "作らない")  # CLAUDE.md は作らない
+
+    def test_command_quotes_prompt(self):
+        text = "1 行目 \"二重\" 'single' $HOME `uname` \\n\n2 行目; exit 3 && rm -rf /\n"
+        cmd = R.fork_command(SID_A, "bhp", "opus", text, "/c dir", "claude")
+        self.assertEqual(cmd[:2], ["bash", "-lic"])
+        self.assertTrue(cmd[2].endswith("; exec bash -l"))
+        # bash に読ませて、claude に渡る引数がそのままか（偽の claude が引数を書き出す）
+        with tempfile.TemporaryDirectory() as t:
+            fake = Path(t) / "claude"
+            fake.write_text('#!/usr/bin/env python3\nimport json, os, sys\n'
+                            'print(json.dumps([os.environ.get("CLAUDE_CONFIG_DIR")] + sys.argv[1:]))\n')
+            fake.chmod(0o755)
+            line = cmd[2].replace("; exec bash -l", "")
+            r = subprocess.run(["bash", "-c", line], capture_output=True, text=True,
+                               env=dict(os.environ, PATH=f"{t}:{os.environ['PATH']}"), timeout=10)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(json.loads(r.stdout), ["/c dir", "--resume", SID_A, "--fork-session", "-n", "bhp",
+                                                    "--model", "opus", text])
+        self.assertEqual(shlex.split(R.fork_command(SID_A, "bhp", None)[2].rsplit(";", 1)[0]),
+                         ["claude", "--resume", SID_A, "--fork-session", "-n", "bhp"])
+
+    def test_prompt_refusal(self):
+        self.assertIsNone(R.fork_prompt_refusal(None))
+        self.assertIsNone(R.fork_prompt_refusal("やあ\n'x'"))
+        self.assertIn("空", R.fork_prompt_refusal(""))
+        self.assertIn("空", R.fork_prompt_refusal(" \n\t"))
+        self.assertIn("NUL", R.fork_prompt_refusal("a\0b"))
+        self.assertIn("- で始まる", R.fork_prompt_refusal("  --help"))
+
+    def test_fork_argv_does_not_hold_source_id(self):
+        # 分けた側の claude のコマンド行の --resume は元の ID。元を「開いている」と数えない（wake を断らない）
+        got = R.parse_argv(["claude", "--resume", SID_A, "--fork-session", "-n", "bhp", "最初の文"])
+        self.assertIsNone(got["session_id"])
+        self.assertEqual(got["name"], "bhp")
+        self.assertEqual(R.parse_argv(["claude", "--resume", SID_A])["session_id"], SID_A)
+
+    def test_entry_roster_and_carry(self):
+        r = json.loads(json.dumps(built()))
+        r["sessions"] = {k: v for k, v in r["sessions"].items() if k != "e"}  # e を外す（tabs も合わせる）
+        r["tabs"] = [dict(t, roles=[x for x in t["roles"] if x != "e"]) for t in r["tabs"]]
+        before = json.loads(json.dumps(r["sessions"]["a"]))
+        R.add_forked(r, "bhp", R.fork_entry("a", SID_A, "bhp", "/r/bhp", "opus", None, 50.0))
+        R.check_roster(json.loads(json.dumps(r)))
+        self.assertIn("bhp", next(t for t in r["tabs"] if t["title"] == "standby")["roles"])
+        self.assertEqual(r["sessions"]["a"], before)  # 元の項目は変えない
+        self.assertEqual(r["sessions"]["bhp"]["forked_from"], {"role": "a", "session_id": SID_A, "at": 50.0})
+        # 次の保存: ペインに出てきた bhp（新しい ID）に forked_from を引き継ぐ
+        new_sid = SID_D.replace("5", "9")
+        cur = {"version": 1, "saved_at": 60.0, "left": "lead", "tabs": [{"title": "standby", "roles": ["bhp"]}],
+               "sessions": {"bhp": {"session_id": new_sid, "cwd": "/r/bhp", "state": "running"}}}
+        got = R.carry_over(cur, r, 60.0, 3600)
+        self.assertEqual(got["sessions"]["bhp"]["forked_from"]["session_id"], SID_A)
+        # その次も同じ会話なら残り、/clear で別の会話になれば落ちる
+        again = R.carry_over(cur, got, 70.0, 3600)
+        self.assertIn("forked_from", again["sessions"]["bhp"])
+        cleared = json.loads(json.dumps(cur))
+        cleared["sessions"]["bhp"]["session_id"] = SID_C
+        self.assertNotIn("forked_from", R.carry_over(cleared, got, 80.0, 3600)["sessions"]["bhp"])
+        # 形の違う forked_from は名簿として読まない
+        bad = json.loads(json.dumps(r))
+        bad["sessions"]["bhp"]["forked_from"] = {"role": "a", "session_id": "x"}
+        with self.assertRaises(ValueError):
+            R.check_roster(bad)
+        # config_dir は付けたときだけ
+        self.assertEqual(R.fork_entry("a", SID_A, "b", "/c", None, "/cfg", 1.0)["config_dir"], "/cfg")
+        self.assertIsNone(R.fork_entry("a", SID_A, "b", "/c", None, None, 1.0)["model_source"])
+
+    def test_launch_args_command(self):
+        a = R.launch_args("bhp", {"cwd": "/r/bhp"}, None, "standby", True, command=["bash", "-lic", "x"])
+        self.assertEqual(a[-3:], ["bash", "-lic", "x"])
+        self.assertIn("title:^standby$", a)
+        b = R.launch_args("bhp", {"cwd": "/r/bhp"}, None, "standby", False, command=["bash"])
+        self.assertIn("--type=tab", b)
+
+
 # ---- 実際のプロセスを使うもの（偽の claude と偽の kitten） ---------------------------
 
 FAKE_CLAUDE = r"""#!/bin/bash
@@ -1536,6 +1684,129 @@ json.dump(roster.exit_payload(pid, {SID_A!r}, time.time()), open({str(self.d / '
         self.assertIn("slot=s2", la)
         self.assertNotIn("並べ直す", out)
         self.assertNotIn("sleeping", self.saved()["sessions"]["b"])
+
+    # -- fork --
+
+    def fork_setup(self, settings=None, status="idle"):
+        """a が偽の claude で動いているペイン（claude-wait から）。a のフォルダは work、HOME は一時フォルダ。"""
+        (self.d / "status").write_text(status)
+        (self.d / "home").mkdir(exist_ok=True)
+        self.env["HOME"] = str(self.d / "home")  # 既定のメモリの置き場を本物の ~/.claude にしない
+        if settings is not None:
+            (self.d / "work/.claude").mkdir(exist_ok=True)
+            (self.d / "work/.claude/settings.json").write_text(json.dumps(settings))
+        sid = str(uuid.uuid4())
+        p, front = self.start_pane("a", sid, "opus")
+        self.write_ls([win(1, "lead", []),
+                       win(2, "a", [proc(p.pid, "python3", "claude-wait", "a", sid),
+                                    proc(front, "/bin/bash", str(self.d / "bin/claude"), "--resume", sid,
+                                         "--model", "opus")])],
+                      [win(3, "s", [])])
+        self.roster("save")
+        return sid
+
+    def snapshot(self):
+        return sorted(str(p.relative_to(self.d)) for p in self.d.rglob("*")
+                      if "rt" not in p.relative_to(self.d).parts and p.name not in ("kitten.log", ".lock"))
+
+    def test_fork_dry_run_writes_nothing(self):
+        mem = self.d / "mem/a/memory"
+        sid = self.fork_setup({"model": "sonnet", "autoMemoryDirectory": str(mem),
+                               "permissions": {"additionalDirectories": ["/x"]}, "hooks": {"y": 1}})
+        before, roster_before = self.snapshot(), (self.d / "data/roster.json").read_text()
+        out = self.roster("fork", "a", "bhp", "--dry-run").stdout
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual((self.d / "data/roster.json").read_text(), roster_before)
+        self.assertFalse([c for c in self.kcalls() if c[:1] == ["launch"]])
+        self.assertIn(f"フォルダ: {self.d / 'bhp'}（作る）", out)
+        self.assertIn(f"メモリのフォルダ: {self.d / 'mem/bhp/memory'}（作る）", out)
+        self.assertIn("CLAUDE.md", out)
+        self.assertIn('"model": "sonnet"', out)  # 元のフォルダの settings.json の model
+        self.assertNotIn("hooks", out)  # ほかの項目は写さない
+        self.assertIn(f"--resume {sid} --fork-session -n bhp --model opus", out)  # 起動のモデルは名簿（argv）
+        self.assertEqual(self.lines(), [f"start {sid} model=opus cwd={self.d / 'work'}"])  # 元は止めていない
+
+    def test_fork_creates_and_launches(self):
+        sid = self.fork_setup({"autoMemoryDirectory": str(self.d / "mem/a/memory")})
+        out = self.roster("fork", "a", "bhp", "--model", "haiku").stdout
+        self.assertIn("開いた: bhp", out)
+        st = json.loads((self.d / "bhp/.claude/settings.json").read_text())
+        self.assertEqual(st, {"model": "opus", "autoMemoryDirectory": str(self.d / "mem/bhp/memory")})
+        self.assertTrue((self.d / "mem/bhp/memory").is_dir())
+        self.assertFalse((self.d / "bhp/CLAUDE.md").exists())  # CLAUDE.md は作らない
+        calls = self.kcalls()
+        la = [c for c in calls if c[:1] == ["launch"]]
+        self.assertEqual(len(la), 1)
+        la = la[0]
+        self.assertEqual(la[la.index("--var") + 1], "role=bhp")
+        self.assertEqual(la[la.index("--cwd") + 1], str(self.d / "bhp"))
+        self.assertEqual(la[la.index("--match") + 1], "title:^standby$")
+        self.assertIn("--keep-focus", la)
+        self.assertEqual(la[-3:-1], ["bash", "-lic"])
+        self.assertEqual(shlex.split(la[-1].rsplit(";", 1)[0]),
+                         ["claude", "--resume", sid, "--fork-session", "-n", "bhp", "--model", "haiku"])
+        flat = json.dumps(calls)
+        for bad in ("close-window", "close-tab", "send-text", "send-key", "set-user-vars"):
+            self.assertNotIn(bad, flat)
+        e = self.saved()["sessions"]["bhp"]
+        self.assertEqual(e["forked_from"]["role"], "a")
+        self.assertEqual(e["forked_from"]["session_id"], sid)
+        self.assertIsNone(e["session_id"])
+        self.assertEqual(e["model"], "haiku")
+        self.assertEqual(self.saved()["sessions"]["a"]["session_id"], sid)  # 元の項目はそのまま
+        self.assertEqual(self.lines(), [f"start {sid} model=opus cwd={self.d / 'work'}"])  # 元は止めていない
+        # 同じ名前ではもう分けない（名簿にいる）
+        self.assertIn("もう使われている", self.roster("fork", "a", "bhp", "--dry-run", ok=(3,)).stderr)
+
+    def test_fork_keeps_existing_folder_files(self):
+        self.fork_setup(None)  # 元のフォルダに settings.json が無い
+        (self.d / "bhp/.claude").mkdir(parents=True)
+        (self.d / "bhp/CLAUDE.md").write_text("先に置いた\n")
+        (self.d / "bhp/.claude/settings.json").write_text('{"model": "mine"}\n')
+        out = self.roster("fork", "a", "bhp", "--dry-run").stdout
+        self.assertIn(f"フォルダ: {self.d / 'bhp'}（すでにある）", out)
+        self.assertIn(f"CLAUDE.md: {self.d / 'bhp/CLAUDE.md'}（すでにある）", out)
+        self.assertIn("settings.json はすでにあるので上書きしない", out)
+        self.roster("fork", "a", "bhp")
+        self.assertEqual((self.d / "bhp/CLAUDE.md").read_text(), "先に置いた\n")
+        self.assertEqual((self.d / "bhp/.claude/settings.json").read_text(), '{"model": "mine"}\n')
+        # 元の settings が無いので、メモリは HOME の下の既定
+        self.assertTrue((self.d / "home/.claude/projects/bhp/memory").is_dir())
+
+    def test_fork_without_src_settings_uses_roster_model(self):
+        self.fork_setup(None)
+        self.roster("fork", "a", "bhp")
+        st = json.loads((self.d / "bhp/.claude/settings.json").read_text())
+        self.assertEqual(st, {"model": "opus", "autoMemoryDirectory": str(self.d / "home/.claude/projects/bhp/memory")})
+
+    def test_fork_refuses_busy_and_unknown(self):
+        sid = self.fork_setup(None, status="busy")
+        r = self.roster("fork", "a", "bhp", ok=(3,))
+        self.assertIn("idle でない", r.stderr)
+        self.assertFalse((self.d / "bhp").exists())
+        self.assertFalse([c for c in self.kcalls() if c[:1] == ["launch"]])
+        self.assertIn("いない", self.roster("fork", "nobody", "bhp", ok=(3,)).stderr)
+        self.assertIn("もう使われている", self.roster("fork", "a", "s", ok=(3,)).stderr)  # ペインにいる
+        self.assertIn("名前が使えない", self.roster("fork", "a", "b_x", ok=(3,)).stderr)
+        self.assertEqual(self.lines(), [f"start {sid} model=opus cwd={self.d / 'work'}"])
+
+    def test_fork_prompt_file(self):
+        self.fork_setup(None)
+        text = "最初の \"文\" と 'これ'\n$HOME `id` \\ も\n"
+        pf = self.d / "prompt.txt"
+        pf.write_text(text)
+        out = self.roster("fork", "a", "bhp", "--prompt-file", str(pf), "--dry-run").stdout
+        self.assertIn(f"最初の文: 最初の \"文\" と 'これ'…（{len(text)} 文字、2 行）", out)
+        self.assertNotIn("$HOME `id`", out)  # 文そのものは出さない
+        self.roster("fork", "a", "bhp", "--prompt-file", str(pf))
+        la = [c for c in self.kcalls() if c[:1] == ["launch"]][0]
+        self.assertEqual(shlex.split(la[-1].rsplit(";", 1)[0])[-1], text)
+        # 断る: 両方・無いファイル・空のファイル
+        self.assertIn("片方だけ", self.roster("fork", "a", "c", "--prompt", "x", "--prompt-file", str(pf),
+                                              ok=(1,)).stderr)
+        self.assertIn("読めない", self.roster("fork", "a", "c", "--prompt-file", str(self.d / "nope"), ok=(1,)).stderr)
+        (self.d / "empty.txt").write_text(" \n")
+        self.assertIn("空", self.roster("fork", "a", "c", "--prompt-file", str(self.d / "empty.txt"), ok=(1,)).stderr)
 
 
 class StatusShells(unittest.TestCase):

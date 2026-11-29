@@ -106,6 +106,10 @@ def parse_argv(argv):
             j += 1
     if out["session_id"] is not None and not valid_sid(out["session_id"]):
         out["session_id"] = None
+    if "--fork-session" in argv[i + 1:]:
+        # --resume <元の ID> --fork-session は新しい ID で始まる。元の ID を持っていると見なすと、元の役割を
+        # 「どこかで開いている」と取り違えて wake・restore を断り、名簿にも元の ID を記録してしまう
+        out["session_id"] = None
     return out
 
 
@@ -312,6 +316,11 @@ def carry_over(new, old, now, keep_seconds, drop_absent=False):
         elif (prev and e.get("session_id") and e["session_id"] == prev.get("session_id")
               and not e.get("config_dir") and prev.get("config_dir")):
             e["config_dir"] = prev["config_dir"]
+        # fork で足した役割の分岐元（claude-roster fork）。ID がまだ無かったとき（起動の直後に足した項目）と、
+        # 同じ会話のあいだだけ引き継ぐ（/clear で別の会話になれば、分岐元とは言えないので落とす）
+        if (prev and isinstance(prev.get("forked_from"), dict) and "forked_from" not in e
+                and (not prev.get("session_id") or prev.get("session_id") == e.get("session_id"))):
+            e["forked_from"] = dict(prev["forked_from"])
     tabs = [dict(t, roles=list(t["roles"])) for t in new["tabs"]]
     # 寝ている役割はタブに載っていなくても拾う（手で直した名簿などで、タブから漏れても失わないように）
     listed = [(t_old.get("title"), role) for t_old in old.get("tabs", []) for role in t_old.get("roles", [])]
@@ -396,6 +405,10 @@ def check_roster(roster):
         cwd = e.get("cwd")
         if cwd is not None and not (isinstance(cwd, str) and not has_control(cwd)):
             raise ValueError(f"{role} の cwd に制御文字がある: {cwd!r}")
+        ff = e.get("forked_from")
+        if ff is not None and not (isinstance(ff, dict) and isinstance(ff.get("role"), str)
+                                   and (ff.get("session_id") is None or valid_sid(ff.get("session_id")))):
+            raise ValueError(f"{role} の forked_from の形が違う: {ff!r}")
     for t in roster["tabs"]:
         for role in t.get("roles", []):
             if role not in sess:
@@ -570,8 +583,10 @@ def session_file(roster, launch, wait_cmd, header="", pinned=()):
     return "\n".join(lines) + "\n"
 
 
-def launch_args(role, entry, wait_cmd, tab_title, tab_exists):
-    """動いている kitty に 1 人足す kitten @ launch の引数（フォーカスは動かさない）。"""
+def launch_args(role, entry, wait_cmd, tab_title, tab_exists, command=None):
+    """動いている kitty に 1 人足す kitten @ launch の引数（フォーカスは動かさない）。
+
+    command: ペインで動かすコマンド（argv）。省けば pane_command（claude-wait で resume）。"""
     args = ["launch", "--keep-focus", "--title", role, "--var", f"role={role}"]
     if entry.get("slot"):
         args += ["--var", f"slot={entry['slot']}"]
@@ -581,7 +596,7 @@ def launch_args(role, entry, wait_cmd, tab_title, tab_exists):
         args += ["--type=window", "--match", f"title:^{re.escape(tab_title)}$", "--location=hsplit"]
     else:
         args += ["--type=tab", "--tab-title", tab_title]
-    return args + pane_command(role, entry, wait_cmd)
+    return args + (list(command) if command is not None else pane_command(role, entry, wait_cmd))
 
 
 def target_tab(roster, role, pinned=()):
@@ -672,6 +687,151 @@ def read_next(text, waiter_pid, wait_id, now, max_age=NEXT_MAX_AGE):
     if model is not None and not (isinstance(model, str) and model):
         return None
     return {"session_id": d["session_id"], "cwd": cwd, "model": model}
+
+
+# ---- fork ------------------------------------------------------------------
+
+# fork で作る役割の名前。フォルダの名前と -n の名前にもなるので、ROLE_RE より狭くする（英数字とハイフン）
+FORK_ROLE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]*$")
+
+
+def fork_refusal(src, new, entry, pane, session_json, state_word, taken, busy):
+    """分岐してよいか。だめなら理由（文字列）、よければ None。
+
+    entry: 名簿の src の項目（無ければ None）。pane: src のペインの pane_session()（ペインが無ければ None）。
+    session_json: src の ~/.claude/sessions の JSON。state_word: claude-state get の 1 語。
+    taken: 使われている役割の名前（いまの kitty のペインと名簿。寝ている・ペインの無い役割も入る）。
+    busy: busy_sessions() の {session_id: 理由}。
+    元が動いているときは idle のときだけ（ターンの途中で分けると、新しい側がやりかけのターンを持って始まる）。
+    元が動いていない（寝ている・ペインが無い・シェルに戻った）なら、名簿の ID がどこでも開かれていないときだけ。
+    """
+    if not isinstance(new, str) or not FORK_ROLE_RE.match(new):
+        return f"新しい名前が使えない: {new!r}（英数字とハイフン。先頭は英数字）"
+    if new == src:
+        return "元と同じ名前には分けられない"
+    if new in taken:
+        return f"{new} はもう使われている（kitty のペインか名簿にいる。claude-roster show で見る）"
+    if pane is None and not entry:
+        return f"{src} は名簿にもいまの kitty にもいない"
+    if pane is not None and pane["state"] == "running":
+        if not pane.get("session_id"):
+            return f"{src} のペインの claude のセッション ID が分からない"
+        if not session_json:
+            return f"{src} のセッションの記録（~/.claude/sessions）が見つからない"
+        status = session_json.get("status")
+        if status != "idle":
+            hint = "。背景のシェルが残っているかもしれない（claude-roster status で見る）" if status == "shell" else ""
+            return f"{src} は idle でない（status={status}）{hint}"
+        if state_word and state_word not in ("idle", "done"):
+            return f"{src} は idle でない（claude-state={state_word}）"
+        return None
+    if pane is not None and pane["state"] == "waiting":
+        return f"{src} のペインで claude-wait が待っている（開く途中なので分けない）"
+    sid = (entry or {}).get("session_id")
+    if not sid:
+        return f"{src} のペインで claude が動いておらず、名簿にセッション ID も無い（分ける会話が無い）"
+    if sid in busy:
+        return f"{src} の {sid[:8]} は{busy[sid]}（ペインが無く idle か分からないので分けない）"
+    return None
+
+
+def fork_source_sid(pane, entry):
+    """分ける元の会話の ID: 動いている claude のいまの ID（/clear のあとはそちら）、無ければ名簿の ID。"""
+    if pane is not None and pane["state"] == "running" and pane.get("session_id"):
+        return pane["session_id"]
+    return (entry or {}).get("session_id")
+
+
+def fork_memory_dir(src_value, src, new, home):
+    """新しい役割の autoMemoryDirectory。
+
+    元の値の最後から 2 番目の要素が元の役割の名前なら、そこを新しい名前に替える
+    （~/.claude/projects/mod-keeper/memory → ~/.claude/projects/bhp/memory）。そうでなければ
+    <home>/.claude/projects/<new>/memory（共有のメモリを指す元から写すと、2 人が同じメモリに書くため）。
+    """
+    if isinstance(src_value, str) and src_value:
+        parts = src_value.rstrip("/").split("/")
+        if len(parts) >= 2 and parts[-2] == src:
+            parts[-2] = new
+            return "/".join(parts)
+    return os.path.join(home, ".claude", "projects", new, "memory")
+
+
+def fork_settings(src_settings, src, new, roster_model, home):
+    """新しい役割のフォルダの .claude/settings.json の中身（dict）。
+
+    model は元のフォルダの settings.json、無ければ名簿のモデル（どちらも無ければ書かない）。
+    permissions.additionalDirectories は元を写す（元に無ければ書かない）。ほかの項目は写さない。
+    """
+    s = src_settings if isinstance(src_settings, dict) else {}
+    out = {}
+    m = s.get("model") if isinstance(s.get("model"), str) and s.get("model") else roster_model
+    if m:
+        out["model"] = m
+    out["autoMemoryDirectory"] = fork_memory_dir(s.get("autoMemoryDirectory"), src, new, home)
+    dirs = (s.get("permissions") or {}).get("additionalDirectories") if isinstance(s.get("permissions"), dict) else None
+    if isinstance(dirs, list) and dirs:
+        out["permissions"] = {"additionalDirectories": list(dirs)}
+    return out
+
+
+def fork_items(cwd, memory_dir, exists):
+    """作るもの・あるものの一覧 [(名前, パス, "作る"|"すでにある"|"作らない")]。exists(path) → bool。
+
+    すでにあるものは上書きしない（フォルダや CLAUDE.md を先に用意しておけるように）。CLAUDE.md は作らない。
+    """
+    items = [("フォルダ", cwd), ("設定のフォルダ", os.path.join(cwd, ".claude")),
+             ("settings.json", os.path.join(cwd, ".claude", "settings.json")), ("メモリのフォルダ", memory_dir)]
+    out = [(name, p, "すでにある" if exists(p) else "作る") for name, p in items]
+    md = os.path.join(cwd, "CLAUDE.md")
+    out.append(("CLAUDE.md", md, "すでにある" if exists(md) else "作らない"))
+    return out
+
+
+def fork_prompt_refusal(text):
+    """最初の 1 通に使えないなら理由。空・NUL を含む・- で始まる（claude がオプションと読む）ものは断る。"""
+    if text is None:
+        return None
+    if not text.strip():
+        return "最初の文が空"
+    if "\0" in text:
+        return "最初の文に NUL がある"
+    if text.lstrip().startswith("-"):
+        return "最初の文が - で始まる（claude がオプションと読むので、前に何か書く）"
+    return None
+
+
+def fork_command(src_sid, new, model, prompt=None, config_dir=None, claude="claude"):
+    """新しいペインで動かすコマンド（argv）。claude を --resume <元の ID> --fork-session で開き、終わればシェルに戻る。
+
+    claude-wait は通さない（claude-wait は引数の ID が終わるまで待つが、元は動いたままでよいので）。
+    文は shlex で 1 語にして埋め込む（引用符・改行・$・バッククォートを bash に読ませない）。
+    """
+    inner = [claude, "--resume", src_sid, "--fork-session", "-n", new]
+    if model:
+        inner += ["--model", model]
+    if prompt is not None:
+        inner.append(prompt)
+    if config_dir:
+        inner = ["env", f"CLAUDE_CONFIG_DIR={config_dir}"] + inner
+    return ["bash", "-lic", shlex.join(inner) + "; exec bash -l"]
+
+
+def fork_entry(src, src_sid, new, cwd, model, config_dir, now):
+    """名簿に足す新しい役割の項目。ID は起動のあとで分かるので無し（次の save がペインから拾う）。"""
+    e = {"session_id": None, "cwd": cwd, "name": new, "kind": None, "status": None, "state": "absent",
+         "absent_since": now, "pid": None, "model": model, "model_source": "argv" if model else None,
+         "window_id": None, "tab": STANDBY, "forked_from": {"role": src, "session_id": src_sid, "at": now}}
+    if config_dir:
+        e["config_dir"] = config_dir
+    return e
+
+
+def add_forked(roster, new, entry):
+    """名簿に new を足す（standby のタブに載せる。名簿は書き換える）。"""
+    roster["sessions"][new] = entry
+    _side_tab(roster["tabs"], STANDBY)["roles"].append(new)
+    return roster
 
 
 # ---- sleep / wake ----------------------------------------------------------

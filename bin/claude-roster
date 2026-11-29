@@ -7,6 +7,8 @@
   claude-roster restart ROLE [--model M] [--cwd DIR] 1 人を起動し直す（idle のときだけ。保護するプロセスが動いている間はしない）
   claude-roster sleep ROLE [--force] [--dry-run]    1 人を寝かせる（claude を止めてペインを閉じ、名簿に残す。idle のときだけ）
   claude-roster wake ROLE [--dry-run]               寝かせた役割を開き直し、同じ会話を resume する
+  claude-roster fork SRC NEW [--cwd DIR] [--model M] [--prompt TEXT | --prompt-file FILE] [--dry-run] [--force]
+                                                    SRC の会話を分けて（--fork-session）、NEW のペインで開く（SRC は idle のときだけ。SRC には触らない）
   claude-roster status                              名簿といまの差
   claude-roster show                                名簿の中身（1 行 1 人）
   共通: --to SOCKET（kitty を指定）
@@ -22,6 +24,7 @@ import fcntl
 import json
 import os
 import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -832,6 +835,125 @@ def cmd_wake(args, view, conf):
     return 0
 
 
+def read_json_dict(path):
+    try:
+        d = json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        return None
+    return d if isinstance(d, dict) else None
+
+
+def fork_prompt(args):
+    """--prompt / --prompt-file の文（無ければ None）。読めない・空・使えない文は止める。"""
+    if args.prompt is not None and args.prompt_file is not None:
+        die("--prompt と --prompt-file は片方だけ")
+    text = args.prompt
+    if args.prompt_file is not None:
+        try:
+            text = Path(args.prompt_file).read_text()
+        except (OSError, UnicodeDecodeError) as e:
+            die(f"--prompt-file を読めない: {args.prompt_file}: {e}")
+    why = R.fork_prompt_refusal(text)
+    if why:
+        die(why)
+    return text
+
+
+def cmd_fork(args, view, conf):
+    """元の役割の会話を、新しい役割のペインに分ける（claude --resume <ID> --fork-session）。元には何もしない。"""
+    src, new = args.src, args.new
+    prompt = fork_prompt(args)
+    if not args.dry_run and not args.force and guarded_in_front(view["guard"]):
+        die("保護する窓（view.guard）が前面にあるので開かない（--force で実行）", 2)
+    lock = roster_lock()  # 名簿に足し終わるまで、自動の保存に半端な名簿を書かせない
+    rost = load_roster()
+    sock, data = find_kitty(args.to, view["left"], (rost or {}).get("sessions", {}).keys())
+    if sock is None:
+        die("対象の kitty が無い（claude-roster restore）")
+    note_pane_config_dirs(data)
+    sessions = live_sessions()
+    by_pid = {s["pid"]: s for s in sessions}
+    by_sid = {s.get("sessionId"): s for s in sessions}
+    entry = (rost or {}).get("sessions", {}).get(src)
+    win = find_pane(data, src)
+    pane = R.pane_session(win, by_pid, by_sid) if win else None
+    sj = (pane or {}).get("session")
+    if pane and sj is None and pane.get("session_id"):
+        sj = by_sid.get(pane["session_id"])
+    sid = (pane or {}).get("session_id")
+    taken = roles_in(data) | set((rost or {}).get("sessions", {}))
+    busy = busy_sessions(sessions)
+    word = state_word(sid) if sid and (pane or {}).get("state") == "running" else ""
+    why = R.fork_refusal(src, new, entry, pane, sj, word, taken, busy)
+    if why:
+        die(why, 3)
+    src_sid = R.fork_source_sid(pane, entry)
+    same = bool(entry) and entry.get("session_id") == src_sid
+    src_cwd = (entry or {}).get("cwd") or (sj or {}).get("cwd") or (pane or {}).get("cwd")
+    cwd = args.cwd or (os.path.join(os.path.dirname(os.path.normpath(src_cwd)), new) if src_cwd else None)
+    if not cwd:
+        die(f"{src} のフォルダが分からない（--cwd で指定する）")
+    cwd = os.path.abspath(os.path.expanduser(cwd))
+    if R.has_control(cwd):
+        die(f"フォルダの名前に制御文字がある: {cwd!r}")
+    roster_model = (entry.get("model") if same else None) or (pane or {}).get("argv_model")
+    model = args.model or roster_model
+    src_settings = read_json_dict(os.path.join(src_cwd, ".claude", "settings.json")) if src_cwd else None
+    settings = R.fork_settings(src_settings, src, new, roster_model, str(Path.home()))
+    mem = os.path.expanduser(settings["autoMemoryDirectory"])
+    items = R.fork_items(cwd, mem, os.path.exists)
+    config_dir = (entry or {}).get("config_dir") if same else None
+    if not config_dir and (pane or {}).get("front_pid"):
+        config_dir = config_dir_of(pane["front_pid"])
+    claude = R.claude_for(cwd, conf.get("claude")) or "claude"
+    command = R.fork_command(src_sid, new, model, prompt, config_dir, claude)
+    tabs = {t["title"] for osw in data for t in osw.get("tabs", [])}
+    a = R.launch_args(new, {"cwd": cwd}, None, R.STANDBY, R.STANDBY in tabs, command=command)
+    print(f"{new}: {src} の会話（{src_sid[:8]}）を分けて、{cwd} / モデル {model or '既定'} で開く（{src} はそのまま）")
+    for name, p, what in items:
+        print(f"  {name}: {p}（{what}）")
+    if dict((n, w) for n, _, w in items)["settings.json"] == "作る":
+        print("  settings.json の中身:")
+        for line in json.dumps(settings, ensure_ascii=False, indent=2).splitlines():
+            print("    " + line)
+    else:
+        print("  settings.json はすでにあるので上書きしない")
+    shown = a
+    if prompt is not None:
+        lines = prompt.strip().splitlines()
+        more = "…" if len(lines[0]) > 60 or len(lines) > 1 else ""
+        print(f"  最初の文: {lines[0][:60]}{more}（{len(prompt)} 文字、{len(lines)} 行）")
+        # 文そのものは出さない（長い・改行が入る）。打つ命令では <最初の文> に置き換えて見せる
+        shown = R.launch_args(new, {"cwd": cwd}, None, R.STANDBY, R.STANDBY in tabs,
+                              command=R.fork_command(src_sid, new, model, "<最初の文>", config_dir, claude))
+    print("  kitten @ " + shlex.join(shown))
+    if args.dry_run:
+        return 0
+    for name, p, what in items:
+        if what != "作る":
+            continue
+        if name == "settings.json":
+            try:
+                fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)  # 確かめてから書くまでに置かれても上書きしない
+            except FileExistsError:
+                print(f"  settings.json は直前に置かれていたので上書きしない: {p}")
+                continue
+            with os.fdopen(fd, "w") as fh:
+                fh.write(json.dumps(settings, ensure_ascii=False, indent=2) + "\n")
+        else:
+            os.makedirs(p, exist_ok=True)
+    kitten(sock, *a)
+    if rost is not None:
+        R.add_forked(rost, new, R.fork_entry(src, src_sid, new, cwd, model, config_dir, time.time()))
+        write_roster(rost, conf["generations"])
+        print(f"開いた: {new}（名簿に足した。新しいセッション ID は次の claude-roster save で入る）")
+    else:
+        print(f"開いた: {new}（名簿が無いので、claude-roster save で載せる）")
+    print(f"（-n {new} が分岐で効かなければ、{new} のペインで /rename {new} と打つ）")
+    lock.close()
+    return 0
+
+
 def cmd_status(args, view, conf):
     rost = load_roster()
     if rost is None:
@@ -869,7 +991,8 @@ def main(argv=None):
     conf = roster_conf()
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--to", help="kitty の socket（unix:/run/user/…/kitty-<pid>）")
-    ap = argparse.ArgumentParser(prog="claude-roster")
+    ap = argparse.ArgumentParser(prog="claude-roster", description=__doc__.split("\n\n")[0],
+                                 epilog=__doc__.split("\n", 1)[1], formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("save", parents=[common]); p.add_argument("--auto", action="store_true")
     p = sub.add_parser("restore", parents=[common]); p.add_argument("roles", nargs="*")
@@ -885,6 +1008,12 @@ def main(argv=None):
     p.add_argument("--allow-bg", action="store_true", help="背景セッション（kind=bg）も止める（実物では確認していない）")
     p = sub.add_parser("wake", parents=[common]); p.add_argument("role"); p.add_argument("--dry-run", action="store_true")
     p.add_argument("--force", action="store_true", help="保護する窓が前面でも開く（restore と同じ）")
+    p = sub.add_parser("fork", parents=[common])
+    p.add_argument("src"); p.add_argument("new")
+    p.add_argument("--cwd", help="新しい役割のフォルダ（既定: 元のフォルダの親/<new>）"); p.add_argument("--model")
+    p.add_argument("--prompt", help="分けた側に最初に送る短い文"); p.add_argument("--prompt-file", help="最初に送る文のファイル")
+    p.add_argument("--force", action="store_true", help="保護する窓が前面でも開く（restore と同じ）")
+    p.add_argument("--dry-run", action="store_true")
     sub.add_parser("status", parents=[common])
     p = sub.add_parser("show"); p.add_argument("--from", dest="source")
     args = ap.parse_args(argv)
@@ -895,7 +1024,7 @@ def main(argv=None):
         show(rost)
         return 0
     return {"save": cmd_save, "restore": cmd_restore, "restart": cmd_restart, "status": cmd_status,
-            "sleep": cmd_sleep, "wake": cmd_wake}[args.cmd](args, view, conf)
+            "sleep": cmd_sleep, "wake": cmd_wake, "fork": cmd_fork}[args.cmd](args, view, conf)
 
 
 if __name__ == "__main__":
