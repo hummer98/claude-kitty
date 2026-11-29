@@ -139,6 +139,7 @@
     "role": "main",
     "signals": {"active": ["おはよう", "作業開始"], "sleep": ["おやすみ", "sleep"]},
     "max_chars": 20,
+    "tails": ["ございます", "なさい", "します", "です", "ー"],
     "files": {"active": null, "sleep": null},
     "colors": {"sleep": "#2a2438"},
     "log": null

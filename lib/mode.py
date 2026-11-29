@@ -32,11 +32,13 @@ DEFAULTS = {
     "role": "",
     "signals": {"active": ["おはよう", "作業開始"], "sleep": ["おやすみ", "sleep"]},
     "max_chars": 20,
+    "tails": ["ございます", "なさい", "します", "です", "ー"],
     "files": {"active": None, "sleep": None},
     "colors": {"sleep": DEFAULT_SLEEP_COLOR},
     "log": None,
 }
 FILE_MAX = 9000          # 渡す指示の字数の上限（超えたら頭だけ渡し、全文のパスを添える）
+READ_MAX = FILE_MAX * 4  # 読むバイト数の上限（UTF-8 の 1 字は 4 バイトまで）
 KITTEN_TIMEOUT = 1.5     # hook は 10 秒の制限時間の中でほかの hook と並ぶので短く
 LOCK_TIMEOUT = 1.0
 LOG_MAX = 256 * 1024
@@ -109,6 +111,12 @@ def load_config(env, path=None):
                     problems.append(f"mode.signals.{k} は空でない 1 行の文字列のリスト: {words!r}")
                 else:
                     out["signals"][k] = w
+    if "tails" in section:
+        v = section["tails"]
+        if isinstance(v, list) and all(isinstance(x, str) and x.strip() and "\n" not in x for x in v):
+            out["tails"] = [x.strip() for x in v]
+        else:
+            problems.append(f"mode.tails は空でない 1 行の文字列のリスト（空のリストも可）: {v!r}")
     if "max_chars" in section:
         v = section["max_chars"]
         if isinstance(v, int) and not isinstance(v, bool) and 1 <= v <= 200:
@@ -275,16 +283,27 @@ def is_typed(prompt):
     return not any(m in prompt for m in _machine_marks())
 
 
-def _ascii_word_char(c):
-    return bool(c) and c.isascii() and c.isalnum()
+# 合図の言葉（と語尾）のあとに残ってよい字: 句読点・記号・空白・絵文字（Unicode の P・S・Z の類）と長音の「ー」。
+# 問い（? ？）と、語をつなぐ - _ は除く（「sleep?」「sleep-mode」「sleep_x」は合図でない）。比べるのは NFKC の後
+_NOT_TRAILING = set("?-_")
+
+
+def _only_trailing(rest):
+    for c in rest:
+        if c == "ー":
+            continue
+        if c in _NOT_TRAILING or unicodedata.category(c)[0] not in "PSZ":
+            return False
+    return True
 
 
 def match_signal(prompt, cfg):
     """合図なら (モード, 当たった合図の言葉, 合図の原文)、そうでなければ None。
 
-    1 行で、前後の空白（全角も）を除いた頭が合図の言葉で始まり、全体が max_chars 字以下のときだけ。英字は大文字・小文字・
-    全角を区別しない（NFKC + casefold）。英数字で終わる合図の直後に英数字が続けば、語の途中とみて合図にしない（sleepy）。
-    両方のモードに当たれば、長い合図の言葉の方。
+    1 行で、前後の空白（全角も）を除いた頭が合図の言葉で始まり、全体が max_chars 字以下で、合図の言葉のあとに残るのが
+    「語尾（mode.tails）を 0 個か 1 個」＋「句読点・記号・空白・絵文字だけ（? ？ - _ を除く）」のときだけ。
+    頭が一致するだけの短い普通の文（「sleep.md を読んで」「おやすみの間の手順は？」）で切り替えないため。
+    英字は大文字・小文字・全角を区別しない（NFKC + casefold）。両方のモードに当たれば、長い合図の言葉の方。
     """
     if not isinstance(prompt, str):
         return None
@@ -294,15 +313,16 @@ def match_signal(prompt, cfg):
     if not is_typed(s):
         return None
     n = _norm(s)
+    tails = sorted({_norm(t) for t in cfg.get("tails", []) if t.strip()}, key=len, reverse=True)
     best = None
     for mode in MODES:
         for word in cfg["signals"][mode]:
             w = _norm(word.strip())
             if not w or not n.startswith(w):
                 continue
-            if _ascii_word_char(w[-1]) and _ascii_word_char(n[len(w):len(w) + 1]):
-                continue
-            if best is None or len(w) > best[3]:
+            rest = n[len(w):]
+            ok = _only_trailing(rest) or any(rest.startswith(t) and _only_trailing(rest[len(t):]) for t in tails)
+            if ok and (best is None or len(w) > best[3]):
                 best = (mode, word, s, len(w))
     return best[:3] if best else None
 
@@ -322,11 +342,22 @@ def instructions(cfg, mode, env):
         return None, f"（{mode} の指示のファイルは設定されていない: mode.files.{mode}）"
     path = expand(p, env)
     try:
-        text = path.read_text(encoding="utf-8")
+        if not path.is_file():  # FIFO・フォルダ・デバイスを開いて hook を止めない
+            raise OSError("普通のファイルでない")
+        with open(path, "rb") as f:
+            data = f.read(READ_MAX + 1)  # 全文は読まない（巨大なファイルで hook を止めない）
+        cut = len(data) > READ_MAX
+        data = data[:READ_MAX]
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError as e:
+            if not cut or e.start < len(data) - 3:
+                raise
+            text = data[:e.start].decode("utf-8")  # 切ったところで割れた最後の 1 字だけ落とす
     except (OSError, UnicodeDecodeError):
         return None, f"指示のファイルが読めない: {path}"
     text = text.strip()
-    if len(text) > FILE_MAX:
+    if cut or len(text) > FILE_MAX:
         text = text[:FILE_MAX] + f"\n\n…（長いので頭の {FILE_MAX} 字だけ。全文は {path} を読む）"
     return text, None
 
@@ -396,8 +427,11 @@ def _default_kitten(env):
     return lambda sock: Kitten(path, sock, KITTEN_TIMEOUT)
 
 
-def paint(env, cfg, mode, own=None, kitten=None):
-    """mode.role のペインを、そのモードの色にする。[(socket, match, 背景, できたか)] を返す。
+def paint(env, cfg, own=None, kitten=None):
+    """mode.role のペインを、いまのモードの色にする。[(socket, match, 背景, できたか)] を返す。
+
+    モードは渡さず、ペインごとにロックの中で記録（mode.json）を読み直す（切り替えのロックを放したあとに別の切り替えが
+    入っても、最後のモードで塗るため）。
 
     claude-state の記録のある（生きている）ペインは、記録の background・idle_background を書き換えてから塗る
     （watch と kitty の watcher が記録の色に塗り直すため）。記録が無ければ own（hook を呼んだペイン (socket, window id)）か、
@@ -425,6 +459,7 @@ def paint(env, cfg, mode, own=None, kitten=None):
             rec = load(state_file(d, sid)) if got else e
             if not rec or rec.get("role") != role:
                 continue
+            mode = current(env, cfg)
             bg = pane_background(mode, cfg, rec.get("state"), colors, base)
             if got:
                 rec["background"] = bg
@@ -434,7 +469,7 @@ def paint(env, cfg, mode, own=None, kitten=None):
             done.append((sock, f"id:{wid}", bg, r is not None))
     if done:
         return done
-    bg = pane_background(mode, cfg, "idle", colors, base)
+    bg = pane_background(current(env, cfg), cfg, "idle", colors, base)
     if own and own[0]:
         target = (own[0], f"id:{own[1]}")
     elif env.get("KITTY_LISTEN_ON"):
@@ -487,7 +522,7 @@ def switch(env, cfg, mode, signal, via, now=None, word=None, session_id=None, wi
                               "from": prev_mode})
     painted = []
     try:
-        painted = paint(env, cfg, mode, own=own, kitten=kitten)
+        painted = paint(env, cfg, own=own, kitten=kitten)
     except Exception as e:  # noqa: BLE001 — 色が塗れなくても切り替えは済んでいる
         log_error(env, f"paint: {type(e).__name__}: {e}")
     logged = False
@@ -557,7 +592,7 @@ def hook_output(event, stdin_text, env, now=None, role_of=None, kitten=None):
         return None
     mode = current(env, cfg)
     try:
-        paint(env, cfg, mode, own=_own_pane(env), kitten=kitten)
+        paint(env, cfg, own=_own_pane(env), kitten=kitten)
     except Exception as e:  # noqa: BLE001
         log_error(env, f"paint: {type(e).__name__}: {e}")
     return {"hookSpecificOutput": {"hookEventName": "SessionStart",

@@ -24,13 +24,14 @@ claude-mode set sleep --reason "手で切り替え"   # 手で切り替える（
 `mode.role` のペインで、ユーザーが打った発言が次をすべて満たすと合図とみる（UserPromptSubmit hook）。
 
 1. 1 行（前後の空白・改行を除いたあと、改行を含まない）。
-2. 前後の空白（全角の空白も）を除いた頭が、合図の言葉（`mode.signals`）で始まる。英字は大文字・小文字・全角を区別しない（NFKC と casefold で比べる）。英字で終わる合図の直後に英数字が続けば、語の途中とみて合図にしない（`sleepy`・`sleep2`）。
-3. 全体が `mode.max_chars` 字（既定 20）以下。
+2. 前後の空白（全角の空白も）を除いた頭が、合図の言葉（`mode.signals`）で始まる。英字は大文字・小文字・全角を区別しない（NFKC と casefold で比べる）。
+3. 合図の言葉のあとに残るのが、「語尾（`mode.tails`。初期値 `ございます`・`なさい`・`します`・`です`・`ー`）を 0 個か 1 個」＋「句読点・記号・空白・絵文字だけ（`。` `！` `.` `〜` `ー` `♪` `…` `、` など。問いの `?` `？` と、語をつなぐ `-` `_` は含めない）」のときだけ。かな・漢字・英数字が残れば合図でない（頭が一致するだけの短い普通の文で切り替えないため）。
+4. 全体が `mode.max_chars` 字（既定 20）以下。
 
 | 発言 | 合図か |
 |---|---|
-| `おはようございます`・`作業開始します`・`おやすみなさい。`・`sleep`・`SLEEP`・`おやすみ！` | 合図 |
-| `おやすみの前に、あの件を見ておいてください…`（長い）、`昨日 sleep の件で`・`mod の sleep 色を…`（文の途中）、`おはよう`＋改行＋続き、`sleepy` | 合図でない |
+| `おはよう`・`おはようございます`・`おはようございます！`・`作業開始`・`作業開始します`・`おやすみ`・`おやすみなさい。`・`おやすみー`・`sleep`・`Sleep.`・`ＳＬＥＥＰ！` | 合図 |
+| `sleep.md を読んで`・`sleep の件どうなった？`・`Sleep mode の仕様は？`・`おやすみの間の手順は？`・`おやすみ前に一点だけ`・`おやすみは延期で`・`おやすみ、じゃなくて続けて`・`sleep-mode`・`sleep_x`・`作業開始時刻は？`・`おやすみ？`・`sleep?`・`おはよう、昨日の件は`・長い文・`おはよう`＋改行＋続き | 合図でない |
 
 - **ほかのペインの発言・サブエージェント（入力に `agent_id`）・役割の目印の無いペインでは何もしない。** ペインの役割は claude-relay・claude-waits と同じ見分け方: claude-state の記録の `role`、まだ無ければ `kitten @ ls` のペインの user var `role`（入れ子の claude なら無し）。
 - **人が打っていない入力では切り替えない。** UserPromptSubmit の hook の入力には「だれが打ったか」の項目が無いので、文の印で見分ける: `<cross-session-message`・`<agent-message`・`<teammate-message`・`<task-notification`・`<relay-message`・`<system-reminder`・`[SYSTEM NOTIFICATION`・`[relay-wake ids=`・`[claude-kitty disk]`（claude-presence と claude-prompt-suffix の印と同じ）。これらは包みの分だけで 20 字を超えるので、長さの決まりでも外れる。
@@ -49,7 +50,7 @@ claude-mode set sleep --reason "手で切り替え"   # 手で切り替える（
    ```
 
    - すでに同じモードなら、状態とログの行は変えず「[claude-mode] すでに sleep です（2026-11-30 05:10 JST から）。」だけ（ファイルは渡さない。色は当て直す）。
-   - 指示のファイルが無い・読めないときも切り替えは行い、「指示のファイルが読めない: <パス>」と渡す。9000 字を超えるファイルは頭だけ渡し、全文のパスを添える。
+   - 指示のファイルが無い・読めないときも切り替えは行い、「指示のファイルが読めない: <パス>」と渡す。9000 字を超えるファイルは頭だけ渡し、全文のパスを添える（読むのは頭の 36000 バイトまで）。普通のファイルでないもの（FIFO・フォルダなど）は開かず「読めない」とする。
 4. `mode.log` があれば、その末尾に `MODE: sleep 2026-11-30 05:10 JST 「おやすみなさい。」` を 1 行足す（「」の中は発言の原文。`set` は `--reason` か `claude-mode set`）。時刻は手元の時間帯（`TZ`）で、略称を付ける。
 
 ## 要約・起動し直しのあと（SessionStart）
@@ -70,6 +71,7 @@ sleep のあいだ、`mode.role` のペインの背景を `mode.colors.sleep`（
 - claude-mode は切り替えのとき、`mode.role` の生きている記録の `background`・`idle_background` を書き換えてから（セッションごとのロックの中で）`kitten @ set-colors --match id:<ペイン> background=…` する。記録が無ければ、hook を呼んだペイン（`KITTY_WINDOW_ID`）か、`set` では `$KITTY_LISTEN_ON` の `var:role=<役割>` を塗る。
 - claude-state は記録を書くとき、色を `lib/mode.py` の `state_background()` で選ぶ。sleep のあいだ `mode.role` のペインは、working・done・idle とも sleep 色になる。**待受中（waiting）だけは待受中の色のまま**（人に見てほしい唯一の合図なので）。`claude-state repaint` も同じ色を使う。
 - そのため、claude-state の状態が変わっても、設定の読み直しのあとも、sleep 色が戻る。SessionStart でも当て直す。
+- mode を止めた（`enabled` を `false` にした・`role` を外した）あとは、`claude-state repaint` で色を状態の色に戻す（止めたあとは claude-mode が塗り直さないため）。
 - kitty が無い・ペインが見つからない・kitten が失敗したときは黙って何もしない（kitten の呼び出しは 1.5 秒で打ち切る）。使う kitten @ は `set-colors` と、役割を調べるときの `ls` だけ。
 
 ## hook の登録

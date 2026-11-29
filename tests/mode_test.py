@@ -124,9 +124,12 @@ class Signal(Base):
 
     def test_signals(self):
         self.write_cfg()
-        for text, want in [("おはようございます", "active"), ("おはよう", "active"), ("作業開始します", "active"),
-                           ("おやすみなさい。", "sleep"), ("おやすみ", "sleep"), ("sleep", "sleep"),
-                           ("SLEEP", "sleep"), ("Sleep!", "sleep"), ("ＳＬＥＥＰ", "sleep"), ("おやすみ！", "sleep"),
+        for text, want in [("おはよう", "active"), ("おはようございます", "active"), ("おはようございます！", "active"),
+                           ("作業開始", "active"), ("作業開始します", "active"),
+                           ("おやすみ", "sleep"), ("おやすみなさい。", "sleep"), ("おやすみー", "sleep"),
+                           ("sleep", "sleep"), ("Sleep.", "sleep"), ("ＳＬＥＥＰ！", "sleep"), ("SLEEP", "sleep"),
+                           ("Sleep!", "sleep"), ("ＳＬＥＥＰ", "sleep"), ("おやすみ！", "sleep"), ("おやすみ〜♪", "sleep"),
+                           ("おやすみなさい…", "sleep"), ("おはよう😊", "active"), ("おやすみ、", "sleep"),
                            ("　おやすみ　", "sleep"), ("おやすみ\n", "sleep"), ("  sleep  ", "sleep")]:
             self.assertEqual(self.match(text), want, text)
 
@@ -138,18 +141,31 @@ class Signal(Base):
                      "おはよう\nあと一つ", "sleep\nmore",                            # 改行入り
                      "sleepy", "sleep2", "sleeping",                                 # 英字の語の途中
                      "<cross-session-message from=x>おやすみ", "[relay-wake ids=1]",  # 人が打っていない
-                     "/sleep"]:
+                     "/sleep",
+                     # 頭が一致するだけの短い普通の文（レビューで計測した 10 個）と問い
+                     "sleep.md を読んで", "sleep の件どうなった？", "Sleep mode の仕様は？", "おやすみの間の手順は？",
+                     "おやすみ前に一点だけ", "おやすみは延期で", "おやすみ、じゃなくて続けて", "sleep-mode", "sleep_x",
+                     "作業開始時刻は？", "おやすみ？", "sleep?", "おはよう、昨日の件は", "おやすみなさいませ",
+                     "おはようございますか"]:
             self.assertIsNone(self.match(text), repr(text))
 
     def test_length_limit_and_custom(self):
         self.write_cfg()
-        self.assertEqual(self.match("おやすみ" + "あ" * 16), "sleep")      # 20 字ちょうど
-        self.assertIsNone(self.match("おやすみ" + "あ" * 17))             # 21 字
+        self.assertEqual(self.match("おやすみ" + "！" * 16), "sleep")     # 20 字ちょうど
+        self.assertIsNone(self.match("おやすみ" + "！" * 17))             # 21 字
         self.write_cfg(signals={"sleep": ["寝ます"]}, max_chars=5)
         self.assertEqual(self.match("寝ます"), "sleep")
         self.assertIsNone(self.match("おやすみ"))                         # 置き換えた
         self.assertEqual(self.match("おはよう"), "active")                # 書かないモードは初期値のまま
         self.assertIsNone(self.match("寝ますね、では"))
+        self.write_cfg(tails=["ね"])
+        self.assertEqual(self.match("おやすみね！"), "sleep")
+        self.assertIsNone(self.match("おやすみなさい"))                    # 語尾を置き換えた
+        self.write_cfg(tails=[])
+        self.assertIsNone(self.match("おはようございます"))
+        self.assertEqual(self.match("おはよう。"), "active")
+        self.write_cfg(tails="ね")
+        self.assertEqual(M.load_config(self.env)[0]["tails"], M.DEFAULTS["tails"])
 
     def test_signal_text_is_whole_prompt(self):
         self.write_cfg()
@@ -306,6 +322,64 @@ class Switch(Base):
         self.assertIn(f"全文は {self.sleep_md} を読む", ctx)
         self.assertLess(len(ctx), M.FILE_MAX + 300)
 
+    def test_instruction_file_not_regular_or_huge(self):
+        fifo = self.d / "proj" / "fifo.md"
+        os.mkfifo(fifo)
+        for target in (fifo, self.d / "proj"):
+            self.write_cfg({"role": "aom-master", "files": {"sleep": str(target)}})
+            M.state_path(self.env).unlink(missing_ok=True)
+            ctx = self.prompt("おやすみ")["hookSpecificOutput"]["additionalContext"]  # FIFO を開けば、ここで止まる
+            self.assertIn(f"指示のファイルが読めない: {target}", ctx)
+        big = self.d / "proj" / "big.md"
+        with open(big, "wb") as f:
+            f.write(("い" * 1000 + "\n").encode() * 20000)                   # 約 60 MB
+        real_open = open
+        sizes = []
+
+        class Spy:
+            def __init__(self, f):
+                self.f = f
+            def read(self, n=-1):
+                sizes.append(n)
+                return self.f.read(n)
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                self.f.close()
+        import builtins
+        from unittest import mock
+        with mock.patch.object(builtins, "open", lambda p, *a, **k: Spy(real_open(p, *a, **k)) if str(p) == str(big) else real_open(p, *a, **k)):
+            body, note = M.instructions({"files": {"sleep": str(big)}}, "sleep", self.env)
+        self.assertIsNone(note)
+        self.assertEqual(sizes, [M.READ_MAX + 1])                         # 全文は読まない
+        self.assertIn(f"全文は {big} を読む", body)
+        self.assertTrue(body.startswith("い" * 1000))
+        # 切ったところで割れた最後の 1 字は落として読む（読めない扱いにしない）
+        odd = self.d / "proj" / "odd.md"
+        odd.write_bytes(b"a" + "い".encode() * (M.READ_MAX // 3 + 10))
+        body, note = M.instructions({"files": {"sleep": str(odd)}}, "sleep", self.env)
+        self.assertIsNone(note)
+        bad = self.d / "proj" / "bad.md"
+        bad.write_bytes(b"\xff\xfe abc")
+        self.assertIsNotNone(M.instructions({"files": {"sleep": str(bad)}}, "sleep", self.env)[1])
+
+    def test_paint_uses_latest_mode(self):
+        """switch がロックを放したあとに別の切り替えが入っても、paint は記録の最新のモードで塗る。"""
+        env = dict(self.env, KITTY_WINDOW_ID="7", KITTY_LISTEN_ON="unix:/fake/kitty-1")
+        self.prompt("おやすみ", env=env)
+        real = M.paint
+
+        def racing(env_, cfg, **kw):
+            p = M.state_path(env_)
+            rec = json.loads(p.read_text())
+            p.write_text(json.dumps(dict(rec, mode="active")))          # 割り込んだ「おはよう」
+            return real(env_, cfg, **kw)
+        from unittest import mock
+        self.kit.calls.clear()
+        with mock.patch.object(M, "paint", racing):
+            M.switch(env, self.cfg(), "sleep", "sleep", "test", now=NOW, own=("unix:/fake/kitty-1", 7), kitten=self.kit)
+        self.assertEqual(self.kit.backgrounds(), [("unix:/fake/kitty-1", "id:7", f"background={BASE}")])
+
     def test_broken_state_file(self):
         p = M.state_path(self.env)
         p.parent.mkdir(parents=True)
@@ -441,12 +515,13 @@ class StateRecords(Base):
 class ClaudeStateTogether(Base):
     """bin/claude-state の hook が、sleep のあいだ mode.role のペインを sleep 色で記録・塗る（偽の kitten）。"""
 
-    def run_state(self, event, role):
+    def run_state(self, event, role, extra=None):
         kitten, calls = fake_kitten(self.d, ls_with(role))
         env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE_", "KITTY_"))}
         env.update(self.env, CLAUDE_KITTY_KITTEN=str(kitten), CLAUDE_STATE_SKIP_NESTED_CHECK="1",
                    KITTY_WINDOW_ID="4", KITTY_LISTEN_ON="unix:/fake/kitty-1")
-        r = subprocess.run([sys.executable, str(STATE_BIN), "hook", event], input=json.dumps({"session_id": "s1"}),
+        r = subprocess.run([sys.executable, str(STATE_BIN), "hook", event],
+                           input=json.dumps(dict({"session_id": "s1"}, **(extra or {}))),
                            capture_output=True, text=True, env=env, timeout=20)
         self.assertEqual((r.returncode, r.stdout), (0, ""), r.stderr)
         rec = json.loads((self.d / "run" / "claude-state" / "s1.json").read_text())
@@ -466,6 +541,61 @@ class ClaudeStateTogether(Base):
         # ペインを見ている（偽の ls で入力先）ので done にならず idle。どちらでも sleep 色
         self.assertEqual((rec["state"], rec["background"], rec["idle_background"]), ("idle", SLEEP, SLEEP))
         self.assertEqual(cols[-1], f"background={SLEEP}")
+
+    def expected(self, state, base=BASE):
+        from state import background_for, merge_colors
+        return background_for(state, merge_colors(None), base)
+
+    def test_without_mode_section_same_as_before(self):
+        """mode の節が無い・設定が壊れているとき、claude-state の色は mode の導入前と同じ（状態の色だけ）。"""
+        from state import DEFAULT_BASE
+        for text, base in ((json.dumps({"view": {}}), BASE), ("{broken", DEFAULT_BASE)):
+            self.cfg_path.write_text(text)
+            for event, state in (("UserPromptSubmit", "working"), ("Notification", "waiting")):
+                rec, cols = self.run_state(event, "aom-master",
+                                           {"notification_type": "permission_prompt"} if event == "Notification" else None)
+                self.assertEqual((rec["state"], rec["background"], rec["idle_background"]),
+                                 (state, self.expected(state, base), base), text)
+                self.assertEqual(cols, [f"background={self.expected(state, base)}"])
+            (self.d / "run" / "claude-state" / "s1.json").unlink()
+
+    def test_waiting_keeps_its_color_in_sleep(self):
+        self.write_cfg()
+        M.switch(self.env, self.cfg(), "sleep", "おやすみ", "test", now=NOW, kitten=self.kit)
+        rec, cols = self.run_state("UserPromptSubmit", "aom-master")
+        self.assertEqual((rec["background"], cols[-1]), (SLEEP, f"background={SLEEP}"))
+        rec, cols = self.run_state("Notification", "aom-master", {"notification_type": "permission_prompt"})
+        self.assertEqual((rec["state"], rec["background"], rec["idle_background"]), ("waiting", "#2e2a22", SLEEP))
+        self.assertEqual(cols[-1], "background=#2e2a22")
+
+    def test_repaint_cli_uses_sleep_color(self):
+        self.write_cfg()
+        self.run_state("UserPromptSubmit", "aom-master")
+        M.switch(self.env, self.cfg(), "sleep", "おやすみ", "test", now=NOW, kitten=self.kit)
+        kitten, calls = fake_kitten(self.d, ls_with("aom-master"))
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE_", "KITTY_"))}
+        env.update(self.env, CLAUDE_KITTY_KITTEN=str(kitten))
+        r = subprocess.run([sys.executable, str(STATE_BIN), "repaint", "--to", "unix:/fake/kitty-1"],
+                           capture_output=True, text=True, env=env, timeout=20)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f"window 4: {SLEEP}", r.stdout)
+        self.assertIn(["@", "--to", "unix:/fake/kitty-1", "set-colors", "--match", "id:4", f"background={SLEEP}"],
+                      read_calls(calls))
+
+    def test_state_falls_back_when_mode_unloadable(self):
+        loader = importlib.machinery.SourceFileLoader("claude_state_cli_mode", str(STATE_BIN))
+        spec = importlib.util.spec_from_loader("claude_state_cli_mode", loader)
+        cs = importlib.util.module_from_spec(spec)
+        loader.exec_module(cs)
+        self.write_cfg()
+        M.switch(self.env, self.cfg(), "sleep", "おやすみ", "test", now=NOW, kitten=self.kit)
+        from state import merge_colors
+        c = {"colors": merge_colors(None), "base": BASE}
+        self.assertEqual(cs.pane_bg(self.env, "aom-master", "working", c), SLEEP)
+        from unittest import mock
+        with mock.patch.dict(sys.modules, {"mode": None}):                 # import mode が ImportError になる
+            self.assertEqual(cs.pane_bg(self.env, "aom-master", "working", c), "#22282e")
+            self.assertEqual(cs.pane_bg(self.env, "aom-master", "idle", c), BASE)
 
     def test_other_role_unaffected(self):
         self.write_cfg()
