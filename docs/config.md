@@ -1,6 +1,6 @@
 # 設定ファイル（config.json）
 
-claude-kitty のツールは、1 つの設定ファイルの節（`view`・`kitty`・`browser`・`state`・`lang`・`guard_hook`・`session_stats`・`roster`・`relay`・`model_policy`・`disk_watch`・`statusline`・`waits`・`prompt_suffix`）から読みます。
+claude-kitty のツールは、1 つの設定ファイルの節（`view`・`kitty`・`browser`・`state`・`lang`・`guard_hook`・`session_stats`・`roster`・`relay`・`model_policy`・`disk_watch`・`statusline`・`waits`・`prompt_suffix`・`mode`）から読みます。
 **どの節も、どの項目も省けます。** ファイルが無ければ、すべて下の表の既定値で動きます。
 
 - 場所: `$CLAUDE_KITTY_CONFIG` > `$XDG_CONFIG_HOME/claude-kitty/config.json` > `~/.config/claude-kitty/config.json`。リポジトリの外に置きます（手元の役割名やパスが入るため）。
@@ -269,6 +269,23 @@ hook は `tools/install.sh --hooks=lang` と明示したときだけ入ります
 | `screenshot_max_age_min` | `120` | 一番新しいものがこの分数より古ければ「新しいスクリーンショットは無い（最新は…）」と書く。`null` で古さを問わない |
 
 - 正しくない項目はその項目だけ既定に戻し、正しくない略号は使わない（`claude-kitty doctor` の「設定: prompt_suffix」が NG）。止めるのは環境変数 `CLAUDE_PROMPT_SUFFIX=off`。
+
+## mode（claude-mode: ユーザーの活動のモード）
+
+任意の `bin/claude-mode`（`tools/install.sh --hooks=mode` で hook を入れたときだけ働く。[mode.md](mode.md)）のモード（`active` / `sleep`）の合図・指示のファイル・色を決める。
+節が無い・`enabled` が `false`・`role` が空なら、hook は何も読まず何も書かない（`claude-mode get` は `active`）。
+
+| 項目 | 既定 | 意味 |
+|---|---|---|
+| `enabled` | `true` | `false` で止める（`role` を書いても働かない） |
+| `role` | `""` | 合図を聞く役割（kitty のペインの `--var role=<名前>`。ふつうは統括）。このペインの、人が打った発言だけを合図とみる。空なら止める |
+| `signals.active` / `signals.sleep` | `["おはよう", "作業開始"]` / `["おやすみ", "sleep"]` | 合図の言葉のリスト（文字列 1 つでもよい）。書いたモードだけ置き換える。発言が 1 行で、前後の空白を除いた頭がこの言葉で始まり、`max_chars` 字以下のときだけ合図（英字は大文字・小文字・全角を区別しない。英字の合図の直後に英数字が続けば語の途中とみる） |
+| `max_chars` | `20` | 合図とみる発言の長さの上限（1〜200 字。前後の空白を除いて数える） |
+| `files.active` / `files.sleep` | `null` | そのモードの指示のファイル（`~` を使える）。切り替えたときと、要約・起動し直し（SessionStart）のときに中身を会話に渡す（頭の 9000 字まで）。`null` なら渡さない。claude-mode は読むだけ |
+| `colors.sleep` | `"#2a2438"` | sleep のあいだの `role` のペインの背景（`#rrggbb`）。待受中（waiting）の色だけはそのまま。active では claude-state の状態の色に戻る |
+| `log` | `null` | 切り替えのたびに `MODE: sleep 2026-11-30 05:10 JST 「合図の原文」` を 1 行足すファイル（`~` を使える。フォルダは作らない）。`null` なら書かない |
+
+- 正しくない項目はその項目だけ既定に戻し、`<runtime_dir>/claude-mode/errors.log` に残す（`claude-kitty doctor` の「設定: mode」が NG）。
 
 ## 設定ファイルの外のもの
 

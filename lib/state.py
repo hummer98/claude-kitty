@@ -500,8 +500,9 @@ def format_list(rows):
     return "\n".join(out)
 
 
-def repaint_ops(entries, sock, colors, base, alive=lambda e: True):
-    """記録から塗り直す [(window id, 背景色)]。同じペインに記録が 2 つあれば新しい方。"""
+def repaint_ops(entries, sock, colors, base, alive=lambda e: True, bg_of=None):
+    """記録から塗り直す [(window id, 背景色)]。同じペインに記録が 2 つあれば新しい方。
+    bg_of（記録 → 色）を渡せばそれで決める（claude-mode の sleep 色を含めるため）。"""
     best = {}
     for e in entries:
         w = e.get("window")
@@ -509,7 +510,7 @@ def repaint_ops(entries, sock, colors, base, alive=lambda e: True):
             continue
         if w not in best or (e.get("updated") or 0) > (best[w].get("updated") or 0):
             best[w] = e
-    return [(w, background_for(e.get("state"), colors, base)) for w, e in sorted(best.items())]
+    return [(w, bg_of(e) if bg_of else background_for(e.get("state"), colors, base)) for w, e in sorted(best.items())]
 
 
 def strip_mark(title):

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """~/.claude/settings.json の hooks に、claude-kitty の hook を足す・外す・調べる（tools/install.sh と claude-kitty doctor が使う）。
 
-  python3 tools/merge_hooks.py --settings PATH --repo DIR [--parts state,lang,guard,relay,model,suffix,waits] [--uninstall] [--dry-run] [--check]
+  python3 tools/merge_hooks.py --settings PATH --repo DIR [--parts state,lang,guard,relay,model,suffix,waits,mode] [--uninstall] [--dry-run] [--check]
 
 - 既存のキーと既存の hook は消さない。同じツールの同じ hook（下の「同じ」）が既にあれば足さない。
 - 「同じ」は command の最初の語のファイル名と、残りの引数で比べる（`claude-state hook Stop` と
@@ -48,8 +48,11 @@ PARTS = {
     # 待ちと定例の台帳の、その役割の登録中の待ちを見せる（docs/waits.md。--hooks=waits と明示したときだけ）
     "waits": [("SessionStart", None, "claude-waits", ["hook", "SessionStart"]),
               ("UserPromptSubmit", None, "claude-waits", ["hook", "UserPromptSubmit"])],
+    # ユーザーの活動のモード（active / sleep）の合図と、要約・起動し直しのあとの受け渡し（docs/mode.md。--hooks=mode と明示したときだけ）
+    "mode": [("UserPromptSubmit", None, "claude-mode", ["hook", "UserPromptSubmit"]),
+             ("SessionStart", None, "claude-mode", ["hook", "SessionStart"])],
 }
-OPTIONAL = ("relay", "model", "suffix", "waits")  # 省いたときには入れない（使う人だけのもの）
+OPTIONAL = ("relay", "model", "suffix", "waits", "mode")  # 省いたときには入れない（使う人だけのもの）
 TIMEOUT = 10
 
 
@@ -244,7 +247,7 @@ def write(path, data, now=None):
 
 
 def parse_parts(text):
-    # 省いたときは relay・model・suffix（使う人だけのもの）を除いた全部
+    # 省いたときは relay・model・suffix・waits・mode（使う人だけのもの）を除いた全部
     parts = [p.strip() for p in (text or "").split(",") if p.strip()] or [p for p in PARTS if p not in OPTIONAL]
     bad = [p for p in parts if p not in PARTS]
     if bad:

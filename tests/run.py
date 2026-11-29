@@ -4002,6 +4002,7 @@ SIDE_TESTS = {
     "prompt_suffix_test": "PromptSuffix",
     "waits_test": "Waits",
     "records_test": "Records",
+    "mode_test": "Mode",
 }
 
 

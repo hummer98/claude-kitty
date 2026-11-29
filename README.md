@@ -37,7 +37,7 @@ git clone https://github.com/hummer98/claude-kitty ~/claude-kitty
 claude-kitty doctor                       # 足りないものと直し方を 1 行ずつ出す（NG が無ければ終了コード 0）
 ```
 
-- `install.sh` が行うこと: `bin/` のコマンドを `~/.local/bin` にリンク、`~/.claude/settings.json` に hook（`claude-state`・`claude-guard`。返答の言語を調べる `claude-lang-check` は `--hooks=lang`、文の最後の略号を効かせる `claude-prompt-suffix` は `--hooks=suffix`、待ちの台帳を見せる `claude-waits` は `--hooks=waits` と明示したときだけ）を足す、kitty.conf の末尾に `include …/kitty/claude-kitty.conf`（macOS は `claude-kitty-macos.conf`）の 1 行を足す、常駐を入れる（Linux は systemd のユーザーユニット、macOS は launchd の LaunchAgent）。部品ごとに `--links` `--hooks[=state,lang,guard,suffix]` `--kitty` `--systemd` `--launchd` で選べる。hook の command はリポジトリの `bin/` の絶対パスで書く（PATH に頼らない）。
+- `install.sh` が行うこと: `bin/` のコマンドを `~/.local/bin` にリンク、`~/.claude/settings.json` に hook（`claude-state`・`claude-guard`。返答の言語を調べる `claude-lang-check` は `--hooks=lang`、文の最後の略号を効かせる `claude-prompt-suffix` は `--hooks=suffix`、待ちの台帳を見せる `claude-waits` は `--hooks=waits`、活動のモードを切り替える `claude-mode` は `--hooks=mode` と明示したときだけ）を足す、kitty.conf の末尾に `include …/kitty/claude-kitty.conf`（macOS は `claude-kitty-macos.conf`）の 1 行を足す、常駐を入れる（Linux は systemd のユーザーユニット、macOS は launchd の LaunchAgent）。部品ごとに `--links` `--hooks[=state,lang,guard,suffix,waits,mode]` `--kitty` `--systemd` `--launchd` で選べる。hook の command はリポジトリの `bin/` の絶対パスで書く（PATH に頼らない）。
 - 既にあるものは壊さない: 別のファイルは上書きせず、既存の hook とキーは残し、同じ hook は二重に足さない。書き換える設定は `<名前>.bak-<日時>` に残す。何度流しても同じで、`--uninstall` で同じ部品を外せる。
 - kitty の設定（リモート操作とソケット）は kitty を起動し直してから効く。そのあと `claude-kitty` で kitty を開き、`claude-kitty doctor` をもう一度。
 - 役割名などの設定は `~/.config/claude-kitty/config.json`（無くても既定値で動く）。全項目の例は [config.example.json](config.example.json)、意味と既定値は [docs/config.md](docs/config.md)。
@@ -62,6 +62,7 @@ claude-kitty doctor                       # 足りないものと直し方を 1 
 | `bin/claude-statusline` | 任意。Claude Code のステータス行の 1 行: 名前（claude-state の色）・モデル・いまの会話の長さ（`ctx 380k`、20 万・40 万で色）・`sub: N`・統括だけ週の使用量（残り時間と %、85 % 超で橙・95 % 超で赤）。`settings.json` の `statusLine` に自分で入れるか `tools/install.sh --statusline`（[docs/statusline.md](docs/statusline.md)） | なし |
 | `bin/claude-roster` | kitty の中のセッションの名簿を保ち、kitty を起動し直したあとに元の配置・フォルダ・モデル・会話へ戻す。役目を終えた担当は `sleep` で止めてペインを閉じ、名簿に残しておいて `wake` で会話ごと戻す。`status` は 2 時間を超えて続く背景のシェルも出す（`claude-kitty doctor` も同じ）（[docs/roster.md](docs/roster.md)） | プロセスの情報（`lib/proc.py`）、保護する窓の確認だけ KWin |
 | `bin/claude-waits` | 待ちと定例の台帳。PR のレビュー・コマンドの成功・毎朝の時刻などの待ちをセッションが登録し、LLM でない常駐（`claude-waits run`）が調べて、成立したら持ち主の役割の受信箱（claude-relay）に届ける。セッションの中で polling しない（[下の節](#claude-waits待ちと定例の台帳)、[docs/waits.md](docs/waits.md)） | 常駐は systemd のユーザーユニット（macOS は launchd） |
+| `bin/claude-mode` | 任意。ユーザーの活動のモード（`active` / `sleep`）を持つ。決めた役割（設定 `mode.role`、ふつうは統括）のペインでの短い合図（`おはよう`・`おやすみ` など）で切り替え、そのモードの指示のファイル（プロジェクトの側に置く）を会話に渡し、sleep のあいだペインの背景を sleep 色にする。要約・起動し直しのあとも渡し直す。`claude-mode` でだれでもいまのモードを読める。`tools/install.sh --hooks=mode`（[docs/mode.md](docs/mode.md)） | なし |
 
 テスト: `python3 tests/run.py`（これ 1 つで全部。標準ライブラリだけで、kitty や Chrome は使わない。GitHub Actions も同じものを回す）
 

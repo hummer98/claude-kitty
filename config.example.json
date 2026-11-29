@@ -133,5 +133,14 @@
     "screenshot_by_cwd": {},
     "screenshot_names": null,
     "screenshot_max_age_min": 120
+  },
+  "mode": {
+    "enabled": false,
+    "role": "main",
+    "signals": {"active": ["おはよう", "作業開始"], "sleep": ["おやすみ", "sleep"]},
+    "max_chars": 20,
+    "files": {"active": null, "sleep": null},
+    "colors": {"sleep": "#2a2438"},
+    "log": null
   }
 }

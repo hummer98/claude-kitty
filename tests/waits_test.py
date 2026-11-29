@@ -1091,7 +1091,7 @@ class Integration(Base):
         self.assertEqual(M.status(new)["waits"], ("all", []))
         self.assertNotIn("waits", M.parse_parts(""))  # --all には入れない
         text = (ROOT / "tools/install.sh").read_text()
-        self.assertIn('"suffix","waits"}', text)
+        self.assertIn('"suffix","waits","mode"}', text)
         self.assertIn("hook_parts=state,guard;", text)
 
     def test_units_exist(self):

@@ -1,0 +1,95 @@
+#!/usr/bin/env python3
+"""ユーザーの活動のモード（active = 起きて作業している／sleep = 寝ている）。
+
+  claude-mode [get] [--json]           いまのモードを 1 語で出す（記録・設定が無ければ active）。だれでも読める
+  claude-mode set active|sleep [--reason TEXT]
+                                       手で切り替える（状態・色・ログの行は合図と同じ。指示の文を stdout に出す）
+  claude-mode hook UserPromptSubmit|SessionStart
+                                       Claude Code の hook（stdin に hook の JSON）。設定 mode.role のペインでだけ働く。
+                                       何が起きても exit 0
+
+設定は config.json の mode の節（docs/mode.md）。終了コード: 0 = できた、1 = 設定が無い・書けない、2 = 引数の誤り。
+"""
+import json
+import os
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
+
+
+def cmd_hook(event, env):
+    """stdout には渡すときの JSON だけを出す（SessionStart・UserPromptSubmit では stdout が文脈に入るため）。"""
+    M = None
+    try:
+        import mode as M
+        text = "" if sys.stdin is None or sys.stdin.isatty() else sys.stdin.read()
+        out = M.hook_output(event, text, env)
+        if out:
+            sys.stdout.write(json.dumps(out))  # ASCII だけにする（端末の文字コードで書けず落ちて exit 0 を破らないため）
+            sys.stdout.flush()
+    except BaseException as e:  # noqa: BLE001 — hook は Claude Code を止めない
+        if M is not None:
+            M.log_error(env, f"hook {event}: {type(e).__name__}: {e}")
+    return 0
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    env = os.environ
+    if argv == ["--version"]:
+        from version import handle_version
+        handle_version(argv, "claude-mode")
+        return 0
+    if len(argv) == 2 and argv[0] == "hook":  # hook は毎ターン走るので、argparse を読み込まない
+        return cmd_hook(argv[1], env)
+    import argparse
+    import mode as M
+
+    class Parser(argparse.ArgumentParser):
+        def error(self, message):
+            print(f"claude-mode: {message}（claude-mode --help）", file=sys.stderr)
+            sys.exit(2)
+
+    ap = Parser(prog="claude-mode", description="ユーザーの活動のモード active / sleep（docs/mode.md）")
+    sub = ap.add_subparsers(dest="cmd", parser_class=Parser)
+    g = sub.add_parser("get", help="いまのモードを 1 語で出す")
+    g.add_argument("--json", action="store_true", help="since・合図の原文・どこで切り替えたか、も")
+    s = sub.add_parser("set", help="手で切り替える")
+    s.add_argument("mode", choices=M.MODES)
+    s.add_argument("--reason", help="理由（ログの行の「」に入る。既定は claude-mode set）")
+    sub.add_parser("hook").add_argument("event")
+    ap.add_argument("--json", action="store_true", help=argparse.SUPPRESS)  # 引数なしの claude-mode --json
+    o = ap.parse_args(argv)
+
+    if o.cmd == "hook":
+        return cmd_hook(o.event, env)
+    cfg, problems = M.load_config(env)
+    if o.cmd in (None, "get"):
+        mode = M.current(env, cfg)
+        if getattr(o, "json", False):
+            rec = M.read_state(env) if cfg["on"] else None
+            out = {"mode": mode, "configured": cfg["on"], "recorded": rec is not None, "role": cfg["role"] or None}
+            for k in ("since", "at", "signal", "word", "via", "session_id", "window", "reason", "from"):
+                out[k] = (rec or {}).get(k)
+            print(json.dumps(out, ensure_ascii=False))
+        else:
+            print(mode)
+        return 0
+    for p in problems:
+        print(f"claude-mode: 設定: {p}", file=sys.stderr)
+    if not cfg["on"]:
+        print("claude-mode: mode の設定が無いか無効（mode.role と mode.enabled。docs/mode.md）", file=sys.stderr)
+        return 1
+    try:
+        r = M.switch(env, cfg, o.mode, (o.reason or "claude-mode set").replace("\n", " ").strip() or "claude-mode set",
+                     "set", reason=o.reason, session_id=env.get("CLAUDE_CODE_SESSION_ID") or None)
+    except OSError as e:
+        print(f"claude-mode: {e}", file=sys.stderr)
+        return 1
+    print(r["text"])
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

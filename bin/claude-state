@@ -164,8 +164,9 @@ def _apply(event, payload, env, now, d, sid, wid, sock):
     if new["state"] == "done" and viewing(osw_list, wid):
         new = transition(new, "seen", {}, now)
     # watcher（kitty の中）は設定を読まないので、done から戻す色と、今の色（設定の読み直しで消えたら塗り直す）を記録に持たせる
-    new["idle_background"] = background_for("idle", c["colors"], c["base"])
-    new["background"] = background_for(new["state"], c["colors"], c["base"])
+    # ユーザーの活動のモード（claude-mode）が sleep なら、mode.role のペインは sleep 色（lib/mode.py。記録の色が正なので、ここで選ぶ）
+    new["idle_background"] = pane_bg(env, new.get("role"), "idle", c)
+    new["background"] = pane_bg(env, new.get("role"), new["state"], c)
     new["done_dwell"] = c["done_dwell"]  # done のペインにフォーカスがこれだけ続いたら見たとする（watcher が使う）
     # 同じペインの古い記録（/clear で新しいセッションになったなど）は消す（古い waiting で印が残らないよう）
     stale_waiting = False
@@ -183,12 +184,21 @@ def _apply(event, payload, env, now, d, sid, wid, sock):
             and not any(e.get("window") == pw and e.get("socket") == sock for e in all_states(d))):
         kit("set-colors", "--match", f"id:{pw}", f"background={c['base']}")
     if (prev or {}).get("state") != new["state"] or (prev or {}).get("window") != wid:
-        kit("set-colors", "--match", f"id:{wid}", f"background={background_for(new['state'], c['colors'], c['base'])}")
+        kit("set-colors", "--match", f"id:{wid}", f"background={new['background']}")
     if was_waiting != (new["state"] == "waiting") or stale_waiting:
         with state_lock(d) as got:
             if got:
                 refresh_marks(kit, d, c["left"])
     return new["state"]
+
+
+def pane_bg(env, role, state, c):
+    """記録と塗る色。claude-mode の sleep のときは mode.role のペインを sleep 色に（読めなければ状態の色）。"""
+    try:
+        from mode import state_background
+    except Exception:  # noqa: BLE001 — lib/mode.py が読めなくても色は付ける
+        return background_for(state, c["colors"], c["base"])
+    return state_background(env, role, state, c["colors"], c["base"])
 
 
 def cmd_hook(event, env):
@@ -434,7 +444,8 @@ def main(argv=None):
             return 1
         c = conf(env)
         kit = Kitten(kitten_path(env), sock, KITTEN_TIMEOUT)
-        for wid, bg in repaint_ops(all_states(state_dir(env)), sock, c["colors"], c["base"], alive):
+        for wid, bg in repaint_ops(all_states(state_dir(env)), sock, c["colors"], c["base"], alive,
+                                   bg_of=lambda e: pane_bg(env, e.get("role"), e.get("state"), c)):
             ok = kit("set-colors", "--match", f"id:{wid}", f"background={bg}") is not None
             print(f"window {wid}: {bg}{'' if ok else ' (失敗)'}")
         return 0

@@ -27,7 +27,7 @@ AGENTS = ["claude-kitty.state-watch", "claude-kitty.roster-save", "claude-kitty.
 MIN_PYTHON = (3, 9)  # macOS の Command Line Tools の /usr/bin/python3 が 3.9
 HOOK_LABELS = {"state": "claude-state（状態の色）", "lang": "claude-lang-check", "guard": "claude-guard", "relay": "claude-relay",
                "model": "claude-presence（モデルの切り替え）", "suffix": "claude-prompt-suffix（文の最後の略号）",
-               "waits": "claude-waits（待ちの台帳）"}
+               "waits": "claude-waits（待ちの台帳）", "mode": "claude-mode（活動のモード）"}
 
 
 class Ctx:
@@ -317,6 +317,9 @@ def check_hooks(ctx, rep):
         if state == "none" and part == "suffix":
             rep.ok(name, "入っていない（任意。使うなら tools/install.sh --hooks=suffix。docs/prompt-suffix.md）")
             continue
+        if state == "none" and part == "mode":
+            rep.ok(name, "入っていない（任意。使うなら tools/install.sh --hooks=mode と設定の mode。docs/mode.md）")
+            continue
         if state == "none" and part == "waits":
             rep.ok(name, "入っていない（任意。待ちを登録したセッションに見せるなら tools/install.sh --hooks=waits。docs/waits.md）")
             continue
@@ -483,6 +486,8 @@ def check_config(ctx, rep):
     lenient("guard_hook", lambda: load_guard_config(ctx.env, path))
     from promptsuffix import load_config as load_prompt_suffix_config
     lenient("prompt_suffix", lambda: load_prompt_suffix_config(ctx.env, path))
+    from mode import load_config as load_mode_config
+    lenient("mode", lambda: load_mode_config(ctx.env, path))
     from sessionstats import load_settings
     strict("session_stats", lambda: load_settings(ctx.env, path))
     strict("roster", lambda: load_roster_config(ctx.env, path))
