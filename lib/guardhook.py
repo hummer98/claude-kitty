@@ -35,6 +35,12 @@ PreToolUse hook（Bash / Edit / Write / NotebookEdit）から呼ぶ。判定は 
     with の担当も owner と同じ照合（option / env / same_role）で通す。ユーザーと AI が同じゲームを一緒に動かすため。
     旗・ロックの間は使わない。paths（書き込み・git）は共同作業でも止める。期限が切れた・形の誤りの印が残っている間は
     「ユーザーがいる」扱いで、owner も with も通さない（coop end でキーが消えるか、ゲームが終わって pid が違えば元に戻る）
+  - allow_owner の "open_unless_owned": true（既定 false）: 「占有」（記録が生きていて、owner が役割の名前 =
+    担当の e2e）でないゲームでは、その項目の命令をだれのものでも止めない（名乗り・役割・共同作業の印を見ない）。
+    占有のゲームは上の照合のまま（coop の印は占有かどうかに使わない）。block の項目に "owner_only": true を付けた
+    サブコマンドは、占有でなくても上の照合（owner と生きている共同作業の with だけ。人が起動したゲームでは with の
+    ほかは止まる）。役割の名前が 1 つも読めないときは owner のある記録を占有とみなす。旗・ロックの間と、
+    process の無いガードでは使わない。paths（書き込み・git）は変わらず止める
 """
 import json
 import os
@@ -98,6 +104,7 @@ SPLIT = "\x04"
 ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 RUNTIME_PREFIXES = ("$XDG_RUNTIME_DIR/", "${XDG_RUNTIME_DIR}/")
 LAUNCH_MAX_BYTES = 64 * 1024
+ARGV_UNREADABLE = "の引数を読めない"     # read_launch_record の理由の末尾（pid は生きている）。occupied が見分ける
 OPCHARS = ";&|()<>\n"
 
 
@@ -231,7 +238,13 @@ def _allow_owner(v, where, problems):
     if not isinstance(same, bool):
         problems.append(f"{where}.same_role は true / false: {same!r}。この例外は使わない")
         return None
-    return {"file": f, "option": opt, "env": name, "same_role": same}
+    # 占有（役割の担当が起動した e2e）でないゲームでは、だれの命令も止めない。書き誤りで柵が開かないよう、
+    # 真偽でなければ例外ごと使わない（今までどおり止める側）
+    open_ = v.get("open_unless_owned", False)
+    if not isinstance(open_, bool):
+        problems.append(f"{where}.open_unless_owned は true / false: {open_!r}。この例外は使わない")
+        return None
+    return {"file": f, "option": opt, "env": name, "same_role": same, "open_unless_owned": open_}
 
 
 def _compile_entry(e, where, problems, owner_ok=False):
@@ -265,10 +278,23 @@ def _compile_entry(e, where, problems, owner_ok=False):
             problems.append(f"{where}.block が空か、リストでない")
             return None
         block = {}
+        owner_only = set()          # 占有でないゲームでも止め続けるサブコマンド（allow_owner の open_unless_owned 用）
         for i, b in enumerate(entries):
             if isinstance(b, str) and b:
                 block[b] = ((), (), ())
             elif isinstance(b, dict) and isinstance(b.get("sub"), str) and b["sub"]:
+                if "owner_only" in b:
+                    mark = b["owner_only"]
+                    if not owner_ok:
+                        # 通す側（allow_commands）では意味が無い。書き誤りとして知らせて無視する
+                        problems.append(f"{where}.block[{i}] の owner_only は commands の項目でだけ使える。無視する")
+                    elif not isinstance(mark, bool):
+                        # 柵を残す印なので、読めなければ付いているとみなす（止める側）
+                        problems.append(f"{where}.block[{i}].owner_only は true / false: {mark!r}。true とみなす")
+                        owner_only.add(b["sub"])
+                    elif mark:
+                        # 同じサブコマンドを何度か書いたときは、どれかに印があれば印ありにする（止める側が勝つ）
+                        owner_only.add(b["sub"])
                 if_any, unless_any = _strings(b.get("if_any", [])), _strings(b.get("unless_any", []))
                 but_if_any = _strings(b.get("but_if_any", []))
                 if if_any is None or unless_any is None or but_if_any is None:
@@ -290,7 +316,8 @@ def _compile_entry(e, where, problems, owner_ok=False):
         owner = _allow_owner(e["allow_owner"], f"{where}.allow_owner", problems) if "allow_owner" in e else None
         if owner and owner["option"]:
             vopts = list(vopts) + [owner["option"]]      # 担当の名前のオプションは値をとる（サブコマンドと取り違えない）
-        return ("program", {"program": prog, "value_options": set(vopts), "block": block, "allow_owner": owner})
+        return ("program", {"program": prog, "value_options": set(vopts), "block": block, "allow_owner": owner,
+                            "owner_only": owner_only})
     problems.append(f"{where} は文字列・{{\"regex\"}}・{{\"program\", \"block\"}} のどれか")
     return None
 
@@ -1066,15 +1093,7 @@ def match_entry(entry, words, abbrev=True):
     if not spec["program"].search(prog):
         return None
     args = words[1:]
-    i = 0
-    while i < len(args):
-        a = args[i]
-        if a in spec["value_options"]:
-            i += 2
-        elif a.startswith("-"):
-            i += 1
-        else:
-            break
+    i = _sub_index(spec, args)
     if i >= len(args) or args[i] not in spec["block"]:
         return None
     sub, rest = args[i], args[i + 1:]
@@ -1116,6 +1135,30 @@ def match_entry(entry, words, abbrev=True):
     if unless_any and any(has(f) for f in unless_any) and not any(has_abbrev(f) for f in but_if_any):
         return None
     return f"{prog} {sub}"
+
+
+def _sub_index(spec, args):
+    """{"program"} の項目で、args（プログラム名の後ろ）の最初のサブコマンドの位置（無ければ len(args)）。"""
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in spec["value_options"]:
+            i += 2
+        elif a.startswith("-"):
+            i += 1
+        else:
+            break
+    return i
+
+
+def entry_owner_only(entry, words):
+    """当たった {"program"} の項目のサブコマンドに owner_only の印があるか（match_entry が当たったあとに呼ぶ）。"""
+    kind, spec = entry
+    if kind != "program" or not spec.get("owner_only"):
+        return False
+    args = words[1:]
+    i = _sub_index(spec, args)
+    return i < len(args) and args[i] in spec["owner_only"]
 
 
 def option_value(args, option, value_opts=()):
@@ -1196,7 +1239,7 @@ def read_launch_record(path, patterns):
     argv = proc.argv(pid)
     if argv is None:
         if proc.alive(pid):
-            return data, f"pid {pid} の引数を読めない"
+            return data, f"pid {pid} {ARGV_UNREADABLE}"
         return data, f"pid {pid} が動いていない"
     line = " ".join(argv)
     if not any(re.search(p, line) for p in patterns):
@@ -1418,6 +1461,7 @@ class Context:
         self._launch = {}
         self._role = None
         self._role_read = False
+        self._roles = None
 
     def launch(self, guard, owner_spec):
         path = launch_file(owner_spec["file"], self.env)
@@ -1431,6 +1475,27 @@ class Context:
         if not self._role_read:
             self._role, self._role_read = session_role(self.env, self.session), True
         return self._role
+
+    def roles(self):
+        if self._roles is None:
+            self._roles = known_roles(self.env)
+        return self._roles
+
+
+def occupied(rec, why, roles):
+    """起動の記録が「占有」（役割の担当が起動した e2e）か。open_unless_owned で、占有でないゲームを開けるのに使う。
+
+    占有 = 記録が理由なしに読めて（pid がガードの process に当たるプロセスとして動いている）、owner が役割の名前。
+    役割の名前が 1 つも分からない（名簿も claude-state も読めない）ときは、owner があれば占有とみなす:
+    担当の e2e を、名簿が読めないだけで全員に開けないため（今までどおりの照合に戻るだけで、止めすぎは戻せる）。"""
+    if not rec or (why and not why.endswith(ARGV_UNREADABLE)):
+        return False
+    # pid が生きていて引数だけ読めないときは、プロセスを確かめられないが担当の e2e かもしれないので占有の側に倒す
+    # （今までの照合に戻るだけ。照合の側では why があるので誰も通らない）
+    owner = rec.get("owner")
+    if not isinstance(owner, str) or not owner:
+        return False
+    return not roles or owner in roles
 
 
 def claimed_owner(owner_spec, words, assigns, vars_, exported, value_opts):
@@ -1639,7 +1704,7 @@ class Analyzer:
         for e in self.guard["commands"]:
             hit = match_entry(e, words)
             if hit and not self.owner_passes(e, words, assigns):
-                note = self.stale_coop(e) or self.owner_hint(e, words, assigns)
+                note = self.stale_coop(e) or self.owner_hint(e, words, assigns) or self.open_note(e)
                 hit = f"{hit}（{note}）" if note else hit
                 if hit not in self._cmds:
                     self._cmds.append(hit)
@@ -1652,6 +1717,10 @@ class Analyzer:
         o = spec.get("allow_owner") if kind == "program" else None
         if not o or not self.ctx.owner_ok:
             return False
+        if self.unowned(o) and not entry_owner_only(entry, words):
+            # 占有でないゲーム（人が起動した・役割でない owner・記録が生きていない）は、だれの命令も止めない。
+            # 名乗り・役割・共同作業の印（期限切れ・形の誤りも）は見ない（D-20261130-13）
+            return True
         claimed = claimed_owner(o, words, assigns, self.vars, self.exported, spec["value_options"])
         if not claimed:
             return False
@@ -1669,6 +1738,24 @@ class Analyzer:
         if o["same_role"]:
             return self.ctx.role() == claimed     # 役割が分からないセッションは通さない（今までどおり止める）
         return True
+
+    def unowned(self, o):
+        """open_unless_owned の例外で、ゲームが占有でないか（True なら、owner_only の項目のほかは止めない）。
+        process の無いガードでは使わない（記録の pid を確認できず、いつも占有でないことになって柵が開くため）。"""
+        if not o.get("open_unless_owned") or not self.guard["process"]:
+            return False
+        rec, why = self.ctx.launch(self.guard, o)
+        return not occupied(rec, why, self.ctx.roles())
+
+    def open_note(self, entry):
+        """占有でないゲームで owner_only の項目を止めたときの文（stale_coop・owner_hint が無いとき）。
+        占有でないゲームでほかの命令は通るので、なぜこれだけ止まったかを示す。owner_only の項目は今までの照合
+        （owner・生きている共同作業の with）のままなので、stale_coop・owner_hint の文はそのまま正しい。"""
+        kind, spec = entry
+        o = spec.get("allow_owner") if kind == "program" else None
+        if not o or not self.ctx.owner_ok or not self.unowned(o):
+            return None
+        return "担当が占有で起動したゲームでなくても止める項目（owner_only）です"
 
     def stale_coop(self, entry):
         """止めた項目の起動の記録に、期限切れ・形の誤りの共同作業の印があれば、その理由の文（断りの文に足す）。"""
@@ -2526,6 +2613,28 @@ def owner_status(guard, env, now=None):
         rec, why = ctx.launch(guard, o)
         mark, coop = coop_mark(rec, now) if rec and not why else (None, None)
         head = f"起動した担当の例外（{path}）: "
+        open_ = o.get("open_unless_owned") and guard["process"]
+        if open_ and not flagged and not occupied(rec, why, ctx.roles()):
+            # 占有でないゲーム: 名乗り・役割・共同作業の印を見ずに通す（owner_only の項目だけ止める）
+            if rec and not why:
+                seen_rec = f"owner {rec.get('owner') or 'なし'}（役割でない）、pid {rec['pid']} が動いている"
+            elif rec:
+                seen_rec = f"owner {rec.get('owner') or 'なし'}、{why}"
+            else:
+                seen_rec = why
+            n = sum(len(s["owner_only"]) for k, s in guard["commands"]
+                    if k == "program" and s.get("allow_owner") and s["allow_owner"]["open_unless_owned"]
+                    and launch_file(s["allow_owner"]["file"], env) == path)
+            out.append(head + f"{seen_rec} → 占有でない: だれの命令も止めない"
+                       + (f"（owner_only の {n} 件を除く）" if n else ""))
+            if mark == "live":
+                out.append(coop_text(coop) + "（占有でないので照合に使わない）")
+            elif mark in ("expired", "bad"):
+                out.append("共同作業: " + (f"期限切れ（{jst_hhmm(coop)}）" if mark == "expired" else "印の形が正しくない")
+                           + "。占有でないので照合に使わない")
+            continue
+        if open_ and not flagged and not ctx.roles():
+            out.append(head + "役割の名前が読めない（名簿も claude-state も無い）ので、owner のある記録は占有とみなす")
         if flagged:
             out.append(head + "旗（ロック）の間は使わない（全員を止める）")
         elif mark in ("expired", "bad"):
@@ -2533,7 +2642,8 @@ def owner_status(guard, env, now=None):
                        + ("期限切れ" if mark == "expired" else "正しくない") + "なので誰も通さない")
         elif rec and not why:
             if rec.get("owner"):
-                out.append(head + f"owner {rec['owner']}、pid {rec['pid']} が動いている → {rec['owner']} は通す"
+                out.append(head + f"owner {rec['owner']}、pid {rec['pid']} が動いている → "
+                           + ("占有: " if open_ else "") + f"{rec['owner']} は通す"
                            + ("（役割も同じとき）" if o["same_role"] else ""))
             else:
                 out.append(head + f"owner なし、pid {rec['pid']} が動いている")

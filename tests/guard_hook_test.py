@@ -1427,6 +1427,258 @@ class AllowOwner(Base):
         self.assertIn("deny", r.stdout)
 
 
+class OpenUnlessOwned(Base):
+    """allow_owner の open_unless_owned: 占有（記録が生きていて owner が役割）でないゲームでは、だれの命令も止めない。"""
+    NOW = 1_800_000_000
+
+    def setUp(self):
+        Base.setUp(self)
+        self.rec_dir = self.run_dir / "svcctl"
+        self.rec_dir.mkdir()
+        self.rec = self.rec_dir / "launched.json"
+        self.write_open_config()
+        self.argv = {4242: ["./fullscreen-app", "--x"]}
+        for name, fn in (("argv", lambda pid: self.argv.get(pid)), ("alive", lambda pid: pid in self.argv)):
+            pt = mock.patch(f"proc.{name}", side_effect=fn)
+            pt.start()
+            self.addCleanup(pt.stop)
+        self.role("s-a", "aom-a")
+        self.role("s-b", "aom-b")
+
+    role = AllowOwner.role
+
+    def write_open_config(self, open_=True, block=None, **extra):
+        g = self.default_guards()
+        ao = {"file": "$XDG_RUNTIME_DIR/svcctl/launched.json", "option": "--owner", "env": "SVCCTL_OWNER"}
+        if open_ is not None:
+            ao["open_unless_owned"] = open_
+        ao.update(extra)
+        g["app-running"]["commands"] = [
+            {"program": "^svcctl(\\.py)?$", "value_options": ["--owner"],
+             "block": block if block is not None else
+             ["window", "event", "quit", {"sub": "modhub", "if_any": ["publish"], "owner_only": True}],
+             "allow_owner": ao}]
+        self.write_config(g)
+
+    def launched(self, owner="aom-a", pid=4242, coop=None):
+        rec = {"v": 1, "pid": pid, "started_at": 1, "cmd": "launch"}
+        if owner is not None:
+            rec["owner"] = owner
+        if coop is not None:
+            rec["coop"] = coop
+        self.rec.write_text(json.dumps(rec))
+
+    def run_(self, c, session="s-b"):
+        data = self.hook_input("Bash", {"command": c}, session=session)
+        return gh.evaluate(data, self.env, fake_probe(process=True), now=self.NOW)
+
+    FREE = ("svcctl --owner aom-b window open x", "python3 /x/svcctl.py --owner aom-b event ping",
+            "svcctl window open x", "svcctl quit", "SVCCTL_OWNER=aom-a svcctl event x")
+
+    def test_default_is_unchanged(self):
+        # 設定なし（と false）: 記録が無ければ今までどおり止める
+        for v in (None, False):
+            self.write_open_config(open_=v)
+            for c in self.FREE:
+                self.assertIsNotNone(self.run_(c), (v, c))
+            self.launched(owner="yamamoto")
+            self.assertIsNotNone(self.run_("svcctl --owner aom-b window x"), v)
+            self.rec.unlink()
+
+    def test_no_record_passes_everyone(self):
+        for s in ("s-b", "s-none"):
+            for c in self.FREE:
+                self.assertIsNone(self.run_(c, session=s), (s, c))
+
+    def test_owner_not_role_or_missing_passes(self):
+        stale = ({"with": "aom-b", "until": self.NOW - 60}, "bad", 5, {"with": [], "until": self.NOW + 60},
+                 {"with": "aom-x", "until": self.NOW + 600})
+        for owner in ("yamamoto", None):
+            for coop in (None,) + stale:
+                if owner is None and coop is None:
+                    self.rec.write_text(json.dumps({"v": 1, "pid": 4242}))       # owner も coop も無い（形の誤り）
+                else:
+                    self.launched(owner=owner, coop=coop)
+                for c in self.FREE:
+                    self.assertIsNone(self.run_(c), (owner, coop, c))
+
+    def test_owned_game_keeps_check(self):
+        self.launched(owner="aom-a")
+        self.assertIsNone(self.run_("svcctl --owner aom-a window x", session="s-a"))
+        r = self.run_("svcctl --owner aom-b window x", session="s-b")
+        self.assertIsNotNone(r)
+        self.assertNotIn("owner_only", r)
+        self.assertIsNotNone(self.run_("svcctl window x", session="s-b"))
+        self.assertIsNotNone(self.run_("svcctl --owner aom-a window x", session="s-b"))     # 名乗りだけでは通らない
+        # 名乗り忘れの文は今までどおり（占有のゲームなので、名乗れば通る）
+        self.assertIn("起動の記録の owner は aom-a（このセッションの役割）です。", self.run_("svcctl window x", session="s-a"))
+        # 占有のゲームの期限切れの印は、今までどおり owner も止める
+        self.launched(owner="aom-a", coop={"with": "aom-b", "until": self.NOW - 60})
+        self.assertIn("共同作業の期限", self.run_("svcctl --owner aom-a window x", session="s-a") or "")
+        # 生きている共同作業の with は通る
+        self.launched(owner="aom-a", coop={"with": "aom-b", "until": self.NOW + 600})
+        self.assertIsNone(self.run_("svcctl --owner aom-b window x", session="s-b"))
+
+    def test_coop_on_owned_game_is_still_owned(self):
+        # 担当が launch --coop で起動したゲームは占有（coop の印は占有かどうかに使わない）。with に無い担当は止まる
+        self.role("s-c", "aom-c")
+        self.launched(owner="aom-a", coop={"with": "aom-b", "until": self.NOW + 600})
+        self.assertIsNone(self.run_("svcctl --owner aom-b window x", session="s-b"))
+        self.assertIsNotNone(self.run_("svcctl --owner aom-c window x", session="s-c"))
+
+    def test_argv_unreadable_counts_as_owned(self):
+        # pid が生きていて引数だけ読めない: owner が役割なら占有の側（今までどおり、だれも通らない）
+        self.argv[4242] = None
+        self.launched(owner="aom-a")
+        with mock.patch("proc.alive", return_value=True):
+            self.assertIsNotNone(self.run_("svcctl --owner aom-b window x", session="s-b"))
+            self.launched(owner="yamamoto")                            # owner が役割でなければ占有でない
+            self.assertIsNone(self.run_("svcctl --owner aom-b window x", session="s-b"))
+
+    def test_dead_or_other_pid_is_not_owned(self):
+        self.launched(owner="aom-a", pid=999)
+        self.assertIsNone(self.run_("svcctl --owner aom-b window x"))
+        self.argv[999] = ["/usr/bin/sleep", "100"]
+        self.assertIsNone(self.run_("svcctl window x"))
+
+    def test_owner_only_entry(self):
+        c = "svcctl --owner aom-a modhub publish"
+        for prep in (lambda: None, lambda: self.launched(owner="yamamoto")):
+            prep()
+            r = self.run_(c, session="s-a")
+            self.assertIsNotNone(r)
+            self.assertIn("占有で起動したゲームでなくても止める項目（owner_only）", r)
+            self.assertNotIn("通ります", r)
+            self.assertIsNone(self.run_("svcctl modhub list", session="s-a"))     # if_any に当たらない形は対象外
+            self.assertIsNone(self.run_("svcctl window x", session="s-a"))
+        # owner_only の項目は今までの照合のまま: 人が起動したゲームの生きている共同作業の with は通り、ほかは止まる
+        self.launched(owner=None, coop={"with": "aom-a", "until": self.NOW + 600})
+        self.assertIsNone(self.run_(c, session="s-a"))
+        self.assertIsNotNone(self.run_("svcctl --owner aom-b modhub publish", session="s-b"))
+        r = self.run_("svcctl modhub publish", session="s-a")                     # 名乗り忘れの文は今までどおり（正しい）
+        self.assertIn("共同作業の担当に aom-a（このセッションの役割）が入っています。", r or "")
+        self.launched(owner=None, coop={"with": "aom-a", "until": self.NOW - 60})      # 期限切れの印: 今までの文
+        r = self.run_(c, session="s-a")
+        self.assertIn("共同作業の期限", r or "")
+        self.assertIsNone(self.run_("svcctl --owner aom-b window x", session="s-b"))  # 印のない項目は通る
+        self.launched(owner="aom-a")                                   # 占有: owner は通り、ほかは止まる
+        self.assertIsNone(self.run_(c, session="s-a"))
+        r = self.run_("svcctl --owner aom-b modhub publish", session="s-b")
+        self.assertIsNotNone(r)
+        self.assertNotIn("owner_only", r)
+
+    def test_owner_only_string_form_and_marked_wins(self):
+        self.write_open_config(block=["window", {"sub": "quit", "owner_only": True}])
+        self.assertIsNone(self.run_("svcctl window x"))
+        self.assertIsNotNone(self.run_("svcctl quit"))
+        # 同じ block に印あり・なしの両方: 印ありが勝つ
+        self.write_open_config(block=["quit", {"sub": "quit", "owner_only": True}, "window"])
+        self.assertIsNotNone(self.run_("svcctl quit"))
+        self.write_open_config(block=[{"sub": "quit", "owner_only": True}, "quit"])
+        self.assertIsNotNone(self.run_("svcctl quit"))
+        # 別の項目に当たる場合（印なしの項目と、例外の無い項目）: どちらかが止めれば止める
+        g = json.loads(self.cfg.read_text())["guard_hook"]["guards"]
+        g["app-running"]["commands"].append({"program": "^svcctl$", "block": ["window"]})
+        self.write_config(g)
+        self.assertIsNotNone(self.run_("svcctl window x"))
+
+    def test_paths_still_blocked(self):
+        for prep in (lambda: None, lambda: self.launched(owner="aom-a")):
+            prep()
+            self.assertIsNotNone(self.run_(f"svcctl window x > {self.shared_dir}/x", session="s-a"))
+            self.assertIsNotNone(self.run_(f"git -C {self.shared_dir} pull", session="s-a"))
+            data = self.hook_input("Write", {"file_path": f"{self.shared_dir}/m1/a.lua"}, session="s-a")
+            self.assertIsNotNone(gh.evaluate(data, self.env, fake_probe(process=True), now=self.NOW))
+
+    def test_flag_blocks_everyone(self):
+        gh.write_state(self.env, "app-running", "on", 10, "maintenance", now=self.NOW)
+        for c in self.FREE:
+            self.assertIsNotNone(self.run_(c), c)
+        line = next(l for l in gh.status_lines(self.env, fake_probe(process=True), now=self.NOW)[0]
+                    if l.startswith("app-running:"))
+        self.assertIn("旗（ロック）の間は使わない", line)
+        self.assertNotIn("占有でない", line)
+
+    def test_no_process_guard_does_not_open(self):
+        # process の無いガード（command で働く）では記録の pid を確認できないので、占有でない扱いで開けない
+        g = self.default_guards()
+        g["deploy"]["command"] = ["true"]
+        g["deploy"]["commands"] = [{"program": "^svcctl$", "block": ["quit"],
+                                    "allow_owner": {"file": "$XDG_RUNTIME_DIR/svcctl/launched.json",
+                                                    "option": "--owner", "open_unless_owned": True}}]
+        self.write_config(g)
+        data = self.hook_input("Bash", {"command": "svcctl quit"})
+        r = gh.evaluate(data, self.env, fake_probe(command=True), now=self.NOW)
+        self.assertIn("deploy", r or "")
+
+    def test_unknown_roles_count_as_owned(self):
+        # 役割の名前が 1 つも読めない: owner のある記録は占有とみなす（担当の e2e を全員に開けない）
+        for f in (self.run_dir / "claude-state").glob("*.json"):
+            f.unlink()
+        self.launched(owner="aom-a")
+        self.assertIsNotNone(self.run_("svcctl --owner aom-b window x", session="s-b"))
+        line = next(l for l in gh.status_lines(self.env, fake_probe(process=True), now=self.NOW)[0]
+                    if l.startswith("app-running:"))
+        self.assertIn("役割の名前が読めない", line)
+        self.rec.unlink()                                       # 記録が無ければ、役割が読めなくても占有でない
+        self.assertIsNone(self.run_("svcctl --owner aom-b window x", session="s-b"))
+        # 名簿にある役割は役割
+        roster = self.real_home / ".local/share/claude-kitty"
+        roster.mkdir(parents=True)
+        (roster / "roster.json").write_text(json.dumps({"sessions": {"aom-a": {}}}))
+        self.launched(owner="yamamoto")
+        self.assertIsNone(self.run_("svcctl window x"))
+        self.launched(owner="aom-a")
+        self.assertIsNotNone(self.run_("svcctl window x"))
+
+    def test_config_problems(self):
+        for v in ("yes", 1, None, [True]):
+            g = self.default_guards()
+            g["app-running"]["commands"] = [{"program": "^svcctl$", "block": ["quit"],
+                                             "allow_owner": {"file": "$XDG_RUNTIME_DIR/svcctl/launched.json",
+                                                             "option": "--owner", "open_unless_owned": v}}]
+            self.write_config(g)
+            _, problems = gh.load_guard_config(self.env)
+            self.assertTrue(any("open_unless_owned は true / false" in p for p in problems), v)
+            self.assertIsNotNone(self.run_("svcctl quit"), v)                  # 例外ごと使わない（止める）
+        for v in ("yes", 1, None):
+            self.write_open_config(block=["window", {"sub": "quit", "owner_only": v}])
+            _, problems = gh.load_guard_config(self.env)
+            self.assertTrue(any("owner_only は true / false" in p for p in problems), v)
+            self.assertIsNotNone(self.run_("svcctl quit"), v)                  # 印ありとみなす（止める）
+            self.assertIsNone(self.run_("svcctl window x"), v)
+        self.write_open_config(block=["window", {"sub": "quit", "owner_only": False}])
+        self.assertEqual(gh.load_guard_config(self.env)[1], [])
+        self.assertIsNone(self.run_("svcctl quit"))
+        g = json.loads(self.cfg.read_text())["guard_hook"]["guards"]
+        g["app-running"]["allow_commands"] = [{"program": "^svcctl$", "block": [{"sub": "quit", "owner_only": True}]}]
+        self.write_config(g)
+        self.assertTrue(any("owner_only は commands の項目でだけ" in p for p in gh.load_guard_config(self.env)[1]))
+
+    def test_status(self):
+        def line():
+            return next(l for l in gh.status_lines(self.env, fake_probe(process=True), now=self.NOW)[0]
+                        if l.startswith("app-running:"))
+        self.assertIn("記録のファイルが無い → 占有でない: だれの命令も止めない（owner_only の 1 件を除く）", line())
+        self.launched(owner="yamamoto", coop={"with": "aom-b", "until": self.NOW - 60})
+        t = line()
+        self.assertIn("owner yamamoto（役割でない）、pid 4242 が動いている → 占有でない", t)
+        self.assertIn("占有でないので照合に使わない", t)
+        self.assertNotIn("誰も通さない", t)
+        self.assertNotIn("担当の命令は止める", t)
+        self.launched(owner="aom-a", pid=999)
+        self.assertIn("pid 999 が動いていない → 占有でない", line())
+        self.launched(owner="aom-a")
+        self.assertIn("owner aom-a、pid 4242 が動いている → 占有: aom-a は通す（役割も同じとき）", line())
+        self.write_open_config(open_=None)                          # 設定なしは今までの文
+        self.assertIn("owner aom-a、pid 4242 が動いている → aom-a は通す", line())
+
+    def test_playtest_state_unchanged(self):
+        self.assertEqual(gh.playtest_state(self.env, "app-running", running=lambda p: True)[0], "human")
+        self.launched(owner="aom-a")
+        self.assertEqual(gh.playtest_state(self.env, "app-running", running=lambda p: True, now=self.NOW)[0], "e2e")
+
+
 class Coop(Base):
     """共同作業（起動の記録の coop）: 期限内で pid が生きていれば、with の担当も owner と同じ照合で通す。"""
     NOW = 1_800_000_000          # 2027-01-15 17:00 JST

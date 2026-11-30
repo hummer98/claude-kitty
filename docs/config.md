@@ -122,7 +122,7 @@ hook は `tools/install.sh --hooks=lang` と明示したときだけ入ります
 | `process_unless` | なし | `process` の例外: 判定のコマンド（書き方は `command` と同じ）。`process` が当たったときだけ呼び、終了コード 0 なら `process` の条件を外す（落ちてダイアログを出したまま残っているだけ、など）。0 以外・動かせない・時間切れは外さない。旗と `command` には効かない。`process` の無いガードでは使わない（「問題:」に出す） |
 | `process_unless_timeout` | `3` | `process_unless` の打ち切り（秒、30 まで）。時間切れは外さない（`process` で働く） |
 | `paths` | `[]` | 働いている間、書き込みを止めるパス（絶対パスか `~` で始める。その下も含む） |
-| `commands` | `[]` | 働いている間、止める Bash のコマンドの形（文字列 = 語の並びの頭、`{"regex": …}`、`{"program": …, "block": […]}`）。`{"program"}` の項目には `allow_owner`（起動の記録のファイルの owner と同じ担当だけ通す。[guard-hook.md](guard-hook.md#起動した担当だけ通すallow_owner)）を足せる |
+| `commands` | `[]` | 働いている間、止める Bash のコマンドの形（文字列 = 語の並びの頭、`{"regex": …}`、`{"program": …, "block": […]}`）。`{"program"}` の項目には `allow_owner`（起動の記録のファイルの owner と同じ担当だけ通す。[guard-hook.md](guard-hook.md#起動した担当だけ通すallow_owner)）を足せる。`allow_owner` に `"open_unless_owned": true` を足すと、担当が占有で起動したゲームでないときは、その項目をだれのものでも通す（`block` の項目の `"owner_only": true` のものを除く。[guard-hook.md](guard-hook.md#占有でないゲームは止めないopen_unless_owned)） |
 | `allow_commands` | `[]` | 例外として通すコマンドの形（書き方は `commands` と同じ） |
 | `message` | `""` | 止めたときの理由の文に足す一文。`{name}`・`{reason}`・`{condition}`・`{what}` を差し込める |
 
