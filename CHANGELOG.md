@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+## [0.9.5] - 2026-12-01
+
 ### 追加
 
 - `claude-mode`: ユーザーの活動のモード（`active` / `sleep`）。統括が合図の言葉を読んで手で切り替えていたため、要約（compact）や起動し直しのあとにモードを取り違え、ほかの担当もいまのモードを読めなかった。設定 `mode.role` のペインで人が打った短い 1 行の合図（初期値 `おはよう`・`作業開始` / `おやすみ`・`sleep`。20 字以下で頭が合図の言葉）で `$XDG_STATE_HOME/claude-kitty/mode.json` を書き換え、そのモードの指示のファイル（`mode.files`。本文はプロジェクトの側に置き、claude-kitty は読むだけ）を文脈として渡し、sleep のあいだそのペインの背景を `mode.colors.sleep`（`#2a2438`）にする。SessionStart（startup・resume・clear・compact）でもいまのモードと指示を渡して色を当て直す。`mode.log` に `MODE: sleep … 「合図」` の 1 行を足せる。claude-state の記録の色が正なので、claude-state も sleep 色を選ぶようにした（待受中の色はそのまま）。`claude-mode get [--json]`・`set active|sleep`。hook は `tools/install.sh --hooks=mode` と明示したときだけ。設定の無い環境では何もしない（[docs/mode.md](docs/mode.md)）。
@@ -16,6 +18,11 @@
 ### 修正
 
 - `claude-kitty`: `--help` をセッションファイルの名前として kitty に渡し（`--session --help`）、空のシェルの窓を開いていた。kitty が 2 つになり、claude-roster の自動保存が「対象の kitty が無い」で止まった。`-h` / `--help` は使い方を出して終了コード 0、ほかの `-` で始まる第 1 引数は使い方を stderr に出して 2 で終わり、どちらも kitty を起動しない（`-` だけは kitty の標準入力の指定なので今までどおり渡す）。
+
+### 上げるときに手で行うこと
+
+- `claude-mode` を使うなら、設定に `mode`（`role`・`files`）を書き、`tools/install.sh --hooks=mode` で hook を入れる（明示したときだけ入る。[docs/mode.md](docs/mode.md)）。
+- `claude-guard` の `open_unless_owned` と `owner_only` は、設定に書いたときだけ効く（書かなければ今までどおり）。
 
 ## [0.9.4] - 2026-11-27
 
@@ -525,7 +532,8 @@
 - 設定ファイル `~/.config/claude-kitty/config.json`（`view.left`・`view.restore`・`view.guard`）。
 - テスト `python3 tests/run.py`（標準ライブラリだけ。kitty や Chrome は偽物）。
 
-[Unreleased]: https://github.com/hummer98/claude-kitty/compare/v0.9.4...HEAD
+[Unreleased]: https://github.com/hummer98/claude-kitty/compare/v0.9.5...HEAD
+[0.9.5]: https://github.com/hummer98/claude-kitty/compare/v0.9.4...v0.9.5
 [0.9.4]: https://github.com/hummer98/claude-kitty/compare/v0.9.3...v0.9.4
 [0.9.3]: https://github.com/hummer98/claude-kitty/compare/v0.9.2...v0.9.3
 [0.9.2]: https://github.com/hummer98/claude-kitty/compare/v0.9.1...v0.9.2
