@@ -1481,7 +1481,7 @@ class OpenUnlessOwned(Base):
             self.write_open_config(open_=v)
             for c in self.FREE:
                 self.assertIsNotNone(self.run_(c), (v, c))
-            self.launched(owner="yamamoto")
+            self.launched(owner="alice")
             self.assertIsNotNone(self.run_("svcctl --owner aom-b window x"), v)
             self.rec.unlink()
 
@@ -1493,7 +1493,7 @@ class OpenUnlessOwned(Base):
     def test_owner_not_role_or_missing_passes(self):
         stale = ({"with": "aom-b", "until": self.NOW - 60}, "bad", 5, {"with": [], "until": self.NOW + 60},
                  {"with": "aom-x", "until": self.NOW + 600})
-        for owner in ("yamamoto", None):
+        for owner in ("alice", None):
             for coop in (None,) + stale:
                 if owner is None and coop is None:
                     self.rec.write_text(json.dumps({"v": 1, "pid": 4242}))       # owner も coop も無い（形の誤り）
@@ -1532,7 +1532,7 @@ class OpenUnlessOwned(Base):
         self.launched(owner="aom-a")
         with mock.patch("proc.alive", return_value=True):
             self.assertIsNotNone(self.run_("svcctl --owner aom-b window x", session="s-b"))
-            self.launched(owner="yamamoto")                            # owner が役割でなければ占有でない
+            self.launched(owner="alice")                            # owner が役割でなければ占有でない
             self.assertIsNone(self.run_("svcctl --owner aom-b window x", session="s-b"))
 
     def test_dead_or_other_pid_is_not_owned(self):
@@ -1543,7 +1543,7 @@ class OpenUnlessOwned(Base):
 
     def test_owner_only_entry(self):
         c = "svcctl --owner aom-a modhub publish"
-        for prep in (lambda: None, lambda: self.launched(owner="yamamoto")):
+        for prep in (lambda: None, lambda: self.launched(owner="alice")):
             prep()
             r = self.run_(c, session="s-a")
             self.assertIsNotNone(r)
@@ -1626,7 +1626,7 @@ class OpenUnlessOwned(Base):
         roster = self.real_home / ".local/share/claude-kitty"
         roster.mkdir(parents=True)
         (roster / "roster.json").write_text(json.dumps({"sessions": {"aom-a": {}}}))
-        self.launched(owner="yamamoto")
+        self.launched(owner="alice")
         self.assertIsNone(self.run_("svcctl window x"))
         self.launched(owner="aom-a")
         self.assertIsNotNone(self.run_("svcctl window x"))
@@ -1660,9 +1660,9 @@ class OpenUnlessOwned(Base):
             return next(l for l in gh.status_lines(self.env, fake_probe(process=True), now=self.NOW)[0]
                         if l.startswith("app-running:"))
         self.assertIn("記録のファイルが無い → 占有でない: だれの命令も止めない（owner_only の 1 件を除く）", line())
-        self.launched(owner="yamamoto", coop={"with": "aom-b", "until": self.NOW - 60})
+        self.launched(owner="alice", coop={"with": "aom-b", "until": self.NOW - 60})
         t = line()
-        self.assertIn("owner yamamoto（役割でない）、pid 4242 が動いている → 占有でない", t)
+        self.assertIn("owner alice（役割でない）、pid 4242 が動いている → 占有でない", t)
         self.assertIn("占有でないので照合に使わない", t)
         self.assertNotIn("誰も通さない", t)
         self.assertNotIn("担当の命令は止める", t)

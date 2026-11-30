@@ -836,7 +836,7 @@ class Fork(unittest.TestCase):
         self.assertEqual(R.fork_memory_dir("~/.claude/projects/mod-keeper/memory/", "mod-keeper", "bhp", h),
                          "~/.claude/projects/bhp/memory")
         # 想定外の形（共有のメモリ・元の名前が別の位置・空・文字列でない）は新しい置き場
-        for v in ("/h/.claude/projects/-var-home-yamamoto/memory", "/h/mod-keeper/projects/memory/x", "", None, 3,
+        for v in ("/h/.claude/projects/-home-alice/memory", "/h/mod-keeper/projects/memory/x", "", None, 3,
                   "memory"):
             self.assertEqual(R.fork_memory_dir(v, "mod-keeper", "bhp", h), "/h/.claude/projects/bhp/memory", v)
 
