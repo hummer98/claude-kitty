@@ -72,6 +72,73 @@ class Find(Base):
         self.assertEqual(self.find("desc ２"), [])                        # 番号は ASCII の数字だけ
         self.assertEqual(self.find("desc2"), [])                          # 略号と番号の間には空白が要る（wdt2 と同じ）
 
+    def test_ids_at_tail(self):
+        # タスクリストの T<ID> と「英数字-数字」の項目の ID。書いたとおり（大文字小文字も）を渡す
+        self.assertEqual(self.find("これについて desc T7"), [("desc", "T7")])
+        self.assertEqual(self.find("desc T7,T9"), [("desc", "T7,T9")])
+        self.assertEqual(self.find("どれ？ desc T27、T5"), [("desc", "T27、T5")])
+        self.assertEqual(self.find("ここ desc 806-1"), [("desc", "806-1")])
+        self.assertEqual(self.find("ここ desc ab-3"), [("desc", "ab-3")])
+        self.assertEqual(self.find("ここ desc 1-3"), [("desc", "1-3")])         # 範囲の形は今までどおり
+        self.assertEqual(self.find("ここ desc t7"), [("desc", "t7")])
+        self.assertEqual(self.find("これについてdesc T7"), [("desc", "T7")])
+        self.assertEqual(self.find("desc T7 wdt"), [("desc", "T7"), ("wdt", None)])
+        # ID の形でないもの・番号を取らない略号の後ろの ID は拾わない
+        for text in ("ここ desc T", "ここ desc T7x", "ここ desc 2-", "ここ desc -1", "ここ desc ab", "ここ desc ab-c",
+                     "ここ desc Ｔ７", "ここ opt T7", "ここ T7", "ここ desc 12345", "ここ desc T12345"):
+            self.assertEqual(self.find(text), [], text)
+
+    def test_lead_form(self):
+        # 文の頭に「desc 番号か ID」。後ろに文が続いてよい
+        cases = {
+            "desc 806-1": [("desc", "806-1")],
+            "desc 2 もう少し詳しく": [("desc", "2")],
+            "desc T7 のところをもう少し": [("desc", "T7")],
+            "desc T7のところ": [("desc", "T7")],                 # ID の後ろが ASCII 以外の字なら区切り
+            "desc 2、3について": [("desc", "2、3")],
+            "desc 2、もう少し": [("desc", "2")],
+            "Desc T5 please": [("desc", "T5")],
+            "  desc 1-3 をまとめて": [("desc", "1-3")],
+            "\n\ndesc 2 について\n2 行目": [("desc", "2")],      # 最初の空でない行
+            "[Image #1] desc 3 の画面": [("desc", "3")],          # 頭の画像は除く
+            "desc 2 について opt": [("desc", "2"), ("opt", None)],   # 頭と最後の両方
+            "desc 2 ここ desc 2": [("desc", "2")],                # 同じものは 1 回
+            paste("長いログ") + "desc 4 の件": [("desc", "4")],      # 貼り付けを除いた最初の行
+        }
+        for text, want in cases.items():
+            self.assertEqual(self.find(text), want, text)
+
+    def test_lead_form_not_picked(self):
+        for text in ("desc を広げる件ですが", "description of the change", "desc is short for description",
+                     "desc\n2","descT7 のところ", "desc2 のところ", "desc 2.5 は", "desc 2: について",
+                     "desc T7x の件", "desc ２ について", "これ desc 2 について", "opt 2 について", "wdt T7 について",
+                     "> desc 2 の引用", "$ desc 2 foo", "desc 2 --flag", "```\ndesc 2\n```", "/review desc 2 x",
+                     "!desc 2 x", paste("desc 2 について") + "ありがとう",
+                     "<task-notification>x</task-notification>\ndesc 2 について",
+                     '<cross-session-message from="a">desc 2 について</cross-session-message>'):
+            self.assertEqual(self.find(text), [], text)
+
+    def test_lead_and_tail_cap(self):
+        # 頭と最後で上限を超えたら、最後の並びは最後に書いた方を残す
+        self.assertEqual(self.find("desc 2 について opt wdt pre aq"),
+                         [("desc", "2"), ("wdt", None), ("pre", None), ("aq", None)])
+
+    def test_id_shaped_custom_name_keeps_previous(self):
+        # 名前が ID の形の独自の略号（t2）でも、前の略号を食わない
+        self.write_cfg({"suffixes": {"t2": "x"}})
+        self.assertEqual(P.find("ここ opt t2", self.cfg()[0]["table"]), [("opt", None), ("t2", None)])
+
+    def test_lead_form_only_desc(self):
+        # 設定で足した番号を取る略号は、頭の形では拾わない（文の最後では拾う）
+        self.write_cfg({"suffixes": {"pick": {"text": "a", "with_number": "b {n}"}}})
+        table = self.cfg()[0]["table"]
+        self.assertEqual(P.find("pick 3 apples", table), [])
+        self.assertEqual(P.find("これ pick 3", table), [("pick", "3")])
+        self.assertEqual(P.find("これ pick T7", table), [("pick", "T7")])
+        # desc を番号を取らない略号に置き換えたら、頭の形は使えない
+        self.write_cfg({"suffixes": {"desc": "解説だけ"}})
+        self.assertEqual(P.find("desc 2 について", self.cfg()[0]["table"]), [])
+
     def test_fullwidth_alnum_is_part_of_word(self):
         for text in ("ＡＢＣwdt", "１２３pre", "ｘopt"):
             self.assertEqual(self.find(text), [], text)
@@ -100,7 +167,8 @@ class Find(Base):
     def test_number_only_after_number_taking_suffix(self):
         self.assertEqual(self.find("案は 2"), [])
         self.assertEqual(self.find("opt 2"), [])            # opt は番号を取らない
-        self.assertEqual(self.find("desc 2 3"), [])         # 最後の 3 の前は番号で、略号でない
+        self.assertEqual(self.find("これ desc 2 3"), [])    # 最後の 3 の前は番号で、略号でない
+        self.assertEqual(self.find("desc 2 3"), [("desc", "2")])   # 頭の形として desc 2 を拾う（後ろの 3 は文）
 
     def test_boundary_before(self):
         # 前が空白・改行・ASCII 以外の字なら区切り。history.jsonl で見た実際の打ち方
@@ -286,9 +354,40 @@ class Hook(Base):
         self.assertEqual(out["systemMessage"], "略号 desc 2 を適用")
         ctx = out["hookSpecificOutput"]["additionalContext"]
         self.assertIn("- desc 2: ", ctx)
-        self.assertIn("直前の返答の 2 番の項目", ctx)
-        self.assertIn("どこを指すかユーザーに確認", ctx)
+        self.assertIn("ユーザーが「2」で指した項目", ctx)
+        self.assertIn("どこを指すか分からなければ、ユーザーに確認", ctx)
         self.assertIn("直前の話題", self.hook("ここ desc")["hookSpecificOutput"]["additionalContext"])
+
+    def test_desc_id_text(self):
+        out = self.hook("これ desc T7")
+        self.assertEqual(out["systemMessage"], "略号 desc T7 を適用")
+        ctx = out["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("- desc T7: ", ctx)
+        self.assertIn("ユーザーが「T7」で指した項目", ctx)
+        self.assertIn("タスクリストの T<ID>", ctx)
+        self.assertIn("範囲か ID か", ctx)
+        self.assertIn("「806-1」", self.hook("desc 806-1")["hookSpecificOutput"]["additionalContext"])
+
+    def test_lead_text(self):
+        out = self.hook("desc T7 のところをもう少し")
+        self.assertEqual(out["systemMessage"], "略号 desc T7 を適用")
+        ctx = out["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("ユーザーの文の頭の「desc T7」を略号とみなした", ctx)
+        out = self.hook("desc 2 について opt wdt")
+        self.assertEqual(out["systemMessage"], "略号 desc 2・opt・wdt を適用")
+        self.assertIn("頭の「desc 2」と最後の「opt wdt」を略号とみなした",
+                      out["hookSpecificOutput"]["additionalContext"])
+        # 文が「desc 2」だけなら今までどおり「最後の」
+        self.assertIn("最後の「desc 2」", self.hook("desc 2")["hookSpecificOutput"]["additionalContext"])
+
+    def test_lead_text_english(self):
+        self.write_cfg({"language": "en"})
+        out = self.hook("desc T7 a bit more, wdt")
+        ctx = out["hookSpecificOutput"]["additionalContext"]
+        self.assertEqual(out["systemMessage"], "Shorthand desc T7, wdt applied")
+        self.assertIn('Treated the leading "desc T7" and the trailing "wdt" in the user\'s message', ctx)
+        self.assertIn('pointed at with "T7"', ctx)
+        self.assertIn("task-list ID such as T7", ctx)
 
     def test_nothing_when_no_suffix(self):
         self.assertIsNone(self.hook("テストを直して"))
@@ -353,7 +452,7 @@ class Hook(Base):
         self.assertEqual(r.returncode, 0)
         self.assertIn("略号 desc 2 を適用", r.stdout)
         r = subprocess.run([str(BIN), "list"], env=env, capture_output=True, text=True, timeout=30)
-        self.assertIn("desc <番号>:", r.stdout)
+        self.assertIn("desc <番号か ID>:", r.stdout)
 
     def test_cli_never_fails_on_internal_error(self):
         # lib が例外を投げても、入力は止めない（exit 0、出力なし）。errors.log に残す

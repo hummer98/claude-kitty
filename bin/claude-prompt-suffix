@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""UserPromptSubmit hook: ユーザーの文の最後の略号（wdt・opt・pre・desc [番号]・next・ss・aq・sub・htpre）の意味をモデルに渡す。
+"""UserPromptSubmit hook: ユーザーの文の最後の略号（wdt・opt・pre・desc [番号か ID]・next・ss・aq・sub・htpre）と、文の頭の desc <番号か ID> の意味をモデルに渡す。
 
   claude-prompt-suffix              hook 用。stdin に UserPromptSubmit の JSON。略号を拾ったときだけ stdout に
                                     {"systemMessage": "略号 … を適用", "hookSpecificOutput": {…, "additionalContext": …}}
@@ -24,7 +24,7 @@ def main(argv):
         handle_version(argv[1:], "claude-prompt-suffix")
         return 0
     if argv[1:2] in (["check"], ["list"]):
-        from promptsuffix import find, load_config, render
+        from promptsuffix import find, find_parts, load_config, render
         cfg, problems = load_config(os.environ)
         for p in problems:
             print(f"claude-prompt-suffix: {p}", file=sys.stderr)
@@ -32,7 +32,7 @@ def main(argv):
             for name, entry in sorted(cfg["table"].items()):
                 print(f"{name}: {entry['text']}")
                 if "with_number" in entry:
-                    print(f"{name} <番号>: {entry['with_number']}")
+                    print(f"{name} <番号か ID>: {entry['with_number']}")
             return 0
         try:
             text = Path(argv[2]).read_text() if len(argv) > 2 else sys.stdin.read()
@@ -40,7 +40,8 @@ def main(argv):
             print(f"claude-prompt-suffix: 読めない: {e}", file=sys.stderr)
             return 2
         found = find(text, cfg["table"]) if cfg["enabled"] else []
-        context, notice = render(found, cfg, os.environ, cwd=os.getcwd())
+        lead = find_parts(text, cfg["table"])[0] if found else []
+        context, notice = render(found, cfg, os.environ, cwd=os.getcwd(), lead=lead)
         if not found:
             print("拾わない" + ("（prompt_suffix.enabled が false か CLAUDE_PROMPT_SUFFIX=off）" if not cfg["enabled"] else ""))
             if context:

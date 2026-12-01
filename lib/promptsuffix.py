@@ -36,9 +36,15 @@ TAG = "[claude-prompt-suffix]"
 
 # 略号の名前: 英字で始まる短い語。大文字小文字は区別しないので、設定の名前は小文字にそろえる
 NAME = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,19}$")
-# 番号: desc 2、desc 2,3、desc 1-3
-# 番号は ASCII の数字だけ（\d は全角の数字にも当たる）。区切りは , - と全角の 、 ，（「desc 2、3」）
-NUMBER = re.compile(r"^[0-9]{1,3}(?:[,\-、，][0-9]{1,3}){0,9}$")
+# 番号: desc 2、desc 2,3、desc 1-3。ID: desc T7（タスクリストの T<ID>）、desc 12-3・desc ab-3（英数字-数字の項目の ID）
+# 番号は ASCII の数字だけ（\d は全角の数字にも当たる）。区切りは , と全角の 、 ，（「desc 2、3」「desc T7,T9」）。
+# 「数字-数字」（1-3・12-3）は範囲とも ID とも読めるので、ここでは決めず、書いたとおりにモデルに渡して直前の返答と照らさせる
+REF = r"(?:[Tt][0-9]{1,4}|[A-Za-z0-9]{1,12}-[0-9]{1,4}|[0-9]{1,3})"
+REFS = REF + r"(?:[,、，]" + REF + r"){0,9}"
+NUMBER = re.compile(r"^" + REFS + r"$")
+# 文の頭に置ける略号（「desc 2 もう少し詳しく」）。頭の語は普通の文の始まりと重なりやすいので、
+# 頭の形で打たれていると測った desc だけにする（設定で足した with_number の略号（pick など）は英語の動詞と重なる）
+LEAD_NAMES = ("desc",)
 MAX_SUFFIXES = 4          # 文の最後に並べられる略号の数（これを超える並びは最後の 4 つだけ見る）
 MAX_TEXT = 2000           # 1 つの略号の文の上限（設定の誤りで毎ターン大きな文を足さないため）
 
@@ -52,8 +58,10 @@ BUILTIN = {
         "pre": "生成物を見せる。HTML なら HTML、画像なら画像を開く（kitty 上なら claude-show <file>）。"
                "デプロイしていればデプロイ先の URL を開く。",
         "desc": {"text": "解説だけをする。作業はしない（読むだけの調べものはよい）。直前の話題を解説する。",
-                 "with_number": "解説だけをする。作業はしない（読むだけの調べものはよい）。直前の返答の {n} 番の項目を解説する。"
-                                "直前の返答に番号の付いた項目が無ければ、どこを指すかユーザーに確認してから解説する。"},
+                 "with_number": "解説だけをする。作業はしない（読むだけの調べものはよい）。ユーザーが「{n}」で指した項目を"
+                                "解説する。「{n}」は、直前の返答の項目の番号（2,3 は複数、1-3 は範囲）か、項目の ID"
+                                "（タスクリストの T<ID>、直前までの返答に出た 12-3・ab-3 のような ID）。数字を - でつないだ形は、"
+                                "範囲か ID かを直前までの返答と照らして決める。どこを指すか分からなければ、ユーザーに確認してから解説する。"},
         "next": "ユーザーが決めることだけを、1 行目にその数を書いて、番号を振って並べる。自分で決められるものは決めておく。",
         "ss": "最新のスクリーンショットを開いて見てから答える。{screenshot}",
         "aq": "作業を始める前に、分からない点や決めておきたい前提を番号を振って聞き、答えを待つ。"
@@ -73,8 +81,11 @@ BUILTIN = {
         "pre": "Show the result: open the HTML if it is HTML, the image if it is an image (on kitty, claude-show <file>). "
                "If it is deployed, open the deployed URL.",
         "desc": {"text": "Explain only; do no work (read-only investigation is fine). Explain the topic just discussed.",
-                 "with_number": "Explain only; do no work (read-only investigation is fine). Explain item {n} of your "
-                                "previous reply. If that reply has no numbered items, ask the user what it refers to first."},
+                 "with_number": "Explain only; do no work (read-only investigation is fine). Explain what the user "
+                                "pointed at with \"{n}\": item numbers in your previous reply (2,3 = several, 1-3 = a "
+                                "range) or item IDs (a task-list ID such as T7, or an ID such as 12-3 or ab-3 shown in "
+                                "recent replies). For digits joined by -, decide from recent replies whether it is a "
+                                "range or an ID. If it is unclear what it refers to, ask the user first."},
         # next は英語の文の終わりの語（what comes next）と重なりやすいので、en の既定には入れない（使うなら suffixes で足す）
         "ss":"Open and look at the latest screenshot before answering. {screenshot}",
         "aq": "Before starting, ask numbered questions about anything unclear or any assumption worth settling, and wait "
@@ -93,7 +104,8 @@ LANGUAGES = tuple(BUILTIN)
 # 文の言い回し（言語ごと）
 WORDS = {
     "ja": {
-        "head": "ユーザーの文の最後の「{tokens}」を略号とみなした。明らかに文の一部なら無視してよい。",
+        "head": "ユーザーの文の{where}を略号とみなした。明らかに文の一部なら無視してよい。",
+        "at_tail": "最後の「{tokens}」", "at_lead": "頭の「{tokens}」", "and": "と",
         "notice": "略号 {tokens} を適用",
         "sep": "・",
         "numbering": "案・判断・指摘の一覧には番号を振る（ユーザーが「desc 2」のように番号で指せるように）。",
@@ -103,8 +115,9 @@ WORDS = {
         "min": "{n} 分前", "hour": "{n} 時間前", "day": "{n} 日前", "now": "1 分以内", "limit": "{n} 分",
     },
     "en": {
-        "head": "Treated the trailing \"{tokens}\" in the user's message as shorthand. If it is clearly part of the "
+        "head": "Treated the {where} in the user's message as shorthand. If it is clearly part of the "
                 "sentence, ignore this.",
+        "at_tail": "trailing \"{tokens}\"", "at_lead": "leading \"{tokens}\"", "and": " and the ",
         "notice": "Shorthand {tokens} applied",
         "sep": ", ",
         "numbering": "Number the items of any list of options, decisions or findings (so the user can point at one "
@@ -324,21 +337,73 @@ def _match(word, prev, table):
     """word（と、番号ならその前の語 prev）が略号か。(名前, 番号) か None。"""
     w = word.lower()
     if NUMBER.match(w) and prev is not None and "with_number" in table.get(prev.lower(), {}):
-        return prev.lower(), w
+        return prev.lower(), word         # ID は書いたとおり（T7 を t7 にしない）
     if w in table:
         return w, None
     return None
 
 
-def find(text, table):
-    """文の最後の略号の並び [(名前, 番号か None), ...]（書いた順）。無ければ []。"""
+def first_line(text):
+    """貼り付けを除いた文の、最初の空でない行（頭の [Image #1] は除く）。コードブロック・コマンド・引用なら None。"""
+    s = LEAD_IMAGES.sub("", strip_pastes(text).lstrip()).lstrip()
+    if not s:
+        return None
+    first = s.split("\n", 1)[0]
+    t = first.strip()
+    if FENCE.match(first) or t.startswith(("$ ", "% ", ">")) or "--" in t:
+        return None                      # コードブロックの始まり・シェルの入力・オプション付きのコマンド・引用
+    return first
+
+
+# 頭の形: 最初の語が略号で、すぐ後ろに番号か ID、その後ろは行の終わり・空白・ASCII 以外の字（「desc T7のところ」）。
+# ASCII の字と全角の英数字が続けば語の一部とみなす（desc 2.5・desc 2:・desc T7x は拾わない）
+LEAD = re.compile(r"[ \t\u3000]*([A-Za-z][A-Za-z0-9_-]*)[ \t\u3000]+(" + REFS + r")(?=$|\s|[^\x00-\x7f０-９Ａ-Ｚａ-ｚ])")
+LEAD_IMAGES = re.compile(r"^(?:\[Image #\d+\][ \t]*)+")
+
+
+def find_lead(text, table):
+    """文の頭の略号 [(名前, 番号)] か []（LEAD_NAMES の、番号か ID を付けたものだけ）。除外の決まりは文の最後と同じ。"""
+    if not _lookable(text):
+        return []
+    line = first_line(text)
+    m = LEAD.match(line) if line is not None else None
+    if not m:
+        return []
+    name = m.group(1).lower()
+    if name not in LEAD_NAMES or "with_number" not in table.get(name, {}):
+        return []
+    return [(name, m.group(2))]
+
+
+def _lookable(text):
+    """略号を探してよい文か（空・打った文でない・スラッシュコマンド・シェルのモードは見ない）。"""
     if not isinstance(text, str) or not text.strip():
-        return []
+        return False
     if not is_typed(strip_pastes(text)):     # 貼り付けた文の中の印（ログを貼ったなど）では除かない
-        return []
+        return False
     head = text.lstrip()
-    if SLASH.match(head) or head.startswith("!"):
-        return []                        # スラッシュコマンドとシェルのモード（引数の最後の語は略号でない）
+    return not (SLASH.match(head) or head.startswith("!"))  # スラッシュコマンドの引数の語は略号でない
+
+
+def find(text, table):
+    """拾った略号の並び [(名前, 番号か None), ...]。頭の形（find_lead）を先に、文の最後の並びを書いた順に。無ければ []。"""
+    lead, tail = find_parts(text, table)
+    tail = [x for x in tail if x not in lead]
+    # 合わせて上限を超えたら、文の最後の並びは最後に書いた方を残す（MAX_SUFFIXES の「最後の 4 つ」と同じ向き）
+    return list(lead) + tail[max(0, len(tail) - (MAX_SUFFIXES - len(lead))):]
+
+
+def find_parts(text, table):
+    """(頭の略号, 文の最後の略号の並び)。両方にある同じ略号（文が「desc 2」だけ）は最後の方にだけ数える。"""
+    tail = find_tail(text, table)
+    lead = [x for x in find_lead(text, table) if x not in tail]
+    return lead, tail
+
+
+def find_tail(text, table):
+    """文の最後の略号の並び [(名前, 番号か None), ...]（書いた順）。無ければ []。"""
+    if not _lookable(text):
+        return []
     line = last_line(text)
     if line is None:
         return []
@@ -352,7 +417,7 @@ def find(text, table):
             hit = _match(w, prev, table)
             if hit:
                 found.append(hit)
-                i -= 2
+                i -= 2 if hit[1] is not None else 1   # 名前が ID の形の略号（設定の t2 など）は前の語を食わない
                 continue
             m = TAIL.search(prev)        # 「…についてdesc 2」
             hit = _match(w, m.group(1), table) if m else None
@@ -547,13 +612,22 @@ def screenshot_text(cfg, env, now=None, os_name=None, cwd=None):
 
 # ---- 足す文 ----------------------------------------------------------------
 
-def render(found, cfg, env, now=None, os_name=None, cwd=None):
-    """(モデルに足す文, 画面の 1 行)。found が空なら (number_lists の文か None, None)。"""
+def _tokens(items):
+    return " ".join(name if n is None else f"{name} {n}" for name, n in items)
+
+
+def render(found, cfg, env, now=None, os_name=None, cwd=None, lead=()):
+    """(モデルに足す文, 画面の 1 行)。found が空なら (number_lists の文か None, None)。
+
+    lead は found のうち文の頭で拾ったもの（断りの文で「頭の」「最後の」を分けるため）。"""
     w = WORDS[cfg["language"]]
     if not found:
         return (f"{TAG} {w['numbering']}" if cfg["number_lists"] else None), None
-    tokens = " ".join(name if n is None else f"{name} {n}" for name, n in found)
-    lines = [f"{TAG} {w['head'].format(tokens=tokens)}"]
+    lead = [x for x in found if x in lead]
+    tail = [x for x in found if x not in lead]
+    where = [w["at_lead"].format(tokens=_tokens(lead))] if lead else []
+    where += [w["at_tail"].format(tokens=_tokens(tail))] if tail else []
+    lines = [f"{TAG} {w['head'].format(where=w['and'].join(where))}"]
     shot = None
     for name, n in found:
         entry = cfg["table"][name]
@@ -628,9 +702,10 @@ def decide(stdin_text, env, now=None, os_name=None):
         log_error(env, p)
     if not cfg["enabled"]:
         return None
+    lead, _ = find_parts(prompt, cfg["table"])
     found = find(prompt, cfg["table"])
     cwd = data.get("cwd") if isinstance(data.get("cwd"), str) else None
-    context, notice = render(found, cfg, env, now, os_name, cwd)
+    context, notice = render(found, cfg, env, now, os_name, cwd, lead=lead)
     if not context:
         return None
     out = {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": context}}
