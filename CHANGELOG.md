@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+## [0.9.6] - 2026-12-02
+
 ### 追加
 
 - `claude-prompt-suffix`: `desc` の番号の位置に ID を書けるようにし（タスクリストの `desc T7`・`desc T7,T9`、「英数字-数字」の `desc 12-3`・`desc ab-3`）、文の頭の `desc <番号か ID>`（`desc 2 もう少し詳しく`・`desc T7 のところを`）も拾うようにした。2 週間の会話を数えると、番号付きの desc は文の頭に置かれることが多く（頭に 6 回、最後に 0 回）、タスクリストの ID や「英数字-数字」の ID で指す打ち方もあったのに、番号は数字だけ・場所は文の最後だけだったので拾えていなかったため。「数字-数字」は範囲（`1-3`）とも ID とも読めるので、hook は決めずに書いたとおりを `{n}` で渡し、モデルに直前までの返答と照らして決めさせる（今までの `desc 1-3` は同じ文字で渡る。`desc 1-2-3` のように `-` を 2 つ以上つないだ形は拾わなくなった）。設定で足した番号を取る略号（`with_number`）も、文の最後では同じく ID を受け、`{n}` に ID が入る（番号だけを想定した文なら書き直す）。ID は大文字小文字も書いたとおりに渡し、画面の 1 行も `略号 desc T7 を適用`。`desc` の `with_number` の文を、ID でも意味が通る形に変えた（日本語・英語）。頭の形は `desc` だけで、すぐ後ろに番号か ID があるときだけ拾い（`desc を広げる件ですが`・`description …` は拾わない）、貼り付け・コード・コマンド・引用・スラッシュコマンド・ほかのセッションからの文の除外は文の最後と同じにかける。断りの文は「頭の「desc 2」と最後の「wdt」」のように場所を分ける（[docs/prompt-suffix.md](docs/prompt-suffix.md#文の頭の-desc)）。
@@ -536,7 +538,8 @@
 - 設定ファイル `~/.config/claude-kitty/config.json`（`view.left`・`view.restore`・`view.guard`）。
 - テスト `python3 tests/run.py`（標準ライブラリだけ。kitty や Chrome は偽物）。
 
-[Unreleased]: https://github.com/hummer98/claude-kitty/compare/v0.9.5...HEAD
+[Unreleased]: https://github.com/hummer98/claude-kitty/compare/v0.9.6...HEAD
+[0.9.6]: https://github.com/hummer98/claude-kitty/compare/v0.9.5...v0.9.6
 [0.9.5]: https://github.com/hummer98/claude-kitty/compare/v0.9.4...v0.9.5
 [0.9.4]: https://github.com/hummer98/claude-kitty/compare/v0.9.3...v0.9.4
 [0.9.3]: https://github.com/hummer98/claude-kitty/compare/v0.9.2...v0.9.3
