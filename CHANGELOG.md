@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+## [0.9.7] - 2026-12-02
+
 ### 変更
 
 - `claude-prompt-suffix`: `next` の既定の意味を「決めることを番号付きの一覧で一度に並べる」から「決めることを 1 回の返答に 1 つだけ聞く」に変えた。一覧で一度に聞かれると、返答をさかのぼって読みながら質問の番号を書いて答えることになり、答えるのが重かったため。1 行目に「残り N 件のうち 1 件目」と何を決めるかを書き、残りの件の題を並べてから、1 件目だけを A・B・C の選択肢とおすすめを添えて聞く（「A」や「おすすめで」の一言で答えられる）。答えを受けたら進め、`next` を打ち直さなくても次の 1 件を同じ形で聞き、全部済んだら決まったことをまとめて知らせる。別の話が始まったら順番に聞くのをやめる。`language: "en"` の既定に `next` が無いのは変わらない（[docs/prompt-suffix.md](docs/prompt-suffix.md#既定の略号)）。
@@ -546,7 +548,8 @@
 - 設定ファイル `~/.config/claude-kitty/config.json`（`view.left`・`view.restore`・`view.guard`）。
 - テスト `python3 tests/run.py`（標準ライブラリだけ。kitty や Chrome は偽物）。
 
-[Unreleased]: https://github.com/hummer98/claude-kitty/compare/v0.9.6...HEAD
+[Unreleased]: https://github.com/hummer98/claude-kitty/compare/v0.9.7...HEAD
+[0.9.7]: https://github.com/hummer98/claude-kitty/compare/v0.9.6...v0.9.7
 [0.9.6]: https://github.com/hummer98/claude-kitty/compare/v0.9.5...v0.9.6
 [0.9.5]: https://github.com/hummer98/claude-kitty/compare/v0.9.4...v0.9.5
 [0.9.4]: https://github.com/hummer98/claude-kitty/compare/v0.9.3...v0.9.4
