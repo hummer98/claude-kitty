@@ -349,6 +349,24 @@ class Hook(Base):
         self.assertTrue(lines[1].startswith("- opt: 案を 2〜4 つ"))
         self.assertTrue(lines[2].startswith("- wdt: 意見だけ"))
 
+    def test_next_asks_one_at_a_time(self):
+        # 一覧で一度に聞くと、さかのぼって読みながら番号を書いて答えることになるので、1 件ずつ A・B・C で聞かせる
+        ctx = self.hook("決めること教えて next")["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("- next: ", ctx)
+        for part in ("1 回の返答に 1 つだけ聞く", "残り N 件のうち 1 件目", "1 件目だけを聞く", "A・B・C",
+                     "おすすめ", "next を打ち直されなくても、次の 1 件を同じ形で聞く", "決まったことをまとめて知らせる",
+                     "別の話を始めたら、順番に聞くのをやめる", "決めることはありません"):
+            self.assertIn(part, ctx, part)
+        self.assertNotIn("番号を振って並べる", ctx)          # 前の「一覧で並べる」文が残っていない
+
+    def test_next_can_be_restored_or_listed_by_config(self):
+        old = "ユーザーが決めることだけを、1 行目にその数を書いて、番号を振って並べる。"
+        self.write_cfg({"suffixes": {"list": old, "next": old}})
+        cfg, problems = self.cfg()
+        self.assertEqual(problems, [])
+        self.assertEqual(cfg["table"]["next"], {"text": old})
+        self.assertIn(old, self.hook("一覧で list")["hookSpecificOutput"]["additionalContext"])
+
     def test_desc_number_text(self):
         out = self.hook("desc 2")
         self.assertEqual(out["systemMessage"], "略号 desc 2 を適用")

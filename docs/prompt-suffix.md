@@ -18,7 +18,7 @@ CLAUDE.md に略号の意味を書いてモデルに任せるだけだと、効�
 | `pre` | 生成物を見せる（HTML なら HTML、画像なら画像を開く。kitty 上なら `claude-show <file>`。デプロイしていればその URL） |
 | `desc` | 解説だけ。作業はしない（読むだけの調べものはよい）。直前の話題を解説する |
 | `desc <番号か ID>` | 指した項目を解説する。番号は直前の返答の項目（`desc 2`、`desc 2,3`、`desc 1-3`）、ID はタスクリストの `T<ID>`（`desc T7`、`desc T7,T9`）か、直前までの返答に出た「英数字-数字」の ID（`desc 12-3`、`desc ab-3`）。文の頭にも置ける（`desc T7 のところをもう少し`。下の「文の頭の desc」）。どこを指すか分からなければ、確認してから |
-| `next` | ユーザーが決めることだけを、1 行目にその数を書き、番号を振って並べる。自分で決められるものは決めておく（`language: "en"` の既定には無い。下の「拾ってしまうもの」） |
+| `next` | ユーザーが決めることを、1 回の返答に 1 つだけ聞く。自分で決められるものは決めておく。1 行目に「残り N 件のうち 1 件目」と何を決めるかを書き、残りの件の題を 1 行ずつ並べてから、1 件目だけを聞く（選択肢に A・B・C を振り、おすすめを添える。「A」や「おすすめで」と一言で答えられるように）。答えを受けたら進め、`next` を打ち直されなくても次の 1 件を同じ形で聞く。全部済んだら決まったことをまとめて知らせる。別の話が始まったら順番に聞くのをやめる。決めることが無ければ「決めることはありません」と書く（`language: "en"` の既定には無い。下の「拾ってしまうもの」。一覧で聞く形が要るなら下の「設定」） |
 | `ss` | 最新のスクリーンショットを開いて見てから答える。hook が最新の画像のパスと時刻を添える（下の「スクリーンショット」） |
 | `aq` | （any question）作業を始める前に、分からない点や決めておきたい前提を番号を振って聞き、答えを待つ。自分で決められる小さな選択は決めて書いておく。聞くことが無ければ「質問なし」と書いて進める。ほかの略号の指示は答えを受けてから従う |
 | `sub` | 作業はサブエージェントにさせ、自分は依頼・確認・報告にとどめる。コードを書かせたら、別のサブエージェントに差分と目的だけを渡してレビューさせる |
@@ -86,7 +86,7 @@ CLAUDE.md に略号の意味を書いてモデルに任せるだけだと、効�
 
 ## 一覧の番号（desc で指すため）
 
-`desc 2` で指せるのは、直前の返答の一覧に番号が振ってあるときだけ（ID の `desc T7`・`desc 12-3` は、タスクリストや返答に ID が出ていれば指せる）。`opt`・`next`・`aq` の文には「番号を振る」を入れてある。
+`desc 2` で指せるのは、直前の返答の一覧に番号が振ってあるときだけ（ID の `desc T7`・`desc 12-3` は、タスクリストや返答に ID が出ていれば指せる）。`opt`・`aq` の文には「番号を振る」を入れてある（`next` は 1 件ずつ聞き、選択肢には A・B・C を振る）。
 それ以外の返答にも番号を振らせるには、次のどちらか。
 
 - **CLAUDE.md に 1 行書く（勧める）**: 「案・判断・指摘の一覧には番号を振る」。毎ターン読まれるが、キャッシュに乗るので増える分はほぼ無い。
@@ -135,6 +135,12 @@ CLAUDE.md に略号の意味を書いてモデルに任せるだけだと、効�
 
 - `suffixes` は既定に重ねる。文字列で足す・置き換える、`null` で既定のものを消す。番号を取る略号は `{"text": 番号なしの文, "with_number": 番号ありの文}`（`{n}` が番号に置き換わる）。`{screenshot}` はどの略号の文にも書ける。
 - 名前は英字で始まる 20 字までの英数字（`_`・`-` も可）。大文字で書いても小文字で比べる。
+- `next` は決めることを 1 件ずつ聞く（0.9.6 までは、決めることを一度に番号付きの一覧で並べていた）。一覧で聞く形も使うなら、別の名前で足す（例 `"list": "ユーザーが決めることだけを、1 行目にその数を書いて、番号を振って並べる。自分で決められるものは決めておく。"`）。`next` そのものを前の形に戻すなら、`"next"` をその文で置き換える。
+- `language: "en"` で `next` を使うなら、英語の文で足す。既定の日本語の文と同じ意味の例:
+
+  ```json
+  {"prompt_suffix": {"language": "en", "suffixes": {"next": "Ask the user about one decision per reply; settle anything you can decide yourself. On the first line, write \"1 of N remaining\" and what is being decided, list the titles of the remaining items one per line, then ask about the first one only: label the options A, B, C and add your recommendation (so the user can answer in one word, such as \"A\" or \"your pick\"). After the answer, act on it and ask the next one the same way, even if the user does not type next again. When all are done, summarize what was decided. If the user turns to another topic, stop asking in order. If there is nothing to decide, say \"Nothing to decide\"."}}}
+  ```
 - `language`: 既定の略号と断りの文の言語（`ja` か `en`）。
 - 正しくない項目は、その項目だけ既定に戻す。正しくない略号は使わない（既定にあるものも）。問題は `$XDG_RUNTIME_DIR/claude-prompt-suffix/errors.log` に残り（直前と同じ文は書かない。256 KB を超えたら `errors.log.1` に回す）、`claude-kitty doctor` の「設定: prompt_suffix」が NG になる。
 - 環境変数 `CLAUDE_PROMPT_SUFFIX=off` で止める。
