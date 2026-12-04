@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+### 追加
+
+- `claude-roster reboot [--wait 秒] [--force] [--dry-run] [--allow-bg]`: kitty の中の claude（AI）が 1 つのコマンドで kitty ごと起動し直し、元の配置・会話に戻せるようにした。kitty を終わらせて元に戻すには、保存・全員を止める・kitty を終わらせる・`restore`・確認の手順を人が順に打つ必要があり、呼んだ claude 自身も kitty と一緒に終わるので AI だけでは通せなかったため。コマンドは名簿をその場で保存し（ペインの無い役割・寝ている役割は引き継ぐ）、計画を出して、切り離した作業プロセス（Linux は `systemd-run --user --scope`、使えなければ二重 fork。macOS は二重 fork。環境から `CLAUDE_*`・`KITTY_*` を消す）を起こしてすぐ戻る。作業プロセスは、呼んだ claude のターンが終わるのを待ち、保護するプロセスと全員の idle を確認し直してから、claude-wait に「終わる」の指示を書いて各 claude に SIGTERM を送り（終わるのを待つ）、kitty に SIGTERM を送り（確認のダイアログを出さずに終わる）、`restore` と同じ処理で起動し直す（落ちた直後の「いま動いている」はその役割だけもう一度）。戻ったか（会話の ID・段組み）を確認し、呼んだ役割と統括に `claude-relay send local/<役割>` で知らせる。断るのは、保護するプロセスが動いている（2）・ほかの reboot が進行中・切り離す手段が無い・統括のペインが無い・背景セッションがいる・呼んだ claude 以外に idle でない claude がいる（`--wait` で待つ、`--force` で進める）とき（3）。途中で失敗したら、音なしのデスクトップの通知を 1 つだけ出し（手で戻す手順 `claude-roster restore` とログの場所を入れる）、kitty を終わらせたあとならできる範囲で `restore` まで進める。`--dry-run` は止める claude・終わらせる kitty・戻す役割と段組み・寝たままの役割・名簿に載らない claude・戻らないもの（背景のシェル・スクロールバック・重ね表示など）を出すだけ（[docs/roster.md](docs/roster.md#reboot)）。
+
 ## [0.9.7] - 2026-12-02
 
 ### 変更

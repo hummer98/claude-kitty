@@ -1,0 +1,572 @@
+#!/usr/bin/env python3
+"""claude-roster reboot の単体テスト（本物の kitty も claude も使わない）。
+
+  python3 tests/reboot_test.py
+
+kitty は偽物（sleep のプロセスの pid を名前にした socket のファイルと、偽の kitten が返す ls の JSON）、
+claude は roster_test の偽の claude（sessions の代わりのフォルダに JSON を書いて眠る）、claude-wait は本物。
+kitty を起動し直す役（CLAUDE_ROSTER_LAUNCHER）は、セッションファイルを読んで新しい偽の kitty と ls を作る偽物。
+claude-relay・notify-send・osascript・systemd-run も偽物にして、呼ばれた引数を記録する。
+"""
+import contextlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "lib"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import proc as P  # noqa: E402
+import reboot as RB  # noqa: E402
+from roster_test import FAKE_CLAUDE, FAKE_KITTEN, SID_A, SID_B, SID_C, SID_D, SID_L, proc, win  # noqa: E402
+
+# 偽の起動役: セッションファイルの launch の行から ls の JSON を作り、新しい偽の kitty（sleep）を起こして socket を置く
+FAKE_LAUNCHER = r"""#!/usr/bin/env python3
+import json, os, shlex, subprocess, sys
+text = open(sys.argv[1]).read()
+open(os.environ["FAKE_OPENED"], "w").write(text)
+if os.environ.get("FAKE_LAUNCH_FAIL"):
+    sys.exit(1)
+tabs, wid = [], 100
+for line in text.splitlines():
+    if line.startswith("new_tab "):
+        tabs.append({"id": len(tabs) + 1, "title": shlex.split(line)[1], "windows": [], "groups": [],
+                     "is_active": not tabs})
+    elif line.startswith("launch "):
+        a = shlex.split(line)
+        role = a[a.index("--var") + 1].split("=", 1)[1]
+        inner = shlex.split(a[-1]) if a[-2] == "-lic" else []
+        cmd = ["python3", "/x/claude-wait"] + inner[1:] if inner[:1] and inner[0].endswith("claude-wait") else ["bash", "-l"]
+        wid += 1
+        tabs[-1]["windows"].append({"id": wid, "user_vars": {"role": role}, "cwd": "/",
+                                    "foreground_processes": [{"pid": 4000000 + wid, "cmdline": cmd, "cwd": "/"}]})
+for t in tabs:
+    ids = [w["id"] for w in t["windows"]]
+    t["groups"] = [{"id": i, "windows": [i]} for i in ids]
+    pairs = ids[-1]
+    for i in reversed(ids[1:-1]):
+        pairs = {"horizontal": False, "one": i, "two": pairs}
+    pairs = {"bias": 0.33, "one": ids[0], "two": pairs} if len(ids) > 1 else {"one": ids[0]}
+    t["layout_state"] = {"class": "Splits", "pairs": pairs}
+json.dump([{"id": 1, "wm_class": "kitty-claude", "tabs": tabs}], open(os.environ["FAKE_LS"], "w"))
+k = subprocess.Popen(["sleep", "300"], start_new_session=True)
+open(os.environ["FAKE_NEW_KITTY"], "w").write(str(k.pid))
+open(os.path.join(os.environ["XDG_RUNTIME_DIR"], f"kitty-{k.pid}"), "w").close()
+"""
+
+FAKE_LOGGER = r"""#!/bin/sh
+{ printf '%s\n' "$*"; if [ "$1" = send ]; then cat; echo; fi; echo ---; } >> "$FAKE_LOGDIR/$(basename "$0").log"
+[ "$1" = send ] && echo "ok delivered"
+exit 0
+"""
+
+# 偽の systemd-run: 引数を記録して、「--」の後ろを動かす（FAKE_SD_FAIL なら何もせずに失敗する）
+FAKE_SYSTEMD_RUN = r"""#!/bin/sh
+printf '%s\n' "$*" >> "$FAKE_LOGDIR/systemd-run.log"
+[ -n "$FAKE_SD_FAIL" ] && exit 1
+while [ "$1" != -- ]; do shift; done
+shift
+exec "$@"
+"""
+
+
+def proc_start(pid):
+    return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
+
+
+class Pure(unittest.TestCase):
+    def test_worker_env_drops_claude_and_kitty(self):
+        env = {"PATH": "/bin", "HOME": "/h", "CLAUDECODE": "1", "CLAUDE_CODE_SESSION_ID": "x", "CLAUDE_PID": "5",
+               "CLAUDE_CONFIG_DIR": "/c", "CLAUDE_CODE_ENTRYPOINT": "cli", "KITTY_WINDOW_ID": "3",
+               "KITTY_LISTEN_ON": "unix:/x", "KITTY_PID": "9", "KITTY_PUBLIC_KEY": "k", "WINDOWID": "1",
+               "CLAUDE_KITTY_CLASS": "c", "CLAUDE_VIEW_LEFT": "lead", "CLAUDE_ROSTER_DIR": "/r",
+               "CLAUDE_SESSIONS_DIR": "/s", "KITTY_CONFIG_DIRECTORY": "/k", "XDG_RUNTIME_DIR": "/run"}
+        got = RB.worker_env(env)
+        self.assertEqual(sorted(got), ["CLAUDE_KITTY_CLASS", "CLAUDE_ROSTER_DIR", "CLAUDE_SESSIONS_DIR",
+                                       "CLAUDE_VIEW_LEFT", "HOME", "KITTY_CONFIG_DIRECTORY", "PATH", "XDG_RUNTIME_DIR"])
+
+    def test_detach_methods(self):
+        has = lambda n: "/usr/bin/" + n  # noqa: E731
+        none = lambda n: None  # noqa: E731
+        self.assertEqual(RB.detach_methods("linux", has), [("systemd-run", "/usr/bin/systemd-run"), ("double-fork", None)])
+        self.assertEqual(RB.detach_methods("linux", none), [("double-fork", None)])
+        # macOS: systemd-run があっても使わない（launchd の世界。二重 fork で kitty の終わりを生き延びる）
+        self.assertEqual(RB.detach_methods("darwin", has), [("double-fork", None)])
+        self.assertEqual(RB.detach_methods("win32", none), [])
+        self.assertEqual(RB.detach_methods("linux", has, "none"), [])
+        self.assertEqual(RB.detach_methods("linux", none, "systemd-run"), [])
+        self.assertEqual(RB.detach_methods("darwin", has, "double-fork"), [("double-fork", None)])
+        argv = RB.systemd_argv("/usr/bin/systemd-run", "u1", ["python3", "x"])
+        self.assertEqual(argv[:5], ["/usr/bin/systemd-run", "--user", "--scope", "--quiet", "--collect"])
+        self.assertEqual(argv[-3:], ["--", "python3", "x"])
+
+    def test_caller_pid(self):
+        self.assertEqual(RB.caller_pid([30, 20, 10], {20, 10}), 20)
+        self.assertEqual(RB.caller_pid([30], {20}, hint=20), 20)
+        self.assertIsNone(RB.caller_pid([30], {20}, hint=99))
+        self.assertIsNone(RB.caller_pid([], set()))
+
+    def test_busy_reason(self):
+        run = {"state": "running"}
+        self.assertIsNone(RB.busy_reason("a", {"state": "shell"}, None, ""))
+        self.assertIsNone(RB.busy_reason("a", {"state": "waiting"}, None, ""))
+        self.assertIsNone(RB.busy_reason("a", run, {"status": "idle"}, "done"))
+        self.assertIn("idle か分からない", RB.busy_reason("a", run, None, ""))
+        self.assertIn("status=busy", RB.busy_reason("a", run, {"status": "busy"}, ""))
+        self.assertIn("claude-roster status", RB.busy_reason("a", run, {"status": "shell"}, ""))
+        self.assertIn("claude-state=running", RB.busy_reason("a", run, {"status": "idle"}, "running"))
+
+    def test_notify_is_silent_and_says_how_to_restore(self):
+        which = lambda n: "/bin/" + n  # noqa: E731
+        body = RB.failure_text("失敗した", "/run/x.log")
+        self.assertIn("claude-roster restore", body)
+        self.assertIn("/run/x.log", body)
+        lin = RB.notify_argv("linux", "t", body, which)
+        self.assertEqual(lin[0], "/bin/notify-send")
+        self.assertIn("--hint=boolean:suppress-sound:true", lin)
+        self.assertEqual(lin[-1], body)
+        mac = RB.notify_argv("darwin", "t", 'say "hi" \\ ok', which)
+        self.assertEqual(mac[:2], ["/bin/osascript", "-e"])
+        self.assertIn('display notification "say \\"hi\\" \\\\ ok" with title "t"', mac[2])
+        self.assertNotIn("sound name", mac[2])  # 音なし
+        self.assertIsNone(RB.notify_argv("linux", "t", "b", lambda n: None))
+        self.assertIsNone(RB.notify_argv("darwin", "t", "b", lambda n: None))
+
+    def test_check_restored(self):
+        rost = {"sessions": {"a": {"session_id": SID_A}, "b": {"session_id": SID_B}, "c": {"session_id": None},
+                             "d": {"session_id": SID_D}}}
+        panes = {"a": {"session_id": None, "wait_id": SID_A}, "b": {"session_id": SID_C, "wait_id": None},
+                 "c": {"session_id": None, "wait_id": None}}
+        ok, bad, layout = RB.check_restored(rost, ["a", "b", "c", "d"], panes, [["a"]], [["a"]])
+        self.assertEqual(ok, ["a", "c"])
+        self.assertEqual([r for r, _ in bad], ["b", "d"])
+        self.assertIn("会話の ID が違う", bad[0][1])
+        self.assertIsNone(layout)
+        self.assertIn("段組みが違う", RB.check_restored(rost, [], {}, [["b"], ["a"]], [["a", "b"]])[2])
+        text = RB.result_text(ok, bad, None, "/l")
+        self.assertIn("戻った 2/4 人", text)
+        self.assertIn("戻らなかった: b（", text)
+        self.assertIn("やめた", RB.result_text([], [], None, "/l", aborted="x"))
+
+    def test_kitty_quit_only_same_process(self):
+        self.assertTrue(RB.kitty_quit_ok("5", "5"))
+        self.assertFalse(RB.kitty_quit_ok("5", "6"))   # pid が別のプロセスに使われた
+        self.assertFalse(RB.kitty_quit_ok("5", None))  # もういない
+
+    def test_plan_lines(self):
+        rost = {"left": "lead", "tabs": [{"title": "main", "roles": ["lead", "a"], "rows": [["a"]]},
+                                         {"title": "standby", "roles": ["s", "x"]}],
+                "sessions": {"lead": {}, "a": {}, "s": {"sleeping": True}, "x": {"absent_since": 1}}}
+        lines = RB.plan_lines("unix:/k", 7, [("a", SID_A, 11), ("lead", SID_L, 10)], rost, ["lead", "a"],
+                              [("s", "寝かせてある"), ("x", "保存の前からペインが無かった")], [["a"]],
+                              [(9, None, SID_C, 12)], "lead", "systemd-run")
+        text = "\n".join(lines)
+        self.assertIn("pid 7", text)
+        self.assertIn("lead: aaaaaaaa pid 10（呼んだ本人。このターンが終わってから）（統括）", text)
+        self.assertIn("[main] lead, a  段組み a", text)
+        self.assertIn("寝たまま: s", text)
+        self.assertIn("戻さない: x: 保存の前から", text)
+        self.assertIn(f"claude --resume {SID_C}", text)
+        self.assertIn("スクロールバック", text)
+        self.assertIn("切り離し: systemd-run", text)
+
+
+def load_roster_bin(modname):
+    loader = importlib.machinery.SourceFileLoader(modname, str(ROOT / "bin/claude-roster"))
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(mod)
+    return mod
+
+
+class MacNotify(unittest.TestCase):
+    """作業プロセスのデスクトップの通知: macOS は osascript、Linux は notify-send、1 回の reboot に 1 つだけ。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.d = Path(self.tmp.name)
+        (self.d / "bin").mkdir()
+        for name in ("osascript", "notify-send"):
+            f = self.d / "bin" / name
+            f.write_text(FAKE_LOGGER)
+            f.chmod(0o755)
+        self.mod = load_roster_bin("claude_roster_reboot_mac")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    @contextlib.contextmanager
+    def env(self, platform):
+        old = (P.PLATFORM, os.environ.get("PATH"), os.environ.get("FAKE_LOGDIR"))
+        P.PLATFORM = platform
+        os.environ["PATH"] = f"{self.d / 'bin'}:/usr/bin:/bin"
+        os.environ["FAKE_LOGDIR"] = str(self.d)
+        try:
+            yield
+        finally:
+            P.PLATFORM = old[0]
+            os.environ["PATH"] = old[1]
+            if old[2] is None:
+                os.environ.pop("FAKE_LOGDIR", None)
+            else:
+                os.environ["FAKE_LOGDIR"] = old[2]
+
+    def worker(self):
+        w = self.mod.RebootWorker.__new__(self.mod.RebootWorker)
+        w.log_path, w.notified, w.plan = "/run/r.log", False, {}
+        w.say = lambda msg: None
+        return w
+
+    def test_darwin_uses_osascript_once(self):
+        w = self.worker()
+        with self.env("darwin"):
+            w.desktop("失敗 1")
+            w.desktop("失敗 2")
+        log = (self.d / "osascript.log").read_text()
+        self.assertEqual(log.count("---"), 1)
+        self.assertIn("claude-roster restore", log)
+        self.assertIn("/run/r.log", log)
+        self.assertFalse((self.d / "notify-send.log").exists())
+
+    def test_linux_uses_notify_send(self):
+        w = self.worker()
+        with self.env("linux"):
+            w.desktop("失敗")
+        log = (self.d / "notify-send.log").read_text()
+        self.assertIn("suppress-sound:true", log)
+        self.assertFalse((self.d / "osascript.log").exists())
+
+    def test_no_command_is_quiet(self):
+        w = self.worker()
+        (self.d / "bin" / "notify-send").unlink()
+        with self.env("linux"):
+            os.environ["PATH"] = str(self.d / "bin")  # 本物の notify-send も見えないように
+            w.desktop("失敗")  # 例外にならない
+        self.assertTrue(w.notified)
+
+
+@unittest.skipUnless(sys.platform.startswith("linux"), "偽の claude が /proc を読む")
+class Live(unittest.TestCase):
+    """偽の kitty で、予約 → 切り離し → 止める → kitty を終わらせる → restore → 確認 → 知らせる、を通す。"""
+
+    def setUp(self):
+        base = os.environ.get("TMPDIR")
+        self.tmp = tempfile.TemporaryDirectory(dir=base if base and os.path.isdir(base) else None)
+        d = self.d = Path(self.tmp.name)
+        for sub in ("sessions", "rt", "bin", "data", "work", "logs"):
+            (d / sub).mkdir()
+        (d / "rt").chmod(0o700)
+        for name, body in (("claude", FAKE_CLAUDE), ("kitten", FAKE_KITTEN), ("launcher", FAKE_LAUNCHER),
+                           ("claude-relay", FAKE_LOGGER), ("notify-send", FAKE_LOGGER), ("osascript", FAKE_LOGGER),
+                           ("systemd-run", FAKE_SYSTEMD_RUN)):
+            (d / "bin" / name).write_text(body)
+            (d / "bin" / name).chmod(0o755)
+        self.config({})
+        self.log = d / "claude.log"
+        self.env = {k: v for k, v in os.environ.items()
+                    if not k.startswith(("CLAUDE", "KITTY_")) and k not in ("WINDOWID",)}
+        self.env.update(
+            PATH=f"{d / 'bin'}:{os.environ.get('PATH', '/usr/bin:/bin')}", HOME=str(d),
+            CLAUDE_SESSIONS_DIR=str(d / "sessions"), CLAUDE_PROJECTS_DIR=str(d / "projects"), XDG_RUNTIME_DIR=str(d / "rt"),
+            CLAUDE_WAIT_CLAUDE=str(d / "bin/claude"), CLAUDE_WAIT_INTERVAL="0.1", CLAUDE_WAIT_NO_SHELL="1",
+            FAKE_CLAUDE_LOG=str(self.log), FAKE_STATUS_FILE=str(d / "status"),
+            CLAUDE_KITTY_KITTEN=str(d / "bin/kitten"), FAKE_KITTEN_LOG=str(d / "kitten.log"), FAKE_LS=str(d / "ls.json"),
+            CLAUDE_KITTY_CONFIG=str(d / "config.json"), CLAUDE_ROSTER_DIR=str(d / "data"),
+            CLAUDE_ROSTER_WAIT_CMD="claude-wait", CLAUDE_ROSTER_LAUNCHER=str(d / "bin/launcher"),
+            CLAUDE_ROSTER_RELAY_CMD=str(d / "bin/claude-relay"), FAKE_LOGDIR=str(d / "logs"),
+            FAKE_OPENED=str(d / "opened.session"), FAKE_NEW_KITTY=str(d / "new_kitty"),
+            CLAUDE_ROSTER_DETACH="double-fork", CLAUDE_ROSTER_SYSTEMD_RUN=str(d / "bin/systemd-run"),
+            CLAUDE_ROSTER_REBOOT_POLL="0.1", CLAUDE_ROSTER_REBOOT_GRACE="0", CLAUDE_ROSTER_REBOOT_STOP_TIMEOUT="5",
+            CLAUDE_ROSTER_REBOOT_KITTY_TIMEOUT="3", CLAUDE_ROSTER_REBOOT_LEFTOVER_WAIT="2",
+            CLAUDE_ROSTER_REBOOT_VERIFY_WAIT="5", CLAUDE_ROSTER_REBOOT_RETRY_DELAY="0.3",
+            CLAUDE_ROSTER_REBOOT_CALLER_WAIT="20", CLAUDE_ROSTER_KITTY_WAIT="5", LANG="C.UTF-8")
+        self.procs = []
+        self.kitty = self.spawn(["sleep", "300"])
+        self.sock = d / "rt" / f"kitty-{self.kitty.pid}"
+        self.sock.write_text("")
+
+    def config(self, view):
+        (self.d / "config.json").write_text(json.dumps({"view": dict({"left": "lead", "guard": []}, **view)}))
+
+    def spawn(self, argv, **kw):
+        p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **kw)
+        self.procs.append(p)
+        return p
+
+    def tearDown(self):
+        # 作業プロセスが残っていれば終わるのを待つ（試験の置き場を消す前に）
+        for f in self.d.glob("rt/claude-roster/*.state.json"):
+            pid = (json.loads(f.read_text() or "{}") or {}).get("pid")
+            deadline = time.monotonic() + 30
+            while pid and P.alive(pid) and time.monotonic() < deadline:
+                time.sleep(0.1)
+        for p in self.procs:
+            if p.poll() is None:
+                p.kill()
+            p.wait()
+        for f in [self.d / "new_kitty"] + list((self.d / "sessions").glob("*.json")):
+            try:
+                os.kill(int(f.read_text().strip()) if f.name == "new_kitty" else int(f.stem), signal.SIGKILL)
+            except (OSError, ValueError):
+                pass
+        self.tmp.cleanup()
+
+    def wait_until(self, cond, t=30, what="条件"):
+        deadline = time.monotonic() + t
+        while time.monotonic() < deadline:
+            v = cond()
+            if v:
+                return v
+            time.sleep(0.05)
+        self.fail(f"{what} にならない。ログ:\n{self.worker_log()}")
+
+    def worker_log(self):
+        return "\n".join(f.read_text() for f in self.d.glob("rt/claude-roster/*.log"))
+
+    def session_json(self, sid):
+        for f in (self.d / "sessions").glob("*.json"):
+            try:
+                js = json.loads(f.read_text())
+            except ValueError:
+                continue
+            if js.get("sessionId") == sid:
+                return js
+        return None
+
+    def start_wait(self, role, sid, **extra):
+        env = dict(self.env, **extra)
+        p = subprocess.Popen([sys.executable, str(ROOT / "bin/claude-wait"), role, sid], env=env, cwd=self.d / "work",
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.procs.append(p)
+        js = self.wait_until(lambda: self.session_json(sid), what=f"{role} の偽の claude")
+        return p, js["pid"]
+
+    def setup_panes(self, status_a="idle", ignore_term_a=False):
+        """main: lead・a（claude-wait から開いた claude）、standby: b（シェル）、名簿の外: role の無いペインの claude。
+        名簿には寝ている s。lead が呼んだ本人。"""
+        (self.d / "status").write_text("idle")
+        self.wl, self.fl = self.start_wait("lead", SID_L)
+        (self.d / "status").write_text(status_a)
+        self.wa, self.fa = self.start_wait("a", SID_A, **({"FAKE_IGNORE_TERM": "1"} if ignore_term_a else {}))
+        (self.d / "status").write_text("idle")
+        self.stray = self.spawn([str(self.d / "bin/claude"), "--resume", SID_C], env=self.env, cwd=self.d / "work")
+        self.wait_until(lambda: self.session_json(SID_C), what="名簿の外の claude")
+        main = [win(1, "lead", [proc(self.wl.pid, "python3", "claude-wait", "lead", SID_L),
+                                proc(self.fl, "/bin/bash", str(self.d / "bin/claude"), "--resume", SID_L)]),
+                win(2, "a", [proc(self.wa.pid, "python3", "claude-wait", "a", SID_A),
+                             proc(self.fa, "/bin/bash", str(self.d / "bin/claude"), "--resume", SID_A)])]
+        standby = [win(3, "b", [proc(4100001, "bash")], cwd="/b"),
+                   win(4, None, [proc(self.stray.pid, "/bin/bash", str(self.d / "bin/claude"), "--resume", SID_C)])]
+        tabs = [{"id": 1, "title": "main", "windows": main, "groups": [{"id": 1, "windows": [1]}, {"id": 2, "windows": [2]}],
+                 "layout_state": {"class": "Splits", "pairs": {"bias": 0.33, "one": 1, "two": 2}}},
+                {"id": 2, "title": "standby", "windows": standby, "groups": [],
+                 "layout_state": {"class": "Splits", "pairs": {"one": 3, "two": 4}}}]
+        (self.d / "ls.json").write_text(json.dumps([{"id": 1, "wm_class": "kitty-claude", "tabs": tabs}]))
+        old = {"version": 1, "saved_at": 1.0, "left": "lead",
+               "tabs": [{"title": "main", "roles": ["lead", "a"], "rows": [["a"]]}, {"title": "standby", "roles": ["b", "s"]}],
+               "sessions": {"lead": {"session_id": SID_L, "cwd": "/l"}, "a": {"session_id": SID_A, "cwd": "/a"},
+                            "b": {"session_id": None, "cwd": "/b"},
+                            "s": {"session_id": SID_D, "cwd": "/s", "sleeping": True, "slept_at": 1.0,
+                                  "sleep_place": {"tab": "standby"}}}}
+        (self.d / "data/roster.json").write_text(json.dumps(old))
+        self.env["CLAUDE_PID"] = str(self.fl)  # 呼んだ claude（ふつうは祖先をたどって見つける）
+
+    def reboot(self, *args, ok=(0,)):
+        r = subprocess.run([sys.executable, str(ROOT / "bin/claude-roster"), "reboot", *args], env=self.env,
+                           capture_output=True, text=True, timeout=60)
+        self.assertIn(r.returncode, ok, r.stdout + r.stderr)
+        return r
+
+    def result(self, t=60):
+        def done():
+            for f in self.d.glob("rt/claude-roster/*.state.json"):
+                st = json.loads(f.read_text() or "{}")
+                if st.get("phase") == "done":
+                    return st["result"]
+            return None
+        return self.wait_until(done, t=t, what="作業プロセスの終わり")
+
+    def lines(self):
+        return self.log.read_text().splitlines() if self.log.exists() else []
+
+    def logged(self, name):
+        f = self.d / "logs" / f"{name}.log"
+        return f.read_text() if f.exists() else ""
+
+    # ---- 断る ----
+
+    def test_dry_run_plans_without_touching(self):
+        self.setup_panes()
+        out = self.reboot("--dry-run").stdout
+        self.assertIn(f"pid {self.kitty.pid}", out)
+        self.assertIn("lead: aaaaaaaa pid", out)
+        self.assertIn("（呼んだ本人。このターンが終わってから）（統括）", out)
+        self.assertIn("寝たまま: s", out)
+        self.assertIn(f"claude --resume {SID_C}", out)  # 名簿の外の claude は止めるが戻さない
+        self.assertIn("[main] lead, a  段組み a", out)
+        self.assertIn("[standby] b", out)
+        self.assertIn("スクロールバック", out)
+        time.sleep(0.3)
+        self.assertIsNone(self.kitty.poll())
+        self.assertNotIn("term", self.log.read_text())
+        self.assertEqual(json.loads((self.d / "data/roster.json").read_text())["saved_at"], 1.0)  # 保存もしない
+        self.assertFalse(list(self.d.glob("rt/claude-roster/*.json")))
+
+    def test_refuses_when_someone_is_busy(self):
+        self.setup_panes(status_a="busy")
+        r = self.reboot(ok=(3,))
+        self.assertIn("idle でない claude がいる", r.stderr)
+        self.assertIn("a: idle でない（status=busy）", r.stderr)
+        self.assertNotIn("lead", r.stderr.split("\n", 1)[1])  # 呼んだ本人はターンの途中なので数えない
+        r = self.reboot("--wait", "1", ok=(3,))
+        self.assertIn("最大 1 秒待つ", r.stdout)
+        self.assertIsNone(self.kitty.poll())
+        self.assertNotIn("term", self.log.read_text())
+
+    def test_refuses_guard_lock_and_no_detach(self):
+        self.setup_panes()
+        token = f"guardtoken{os.getpid()}x"
+        self.spawn([sys.executable, "-c", "import time; time.sleep(60)", token])
+        self.config({"guard": [token]})
+        self.assertIn("保護するプロセス", self.reboot(ok=(2,)).stderr)
+        self.config({})
+        import fcntl
+        (self.d / "rt/claude-roster").mkdir(mode=0o700, exist_ok=True)
+        with open(self.d / "rt/claude-roster/reboot.lock", "w") as fh:
+            fcntl.flock(fh, fcntl.LOCK_EX)
+            self.assertIn("進行中", self.reboot(ok=(3,)).stderr)
+        self.env["CLAUDE_ROSTER_DETACH"] = "none"
+        self.assertIn("切り離して動かす手段が無い", self.reboot(ok=(3,)).stderr)
+        self.assertIsNone(self.kitty.poll())
+        self.assertNotIn("term", self.log.read_text())
+
+    def test_refuses_without_lead_pane_and_kitty(self):
+        self.setup_panes()
+        data = json.loads((self.d / "ls.json").read_text())
+        data[0]["tabs"][0]["windows"] = data[0]["tabs"][0]["windows"][1:]
+        (self.d / "ls.json").write_text(json.dumps(data))
+        self.assertIn("統括 lead のペインが kitty に無い", self.reboot(ok=(3,)).stderr)
+        self.sock.unlink()
+        self.assertIn("対象の kitty が無い", self.reboot(ok=(1,)).stderr)
+
+    # ---- 通しで ----
+
+    def test_full_reboot(self):
+        self.setup_panes()
+        out = self.reboot().stdout
+        self.assertIn("予約した（double-fork）。このターンが終わったら始まる", out)
+        res = self.result()
+        self.assertEqual(sorted(res["ok"]), ["a", "b", "lead"], self.worker_log())
+        self.assertEqual(res["bad"], [])
+        self.assertIsNone(res["layout"])
+        # 止める: 全員に SIGTERM（呼んだ本人は最後）、会話記録が書き終わるのを待ってから kitty を終わらせる
+        terms = [x for x in self.lines() if x.startswith("term")]
+        self.assertEqual(sorted(terms), sorted([f"term {SID_L}", f"term {SID_A}", f"term {SID_C}"]))
+        log = self.worker_log()
+        order = [line for line in log.splitlines() if "SIGTERM:" in line]
+        self.assertIn("lead", order[-1])
+        self.assertLess(log.index("段階: stopping"), log.index("段階: quitting-kitty"))
+        self.assertLess(log.index("段階: quitting-kitty"), log.index("段階: restoring"))
+        self.assertLess(log.index("段階: restoring"), log.index("段階: checking\n"))
+        self.wait_until(lambda: self.kitty.poll() is not None, what="古い kitty の終わり")
+        # claude-wait は「終わる」の指示を読んで、開き直さずに終わる
+        self.assertIsNotNone(self.wl.wait(timeout=10))
+        self.assertIsNotNone(self.wa.wait(timeout=10))
+        self.assertEqual(len([x for x in self.lines() if x.startswith("start")]), 3)
+        self.assertFalse(list((self.d / "rt/claude-wait").glob("*.next")))
+        # 名簿から起動し直す（寝ている s は寝たまま、名簿の外の claude は戻さない）
+        opened = (self.d / "opened.session").read_text()
+        self.assertIn(f"claude-wait lead {SID_L}", opened)
+        self.assertIn(f"claude-wait a {SID_A}", opened)
+        self.assertIn("role=b", opened)
+        self.assertNotIn(SID_D, opened)
+        self.assertNotIn(SID_C, opened)
+        saved = json.loads((self.d / "data/roster.json").read_text())
+        self.assertTrue(saved["sessions"]["s"]["sleeping"])
+        self.assertNotEqual(saved["saved_at"], 1.0)
+        # 知らせる: 呼んだ本人（= 統括）に 1 通。成功ならデスクトップの通知は出さない
+        relay = self.logged("claude-relay")
+        self.assertEqual(relay.count("send local/lead -"), 1)
+        self.assertIn("戻った 3/3 人", relay)
+        self.assertIn("配置: 名簿どおり", relay)
+        self.assertEqual(self.logged("notify-send"), "")
+
+    def test_stubborn_claude_is_killed_after_kitty(self):
+        self.setup_panes(ignore_term_a=True)
+        self.reboot()
+        res = self.result()
+        self.assertEqual(sorted(res["ok"]), ["a", "b", "lead"], self.worker_log())
+        log = self.worker_log()
+        self.assertIn("止まらなかった（kitty を終わらせたあとで片付ける）: a", log)
+        self.assertIn("SIGKILL（残った claude）: a", log)
+        self.assertLess(log.index("段階: quitting-kitty"), log.index("SIGKILL（残った claude）"))
+
+    def test_restore_failure_notifies_once_with_manual_steps(self):
+        self.setup_panes()
+        self.env["FAKE_LAUNCH_FAIL"] = "1"
+        self.reboot()
+        res = self.result(t=90)
+        self.assertEqual(res["ok"], [])
+        self.assertEqual(sorted(r for r, _ in res["bad"]), ["a", "b", "lead"])
+        self.assertEqual(self.worker_log().count("restore が止まった"), 3)
+        note = self.logged("notify-send")
+        self.assertEqual(note.count("---"), 1)  # 音なしで 1 つだけ
+        self.assertIn("suppress-sound:true", note)
+        self.assertIn("手で戻す: 端末で claude-roster restore", note)
+        self.assertIn(".log", note)
+        self.assertIn("戻った 0/3 人", self.logged("claude-relay"))
+
+    def test_caller_never_idle_aborts_before_stopping_with_systemd_run(self):
+        self.setup_panes()
+        self.env.pop("CLAUDE_ROSTER_DETACH")
+        self.env["CLAUDE_ROSTER_REBOOT_CALLER_WAIT"] = "1"
+        f = self.d / "sessions" / f"{self.fl}.json"
+        f.write_text(json.dumps(dict(json.loads(f.read_text()), status="busy")))  # 呼んだ本人のターンが終わらない
+        out = self.reboot().stdout
+        self.assertIn("予約した（systemd-run）", out)
+        res = self.result()
+        self.assertIn("ターンを終えない", res["aborted"])
+        sd = self.logged("systemd-run")
+        self.assertIn("--user --scope --quiet --collect --unit=claude-roster-reboot-", sd)
+        self.assertIsNone(self.kitty.poll())  # kitty には何もしない
+        self.assertNotIn("term", self.log.read_text())
+        self.assertIn("やめた", self.logged("claude-relay"))
+        self.assertIn("claude-roster restore", self.logged("notify-send"))
+
+    def test_systemd_run_failure_falls_back_to_double_fork(self):
+        self.setup_panes()
+        self.env.pop("CLAUDE_ROSTER_DETACH")
+        self.env["FAKE_SD_FAIL"] = "1"
+        self.env["CLAUDE_ROSTER_REBOOT_CALLER_WAIT"] = "1"
+        f = self.d / "sessions" / f"{self.fl}.json"
+        f.write_text(json.dumps(dict(json.loads(f.read_text()), status="busy")))
+        out = self.reboot().stdout
+        self.assertIn("予約した（double-fork）", out)
+        self.assertIn("--scope", self.logged("systemd-run"))
+        self.result()
+
+    def test_worker_env_has_no_claude_session_vars(self):
+        # 作業プロセス（と、そこから起動する kitty）に呼んだ claude の環境を渡さない
+        self.setup_panes()
+        self.env.update(CLAUDECODE="1", CLAUDE_CODE_SESSION_ID="x", KITTY_WINDOW_ID="3")
+        self.env["CLAUDE_ROSTER_LAUNCHER"] = str(self.d / "bin/launcher2")
+        (self.d / "bin/launcher2").write_text(
+            f"#!/bin/sh\nenv > {self.d / 'launcher.env'}\nexec {self.d / 'bin/launcher'} \"$@\"\n")
+        (self.d / "bin/launcher2").chmod(0o755)
+        self.reboot()
+        self.result()
+        names = {line.split("=", 1)[0] for line in (self.d / "launcher.env").read_text().splitlines()}
+        for bad in ("CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CLAUDE_PID", "KITTY_WINDOW_ID"):
+            self.assertNotIn(bad, names)
+        self.assertIn("CLAUDE_ROSTER_DIR", names)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=1)
