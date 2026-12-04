@@ -33,6 +33,7 @@ FAKE_LAUNCHER = r"""#!/usr/bin/env python3
 import json, os, shlex, subprocess, sys
 text = open(sys.argv[1]).read()
 open(os.environ["FAKE_OPENED"], "w").write(text)
+open(os.path.join(os.environ["FAKE_LOGDIR"], "launcher.log"), "a").write("1\n")
 if os.environ.get("FAKE_LAUNCH_FAIL"):
     sys.exit(1)
 tabs, wid = [], 100
@@ -59,7 +60,11 @@ for t in tabs:
 json.dump([{"id": 1, "wm_class": "kitty-claude", "tabs": tabs}], open(os.environ["FAKE_LS"], "w"))
 k = subprocess.Popen(["sleep", "300"], start_new_session=True)
 open(os.environ["FAKE_NEW_KITTY"], "w").write(str(k.pid))
-open(os.path.join(os.environ["XDG_RUNTIME_DIR"], f"kitty-{k.pid}"), "w").close()
+sock = os.path.join(os.environ["XDG_RUNTIME_DIR"], f"kitty-{k.pid}")
+if os.environ.get("FAKE_LAUNCH_DELAY"):  # 起動に時間がかかる kitty（socket が遅れて現れる）
+    subprocess.Popen(["sh", "-c", f"sleep {os.environ['FAKE_LAUNCH_DELAY']}; : > '{sock}'"], start_new_session=True)
+else:
+    open(sock, "w").close()
 """
 
 FAKE_LOGGER = r"""#!/bin/sh
@@ -108,7 +113,8 @@ class Pure(unittest.TestCase):
                "KITTY_LISTEN_ON": "unix:/x", "KITTY_PID": "9", "KITTY_PUBLIC_KEY": "k", "WINDOWID": "1",
                "CLAUDE_KITTY_CLASS": "c", "CLAUDE_VIEW_LEFT": "lead", "CLAUDE_ROSTER_DIR": "/r",
                "CLAUDE_SESSIONS_DIR": "/s", "KITTY_CONFIG_DIRECTORY": "/k", "XDG_RUNTIME_DIR": "/run"}
-        env.update(GIT_EDITOR="true", AI_AGENT="claude", SHLVL="3", PWD="/w", LC_ALL="C")
+        env.update(GIT_EDITOR="true", AI_AGENT="claude", SHLVL="3", PWD="/w", LC_ALL="C",
+                   CLAUDE_WAIT_CLAUDE="/pane/wrapper")  # 呼んだペインだけに付いた変数
         # kitty 本体の環境が読めないとき: 決まった名前だけ（呼んだ claude の Bash の環境は渡さない）
         got = RB.worker_env(env)
         self.assertEqual(sorted(got), ["CLAUDE_KITTY_CLASS", "CLAUDE_ROSTER_DIR", "CLAUDE_SESSIONS_DIR",
@@ -116,13 +122,15 @@ class Pure(unittest.TestCase):
                                        "XDG_RUNTIME_DIR"])
         # 読めたとき: kitty 本体の環境が土台。呼んだ側からは claude-kitty の設定だけを足す
         base = {"PATH": "/kitty/bin", "HOME": "/h", "FROM_KITTY": "1", "KITTY_PID": "1", "CLAUDECODE": "1",
-                "XDG_RUNTIME_DIR": "/old"}
+                "XDG_RUNTIME_DIR": "/old", "CLAUDE_WAIT_INTERVAL": "2"}
         got = RB.worker_env(env, base)
         self.assertEqual(got["PATH"], "/kitty/bin")
         self.assertEqual(got["FROM_KITTY"], "1")
         self.assertEqual(got["XDG_RUNTIME_DIR"], "/run")  # 呼んだ側と同じ置き場（計画のファイルがそこにある）
-        for bad in ("GIT_EDITOR", "AI_AGENT", "SHLVL", "PWD", "KITTY_PID", "CLAUDECODE", "CLAUDE_PID"):
+        for bad in ("GIT_EDITOR", "AI_AGENT", "SHLVL", "PWD", "KITTY_PID", "CLAUDECODE", "CLAUDE_PID",
+                    "CLAUDE_WAIT_CLAUDE"):
             self.assertNotIn(bad, got)
+        self.assertEqual(got["CLAUDE_WAIT_INTERVAL"], "2")  # kitty 本体に元からある claude-wait の設定は残す
         self.assertEqual(got["CLAUDE_ROSTER_DIR"], "/r")
 
     def test_detach_methods(self):
@@ -155,8 +163,15 @@ class Pure(unittest.TestCase):
         self.assertIn("status=busy", RB.busy_reason("a", run, {"status": "busy"}, ""))
         self.assertIn("claude-roster status", RB.busy_reason("a", run, {"status": "shell"}, ""))
         self.assertIn("claude-state=running", RB.busy_reason("a", run, {"status": "idle"}, "running"))
-        # 待受中（waiting）はターンを終えて人を待っているので止めてよい（restart の判定は変えない）
-        self.assertIsNone(RB.busy_reason("a", run, {"status": "idle"}, "waiting"))
+        # 待受中（waiting）は、本体もサブエージェントも動いていないときだけ止めてよい（restart の判定は変えない）
+        idle_wait = {"state": "waiting", "waits": {"manual": {"kind": "manual"}}, "main": False, "agents": {}}
+        with_agent = dict(idle_wait, agents={"ag1": {"end": None}})
+        self.assertIsNone(RB.busy_reason("a", run, {"status": "idle"}, "waiting", idle_wait))
+        self.assertIn("サブエージェント", RB.busy_reason("a", run, {"status": "idle"}, "waiting", with_agent))
+        self.assertIn("サブエージェント", RB.busy_reason("a", run, {"status": "idle"}, "waiting", dict(idle_wait, main=True)))
+        self.assertIn("サブエージェント", RB.busy_reason("a", run, {"status": "idle"}, "waiting", None))  # 記録が読めない
+        self.assertTrue(RB.stop_ok("waiting", dict(with_agent, agents={"ag1": {"end": 5}})))  # 終わったサブエージェント
+        self.assertFalse(RB.stop_ok("working", None))
         self.assertIn("claude-state=working", RB.busy_reason("a", run, {"status": "idle"}, "working"))
 
     def test_notify_is_silent_and_says_how_to_restore(self):
@@ -322,7 +337,8 @@ class Live(unittest.TestCase):
             CLAUDE_ROSTER_REBOOT_POLL="0.1", CLAUDE_ROSTER_REBOOT_GRACE="0", CLAUDE_ROSTER_REBOOT_STOP_TIMEOUT="5",
             CLAUDE_ROSTER_REBOOT_KITTY_TIMEOUT="3", CLAUDE_ROSTER_REBOOT_LEFTOVER_WAIT="2",
             CLAUDE_ROSTER_REBOOT_VERIFY_WAIT="5", CLAUDE_ROSTER_REBOOT_RETRY_DELAY="0.3",
-            CLAUDE_ROSTER_REBOOT_CALLER_WAIT="20", CLAUDE_ROSTER_KITTY_WAIT="5", LANG="C.UTF-8")
+            CLAUDE_ROSTER_REBOOT_CALLER_WAIT="20", CLAUDE_ROSTER_KITTY_WAIT="5",
+            CLAUDE_ROSTER_REBOOT_NEW_KITTY_WAIT="6", LANG="C.UTF-8")
         self.procs = []
         self.kitty = None
 
@@ -557,7 +573,9 @@ class Live(unittest.TestCase):
         res = self.result(t=90)
         self.assertEqual(res["ok"], [])
         self.assertEqual(sorted(r for r, _ in res["bad"]), ["a", "b", "lead"])
-        self.assertEqual(self.worker_log().count("restore が止まった"), 3)
+        self.assertEqual(self.worker_log().count("restore が止まった"), 1)
+        self.assertIn("もう 1 つは起動しない", self.worker_log())
+        self.assertEqual(self.logged("launcher").count("1"), 1)  # kitty の起動は 1 回だけ
         note = self.logged("notify-send")
         self.assertEqual(note.count("---"), 1)  # 音なしで 1 つだけ
         self.assertIn("suppress-sound:true", note)
@@ -722,6 +740,58 @@ class Live(unittest.TestCase):
         self.assertTrue((self.d / "opened.session").exists())   # 新しく起動した
         self.assertNotIn("launch", self.logged("other"))          # 別の kitty には足していない
         self.assertIsNone(other.poll())
+
+    def test_late_kitty_is_waited_not_launched_again(self):
+        # 起動した kitty の socket が restore の待ち（5 秒）より遅れて現れる: もう 1 つは起動せず、現れたものに足す
+        self.env["FAKE_LAUNCH_DELAY"] = "7"
+        self.setup_panes()
+        self.reboot()
+        res = self.result(t=90)
+        self.assertEqual(sorted(res["ok"]), ["a", "b", "lead"], self.worker_log())
+        self.assertIn("起動した kitty が現れた", self.worker_log())
+        self.assertEqual(self.logged("launcher").count("1"), 1)
+
+    def write_state(self, sid, rec):
+        d = self.d / "rt/claude-state"
+        d.mkdir(exist_ok=True)
+        (d / f"{sid}.json").write_text(json.dumps(dict(rec, session_id=sid)))
+
+    def test_waiting_with_running_subagent_is_busy(self):
+        self.setup_panes()
+        base = {"state": "waiting", "waits": {"manual": {"kind": "manual", "agent": None, "at": 1}}, "main": False}
+        self.write_state(SID_A, dict(base, agents={"ag1": {"start": 1, "end": None}}))
+        r = self.reboot(ok=(3,))
+        self.assertIn("a: 待受中だが、本体か背景のサブエージェントが動いている", r.stderr)
+        self.assert_untouched()
+        # 待受中だけ（サブエージェントも本体も動いていない）なら止めてよい
+        self.write_state(SID_A, dict(base, agents={}))
+        out = self.reboot("--dry-run").stdout
+        self.assertNotIn("実行すると断る", out)
+        self.assertIn("待受中（claude-state の waiting）の印は戻らない（会話は戻る）: a", out)
+
+    def test_failure_before_config_is_reported(self):
+        self.hook("before-config", 11)
+        self.setup_panes()
+        self.reboot()
+        res = self.result()
+        self.assertIn("止める前に失敗した（途中で止まった（終了コード 1））", res["aborted"])
+        self.assertIn("やめた", self.logged("claude-relay"))
+        self.assertEqual(self.logged("notify-send").count("---"), 1)
+        self.assert_untouched()
+        self.assert_locks_free()
+
+    def test_kitty_that_will_not_quit_is_not_doubled(self):
+        # kitty を終わらせるのが 2 回とも失敗した: 新しい kitty は起動しない（古いものと並べない）
+        self.hook("quit-kitty", 10)
+        self.setup_panes()
+        self.reboot()
+        res = self.result()
+        self.assertTrue(res["kitty_alive"])
+        self.assertIsNone(self.kitty.poll())
+        self.assertEqual(self.logged("launcher"), "")
+        self.assertIn("起動し直していない", self.logged("claude-relay"))
+        self.assertEqual(self.logged("notify-send").count("---"), 1)
+        self.assert_locks_free()
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)

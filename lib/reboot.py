@@ -10,9 +10,12 @@ reboot は kitty の中の claude が自分で呼び、呼んだ claude も kitt
 - check_restored: 戻ったか（会話の ID・配置）の確認
 - notify_argv / failure_text: 失敗したときのデスクトップの通知（音なしで 1 つ）
 """
-# 呼んだ側の環境から作業プロセスに足す、claude-kitty 自身の設定（と試験用の置き場）
-KEEP_PREFIXES = ("CLAUDE_KITTY_", "CLAUDE_VIEW_", "CLAUDE_ROSTER_", "CLAUDE_WAIT_")
+# 呼んだ側の環境から作業プロセスに足す、claude-kitty 自身の設定（と試験用の置き場）。ペインごとに付く変数
+# （CLAUDE_WAIT_CLAUDE・CLAUDE_CONFIG_DIR。lib/roster.py の pane_command）は呼んだペインのものなので足さない
+KEEP_PREFIXES = ("CLAUDE_KITTY_", "CLAUDE_VIEW_", "CLAUDE_ROSTER_")
 KEEP_NAMES = {"CLAUDE_SESSIONS_DIR", "CLAUDE_PROJECTS_DIR", "XDG_RUNTIME_DIR"}
+# kitty 本体の環境に元からあれば残すもの（人が kitty ごとに決めた claude-wait の設定）
+BASE_KEEP_PREFIXES = KEEP_PREFIXES + ("CLAUDE_WAIT_",)
 # 残す KITTY_*（人が決める kitty の設定の場所。kitty がペインに置くもの（KITTY_WINDOW_ID など）は消す）
 KEEP_KITTY = {"KITTY_CONFIG_DIRECTORY"}
 OTHER_DROP = {"WINDOWID", "TMUX", "TMUX_PANE", "TERM_PROGRAM", "TERM_PROGRAM_VERSION"}
@@ -23,9 +26,19 @@ FALLBACK_NAMES = {"PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LANGUAGE"
 FALLBACK_PREFIXES = ("LC_", "XDG_")
 
 IDLE_WORDS = ("", "idle", "done")
-# reboot で止めてよい claude-state の語。waiting（待受中）はターンを終えて人を待っているので止めてよい
-# （restart は今までどおり IDLE_WORDS。待受中の印は起動し直すと戻らない）
-STOP_OK_WORDS = IDLE_WORDS + ("waiting",)
+
+
+def stop_ok(word, rec):
+    """reboot で止めてよい claude-state か。空・idle・done はよい。waiting（待受中）は、記録で本体が動いておらず
+    （main が偽）、動いているサブエージェントも無いときだけ（待ちが 1 つでもあると、背景のサブエージェントが
+    動いていても waiting になるため。lib/state.py の derive）。restart は今までどおり IDLE_WORDS だけ。"""
+    if word in IDLE_WORDS:
+        return True
+    if word != "waiting" or not isinstance(rec, dict):
+        return False
+    from state import normalize, running_agents
+    r = normalize(rec)
+    return not r.get("main") and not running_agents(r)
 
 NOT_RESTORED = ("ペインの背景のシェルとそのジョブ（claude の背景のタスクを含む）", "ペインのスクロールバック",
                 "claude-browser・claude-show の重ね表示", "claude-state の待受中の印", "claude と claude-wait 以外でペインの前面にいたプロセス",
@@ -53,7 +66,7 @@ def worker_env(env, base=None):
             src[k] = v
     out = {}
     for k, v in src.items():
-        if k.startswith("CLAUDE") and not (k.startswith(KEEP_PREFIXES) or k in KEEP_NAMES):
+        if k.startswith("CLAUDE") and not (k.startswith(BASE_KEEP_PREFIXES) or k in KEEP_NAMES):
             continue
         if k.startswith("KITTY_") and k not in KEEP_KITTY:
             continue
@@ -101,7 +114,7 @@ def caller_pid(ancestors, session_pids, hint=None):
     return None
 
 
-def busy_reason(role, pane, session_json, state_word):
+def busy_reason(role, pane, session_json, state_word, state_rec=None):
     """止めてよいか（idle か）。よければ None、だめなら理由。claude の動いていないペインは None。"""
     if not pane or pane.get("state") != "running":
         return None
@@ -111,7 +124,9 @@ def busy_reason(role, pane, session_json, state_word):
     if status != "idle":
         hint = "。背景のシェルが残っているかもしれない（claude-roster status で見る）" if status == "shell" else ""
         return f"{role}: idle でない（status={status}）{hint}"
-    if state_word not in STOP_OK_WORDS:
+    if not stop_ok(state_word, state_rec):
+        if state_word == "waiting":
+            return f"{role}: 待受中だが、本体か背景のサブエージェントが動いている（claude-state の記録）"
         return f"{role}: idle でない（claude-state={state_word}）"
     return None
 
