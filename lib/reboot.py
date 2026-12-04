@@ -10,30 +10,49 @@ reboot は kitty の中の claude が自分で呼び、呼んだ claude も kitt
 - check_restored: 戻ったか（会話の ID・配置）の確認
 - notify_argv / failure_text: 失敗したときのデスクトップの通知（音なしで 1 つ）
 """
-# 作業プロセスに残す CLAUDE_* の接頭辞（claude-roster・claude-view・claude-kitty 自身の設定と、試験用の置き場）
+# 呼んだ側の環境から作業プロセスに足す、claude-kitty 自身の設定（と試験用の置き場）
 KEEP_PREFIXES = ("CLAUDE_KITTY_", "CLAUDE_VIEW_", "CLAUDE_ROSTER_", "CLAUDE_WAIT_")
-KEEP_NAMES = {"CLAUDE_SESSIONS_DIR", "CLAUDE_PROJECTS_DIR"}
+KEEP_NAMES = {"CLAUDE_SESSIONS_DIR", "CLAUDE_PROJECTS_DIR", "XDG_RUNTIME_DIR"}
 # 残す KITTY_*（人が決める kitty の設定の場所。kitty がペインに置くもの（KITTY_WINDOW_ID など）は消す）
 KEEP_KITTY = {"KITTY_CONFIG_DIRECTORY"}
 OTHER_DROP = {"WINDOWID", "TMUX", "TMUX_PANE", "TERM_PROGRAM", "TERM_PROGRAM_VERSION"}
+# kitty 本体の環境が読めないときに、呼んだ側の環境から通すもの（デスクトップの会話に要るものだけ）
+FALLBACK_NAMES = {"PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LANGUAGE", "TZ", "TMPDIR", "DISPLAY",
+                  "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "SSH_AUTH_SOCK", "XAUTHORITY", "__CF_USER_TEXT_ENCODING",
+                  "KITTY_CONFIG_DIRECTORY"}
+FALLBACK_PREFIXES = ("LC_", "XDG_")
 
 IDLE_WORDS = ("", "idle", "done")
+# reboot で止めてよい claude-state の語。waiting（待受中）はターンを終えて人を待っているので止めてよい
+# （restart は今までどおり IDLE_WORDS。待受中の印は起動し直すと戻らない）
+STOP_OK_WORDS = IDLE_WORDS + ("waiting",)
 
 NOT_RESTORED = ("ペインの背景のシェルとそのジョブ（claude の背景のタスクを含む）", "ペインのスクロールバック",
-                "claude-browser・claude-show の重ね表示", "claude と claude-wait 以外でペインの前面にいたプロセス",
+                "claude-browser・claude-show の重ね表示", "claude-state の待受中の印", "claude と claude-wait 以外でペインの前面にいたプロセス",
                 "kitty のペインの大きさの細かい違い（等分割に戻す）")
 
 
-def worker_env(env):
+def worker_env(env, base=None):
     """作業プロセスに渡す環境。
 
-    CLAUDE_*（CLAUDECODE・CLAUDE_CODE_*・CLAUDE_CONFIG_DIR を含む）を消す。残すと、作業プロセスが開く kitty
-    （kitty が動いていれば kitten @ launch で kitty の環境になるが、起動し直すときは作業プロセスの環境から始まる）の
-    中の claude が「子セッション」扱いになり、会話記録を残さない（bin/claude-kitty と同じ）。
-    KITTY_*（KITTY_WINDOW_ID・KITTY_LISTEN_ON・KITTY_PID など）も消す: 終わらせた kitty のペインとソケットを
-    指したまま、新しい kitty の中のツールが読み違えないように。"""
-    out = {}
+    土台は base（いまの kitty 本体が起動したときの環境。Linux は /proc/<pid>/environ、macOS は sysctl）。
+    新しい kitty とその全部のペインはこの環境を受け継ぐので、呼んだ claude の Bash の環境（GIT_EDITOR=true・
+    AI_AGENT・SHLVL・PWD など）を土台にしない。base が読めなければ、呼んだ側の環境のうち FALLBACK_NAMES と
+    LC_*・XDG_* だけ。どちらにも、呼んだ側の claude-kitty 自身の設定（KEEP_PREFIXES・KEEP_NAMES）を足す。
+
+    そのうえで CLAUDE_*（CLAUDECODE・CLAUDE_CODE_*・CLAUDE_CONFIG_DIR を含む）を消す。残すと、起動し直した kitty の
+    中の claude が「子セッション」扱いになり、会話記録を残さない（bin/claude-kitty と同じ）。KITTY_*（KITTY_WINDOW_ID・
+    KITTY_LISTEN_ON・KITTY_PID など）も消す: 終わらせた kitty のペインとソケットを指したまま、新しい kitty の中の
+    ツールが読み違えないように。"""
+    if base is None:
+        src = {k: v for k, v in env.items() if k in FALLBACK_NAMES or k.startswith(FALLBACK_PREFIXES)}
+    else:
+        src = dict(base)
     for k, v in env.items():
+        if k.startswith(KEEP_PREFIXES) or k in KEEP_NAMES:
+            src[k] = v
+    out = {}
+    for k, v in src.items():
         if k.startswith("CLAUDE") and not (k.startswith(KEEP_PREFIXES) or k in KEEP_NAMES):
             continue
         if k.startswith("KITTY_") and k not in KEEP_KITTY:
@@ -92,7 +111,7 @@ def busy_reason(role, pane, session_json, state_word):
     if status != "idle":
         hint = "。背景のシェルが残っているかもしれない（claude-roster status で見る）" if status == "shell" else ""
         return f"{role}: idle でない（status={status}）{hint}"
-    if state_word not in IDLE_WORDS:
+    if state_word not in STOP_OK_WORDS:
         return f"{role}: idle でない（claude-state={state_word}）"
     return None
 
@@ -117,7 +136,8 @@ def unrostered_claudes(osw_list, rostered, pane_fn, skip_fn=None):
     return out
 
 
-def plan_lines(sock, kitty_pid, stops, rost, launch, skipped, expected_rows, unrostered, caller_role, method):
+def plan_lines(sock, kitty_pid, stops, rost, launch, skipped, expected_rows, unrostered, caller_role, method,
+               waiting=()):
     """計画の行。stops: [(役割, セッション ID, pid)]。launch/skipped: plan_restore の結果（kitty が無い前提）。"""
     out = [f"kitty: {sock}（pid {kitty_pid}）を終わらせ、名簿から起動し直す"]
     out.append(f"止める claude（{len(stops)} 人。SIGTERM で穏やかに。会話記録が書き終わるのを待つ）:")
@@ -142,6 +162,8 @@ def plan_lines(sock, kitty_pid, stops, rost, launch, skipped, expected_rows, unr
     for wid, role, sid, pid in unrostered:
         out.append(f"名簿に載らない claude（止めるが戻さない。claude --resume {sid or '<ID>'} で手で戻す）: "
                    f"window {wid}{f'（role {role}）' if role else ''} pid {pid}")
+    if waiting:
+        out.append("待受中（claude-state の waiting）の印は戻らない（会話は戻る）: " + ", ".join(waiting))
     out.append("戻らないもの: " + "、".join(NOT_RESTORED))
     if method:
         out.append(f"切り離し: {method}")

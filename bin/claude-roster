@@ -447,7 +447,17 @@ def restore(args, view, conf, rost):
     if not args.dry_run and not args.force and guarded_in_front(view["guard"]):
         die("保護する窓（view.guard）が前面にあるので開かない（--force で実行）", 2)
     lock = roster_lock()  # 途中で自動保存が半端な名簿を書かないように
-    sock, data = find_kitty(args.to, left, rost["sessions"].keys())
+    exclude = getattr(args, "exclude", None)
+    if exclude is not None and not args.to:
+        # reboot の作業プロセス: kitty を終わらせる前からあった kitty（試験用など）には足さない。新しく起動した
+        # kitty（前に無かった socket）だけを見て、無ければ起動する
+        fresh = [(s, d) for s, d in kitties() if s not in exclude]
+        hits = [(s, d) for s, d in fresh if left in roles_in(d) or set(rost["sessions"]) & roles_in(d)]
+        if len(hits) > 1:
+            die("起動し直した kitty を 1 つに決められない")
+        sock, data = hits[0] if hits else (None, None)
+    else:
+        sock, data = find_kitty(args.to, left, rost["sessions"].keys())
     present = roles_in(data) if data else set()
     note_config_dirs(e.get("config_dir") for e in rost["sessions"].values())
     note_pane_config_dirs(data)
@@ -496,6 +506,7 @@ def restore(args, view, conf, rost):
         if sock is None:
             die(f"起動した kitty が見つからない（{kwait:.0f} 秒待った）")
         print(f"起動した: {sock}")
+        args.started = sock
         rows = R.filter_rows(main.get("rows") if main else [], set(launch))
         # 常時表示（view.pinned）は名簿の段組みに無くても前に出す（claude-view rows が 1 段目の先頭に置く）
         # 統括のタブ（段組み）が名簿に無ければ、セッションファイルも pinned を前に置いていないので並べ直さない
@@ -1317,8 +1328,10 @@ def cmd_reboot(args, view, conf):
     elsewhere = {sid: w for sid, w in busy_sessions(sessions).items() if sid not in pane_ids(panes)}
     launch, skipped, rows = reboot_expect(new, elsewhere, view["pinned"])
     order = sorted(stops, key=lambda s: (s["pid"] == caller, s["role"] == left))
+    waiting = [p["role"] or f"window {p['wid']}" for p in panes if p["ps"].get("state") == "running"
+               and p["ps"].get("session_id") and state_word(p["ps"]["session_id"]) == "waiting"]
     for line in RB.plan_lines(sock, kpid, [(s["role"], s["sid"], s["pid"]) for s in order], new, launch, skipped,
-                              rows, unrostered, caller_role, methods[0][0]):
+                              rows, unrostered, caller_role, methods[0][0], waiting):
         print(line)
     if caller is None:
         print("呼んだ claude: 見当たらない（kitty の外から呼んだ）。すぐ始める")
@@ -1338,10 +1351,18 @@ def cmd_reboot(args, view, conf):
     fd = os.open(plan_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as fh:
         fh.write(json.dumps(plan, ensure_ascii=False, indent=1))
-    used, why = spawn_worker(methods, plan_path, state_path, log_path, RB.worker_env(ENV))
-    lock.close()  # 作業プロセスが始まってから放す（作業プロセスがロックを取り直して、最後まで持つ）
+    # 新しい kitty と全部のペインは作業プロセスの環境を受け継ぐので、いまの kitty 本体の環境を土台にする
+    # （呼んだ claude の Bash の環境ではなく）。読めなければ許可した名前だけ（lib/reboot.py の worker_env）
+    base = proc.environ(kpid)
+    if base is None:
+        print(f"注意: kitty（pid {kpid}）の環境を読めないので、決まった名前（PATH・HOME・LANG・XDG_* など）だけを渡す")
+    used, why = spawn_worker(methods, plan_path, state_path, log_path, RB.worker_env(ENV, base))
     if not used:
-        die(why + "（kitty には何もしていない）")
+        # 印が遅れただけの作業プロセスが後から走らないように、取り消しの印を置いてからロックを放す
+        plan_path.with_suffix(".cancel").write_text("")
+        lock.close()
+        die(why + "（kitty には何もしていない。予約は取り消した）")
+    lock.close()  # 作業プロセスが始まってから放す（作業プロセスがロックを取り直して、最後まで持つ）
     wait_s = envf("CLAUDE_ROSTER_REBOOT_CALLER_WAIT", 600)
     if caller:
         print(f"予約した（{used}）。このターンが終わったら始まる（呼んだ claude が idle になるのを最大 {wait_s:.0f} 秒待つ）。"
@@ -1360,16 +1381,30 @@ def send_signal(pid, sig):
         return False
 
 
+class TestFault(Exception):
+    """試験用の差し込み（$CLAUDE_ROSTER_REBOOT_TEST_HOOK）が起こす例外。"""
+
+
 class RebootWorker:
-    """切り離した作業プロセス。stdout と stderr はログ（plan["log"]）。"""
+    """切り離した作業プロセス。stdout と stderr はログ（plan["log"]）。
+
+    段階: 止める前（ここでの失敗・SystemExit は「やめた」として知らせ、kitty には触らない）→ SIGTERM を 1 つでも
+    送ったあと（ここからの失敗は、kitty を終わらせて restore まで進める。半分止まった kitty を残さない）→ restore・確認。
+    名簿のロックは止めるあいだだけ持ち、どの道でも restore の前に放す（同じプロセスでも別の fd の flock はぶつかる）。"""
 
     def __init__(self, plan_path):
-        self.plan = json.loads(Path(plan_path).read_text())
+        self.plan_path = Path(plan_path)
+        self.plan = json.loads(self.plan_path.read_text())
         self.log_path = self.plan["log"]
         self.state_path = Path(self.plan["state"])
         self.notified = False
+        self.stop_started = False
         self.killed_kitty = False
-        self.restored = False
+        self.finished = False
+        self.rlock = None
+        self.stops, self.waiters, self.next_files = [], [], []
+        self.before_socks = None
+        self.rost = self.plan["roster"]
 
     def say(self, msg):
         print(f"[{time.strftime('%F %T')}] {msg}", flush=True)
@@ -1380,6 +1415,20 @@ class RebootWorker:
         tmp.write_text(json.dumps(d, ensure_ascii=False))
         os.replace(tmp, self.state_path)
         self.say(f"段階: {name}")
+
+    def test_point(self, name):
+        """試験用: $CLAUDE_ROSTER_REBOOT_TEST_HOOK <name> を動かし、終了コードで例外を起こす（10 例外、11 SystemExit、
+        12 TimeoutExpired）。本番では設定しない。"""
+        hook = ENV.get("CLAUDE_ROSTER_REBOOT_TEST_HOOK")
+        if not hook:
+            return
+        rc = subprocess.run([hook, name]).returncode
+        if rc == 10:
+            raise TestFault(f"試験の差し込み: {name}")
+        if rc == 11:
+            sys.exit(1)
+        if rc == 12:
+            raise subprocess.TimeoutExpired(hook, 1)
 
     def relay(self, text):
         cmd = ENV.get("CLAUDE_ROSTER_RELAY_CMD") or str(HERE / "bin/claude-relay")
@@ -1407,12 +1456,25 @@ class RebootWorker:
             self.say(f"デスクトップの通知に失敗: {e}")
 
     def finish(self, result):
+        self.finished = True
         self.phase("done", result=result)
         rpath = self.state_path.with_name(self.state_path.name.replace(".state.json", ".result.json"))
         rpath.write_text(json.dumps(result, ensure_ascii=False, indent=1))
 
+    def release_roster_lock(self):
+        if self.rlock is not None:
+            self.rlock.close()
+            self.rlock = None
+
+    def drop_next_files(self):
+        for f in self.next_files:
+            f.unlink(missing_ok=True)
+        self.next_files = []
+
     def abort(self, why):
         """止める前にやめる（kitty はそのまま）。"""
+        self.drop_next_files()  # 書いた「終わる」の指示を残すと、あとで人が /exit したときにペインが閉じる
+        self.release_roster_lock()
         self.say("やめた: " + why)
         text = RB.result_text([], [], None, self.log_path, aborted=why)
         self.relay(text)
@@ -1420,32 +1482,63 @@ class RebootWorker:
         self.finish({"aborted": why})
         return 1
 
+    def cancelled(self):
+        return self.plan_path.with_suffix(".cancel").exists()
+
     def run(self):
+        if self.cancelled():
+            self.say("予約が取り消されていたので何もしない")
+            return 0
         self.phase("started")
         lk = reboot_lock(envf("CLAUDE_ROSTER_REBOOT_LOCK_WAIT", 30))
         if lk is None:
             return self.abort("ほかの claude-roster reboot が進行中")
-        note_config_dirs(self.plan.get("config_dirs") or [])
         try:
-            view = load_view_config(ENV)
-        except ValueError as e:
-            return self.abort(str(e))
-        conf = load_roster_config(ENV)
+            if self.cancelled():
+                # 予約した側が「起こせなかった」と戻ったあとに始まった: 何もしない（人は別の手を打っているかもしれない）
+                self.say("予約が取り消されていたので何もしない")
+                self.phase("cancelled")
+                return 0
+            note_config_dirs(self.plan.get("config_dirs") or [])
+            try:
+                view = load_view_config(ENV)
+                conf = load_roster_config(ENV)
+            except ValueError as e:
+                return self.abort(str(e))
+            return self.guarded(view, conf)
+        finally:
+            lk.close()
+
+    def guarded(self, view, conf):
         try:
-            return self.main(view, conf)
-        except Exception as e:  # noqa: BLE001  kitty を終わらせたまま放っておかない
+            try:
+                return self.main(view, conf)
+            finally:
+                self.release_roster_lock()  # 例外の traceback がロックを生かしたまま restore を待たせないように
+        except (Exception, SystemExit) as e:  # noqa: BLE001  SystemExit: 中で die() が呼ばれたとき
             import traceback
             traceback.print_exc()
-            self.say(f"途中で失敗: {type(e).__name__}: {e}")
-            self.desktop(f"claude-roster reboot が途中で失敗: {type(e).__name__}: {e}")
-            if self.killed_kitty and not self.restored:
-                try:
-                    return self.restore_and_check(view, conf, self.plan["roster"], failed=f"{type(e).__name__}: {e}")
-                except Exception as e2:  # noqa: BLE001
-                    traceback.print_exc()
-                    self.say(f"restore にも失敗: {e2}")
-            self.finish({"error": f"{type(e).__name__}: {e}"})
-            return 1
+            what = f"{type(e).__name__}: {e}" if not isinstance(e, SystemExit) else f"途中で止まった（終了コード {e.code}）"
+            self.say(f"途中で失敗: {what}")
+            if self.finished:
+                return 1
+            if not self.stop_started:
+                return self.abort(f"止める前に失敗した（{what}）")
+            self.desktop(f"claude-roster reboot が途中で失敗した: {what}")
+            try:
+                if not self.killed_kitty:
+                    self.quit_kitty()  # 一部を止めたあと: 半分止まった kitty を残さず、終わらせて起動し直す
+            except (Exception, SystemExit) as e2:  # noqa: BLE001
+                traceback.print_exc()
+                self.say(f"kitty を終わらせるのにも失敗: {e2}")
+                self.killed_kitty = not RB.kitty_quit_ok(self.plan["kitty_start"], start_time(self.plan["kitty_pid"]))
+            try:
+                return self.restore_and_check(view, conf, self.rost, failed=what)
+            except (Exception, SystemExit) as e2:  # noqa: BLE001
+                traceback.print_exc()
+                self.say(f"restore にも失敗: {e2}")
+                self.finish({"error": what, "restore_error": str(e2)})
+                return 1
 
     def wait_caller(self):
         c = self.plan.get("caller")
@@ -1459,8 +1552,8 @@ class RebootWorker:
                 self.say("呼んだ claude はもういない")
                 return True
             s = next((s for s in live_sessions() if s.get("pid") == c["pid"]), None)
-            if s and s.get("status") == "idle" and state_word(s.get("sessionId") or "") in RB.IDLE_WORDS:
-                self.say(f"呼んだ claude（{c.get('role') or c['pid']}）が idle になった")
+            if s and s.get("status") == "idle" and state_word(s.get("sessionId") or "") in RB.STOP_OK_WORDS:
+                self.say(f"呼んだ claude（{c.get('role') or c['pid']}）がターンを終えた")
                 time.sleep(envf("CLAUDE_ROSTER_REBOOT_GRACE", 1))
                 return True
             time.sleep(poll)
@@ -1469,6 +1562,7 @@ class RebootWorker:
     def main(self, view, conf):
         plan = self.plan
         left = plan["left"]
+        self.rost = plan["roster"]
         if not self.wait_caller():
             if not plan.get("force"):
                 return self.abort("呼んだ claude がターンを終えない（idle にならない）")
@@ -1476,11 +1570,11 @@ class RebootWorker:
         if guard_running(view["guard"]):
             return self.abort("保護するプロセス（view.guard。全画面のアプリなど）が動いている")
         sock, kpid = plan["socket"], plan["kitty_pid"]
-        rost = plan["roster"]
+        self.before_socks = {s for s, _ in kitties()} | {sock}
         if not RB.kitty_quit_ok(plan["kitty_start"], start_time(kpid)):
             self.say("kitty はもういない（誰かが終わらせた）。名簿から戻す")
-            self.killed_kitty = True
-            return self.restore_and_check(view, conf, rost)
+            self.stop_started = self.killed_kitty = True
+            return self.restore_and_check(view, conf, self.rost)
         data = ls(sock)
         if data is None:
             return self.abort("kitty は動いているが kitten @ ls に答えない")
@@ -1496,28 +1590,28 @@ class RebootWorker:
             data = ls(sock) or data
         if busy and not plan.get("force"):
             return self.abort("idle でない claude がいる: " + "、".join(busy))
-        rlock = roster_lock()
+        self.rlock = roster_lock()
+        self.test_point("after-lock")
         old = load_roster()
         note_pane_config_dirs(data)
         new, why = reboot_snapshot(data, view, conf, old)
         if new:
             new["socket"] = sock
             write_roster(new, conf["generations"])
-            rost = new
+            self.rost = new
         else:
             self.say(f"名簿を保存し直せなかったので、予約したときの名簿で戻す: {why}")
         stops, refuse = reboot_stops(panes, sessions, plan.get("allow_bg"))
         # ペインの claude-wait（待っているだけのものも）。kitty と一緒に終わらなければ片付ける（同じプロセスのときだけ）
-        waiters = []
         for p in panes:
             wp = p["ps"].get("waiter_pid")
             if wp:
-                waiters.append((p["role"], wp, start_time(wp)))
+                self.waiters.append((p["role"], wp, start_time(wp)))
         for r in refuse:
             self.say(f"止めない（kitty と一緒に前面だけ終わる）: {r}")
         caller_pid = (plan.get("caller") or {}).get("pid")
-        stops.sort(key=lambda s: (s["pid"] == caller_pid, s["role"] == left))
-        self.phase("stopping", roles=[s["role"] for s in stops])
+        stops.sort(key=lambda s: (s["pid"] == caller_pid, s["role"] == left))  # 表示の順（送るのは続けて）
+        self.stops = stops
         now = time.time()
         for s in stops:
             if s["waiter"] and s["wait_id"]:
@@ -1527,21 +1621,42 @@ class RebootWorker:
                 payload = dict(R.exit_payload(s["waiter"], s["wait_id"], now), by="claude-roster reboot")
                 tmp.write_text(json.dumps(payload))
                 os.replace(tmp, nxt)
+                self.next_files.append(nxt)
+        # 止める直前にもう一度（restart と同じ）: 保存と指示の書き込みのあいだに動き出していないか、保護するプロセスは無いか
+        self.test_point("before-recheck")
+        now_data = ls(sock)
+        if now_data is None:
+            return self.abort("止める直前に kitten @ ls に答えなくなった")
+        again = reboot_busy(reboot_panes(now_data)[0])
+        if again and not plan.get("force"):
+            return self.abort("止める直前に動き出した claude がいる: " + "、".join(again))
+        if guard_running(view["guard"]):
+            return self.abort("止める直前に保護するプロセス（view.guard）が動き出した")
+        self.phase("stopping", roles=[s["role"] for s in stops])
+        self.stop_started = True
         for s in stops:
             if start_time(s["pid"]) == s["start"]:
                 self.say(f"SIGTERM: {s['role'] or 'window ' + str(s['wid'])} {(s['sid'] or '-')[:8]} pid {s['pid']}")
                 send_signal(s["pid"], signal.SIGTERM)
+        self.test_point("after-term")
         deadline = time.monotonic() + envf("CLAUDE_ROSTER_REBOOT_STOP_TIMEOUT", 30)
         while time.monotonic() < deadline and any(start_time(s["pid"]) == s["start"] for s in stops):
             time.sleep(0.2)
-        left_over = [s for s in stops if start_time(s["pid"]) == s["start"]]
-        for s in left_over:
-            self.say(f"止まらなかった（kitty を終わらせたあとで片付ける）: {s['role'] or '-'} pid {s['pid']}")
+        for s in stops:
+            if start_time(s["pid"]) == s["start"]:
+                self.say(f"止まらなかった（kitty を終わらせたあとで片付ける）: {s['role'] or '-'} pid {s['pid']}")
+        self.quit_kitty()
+        self.release_roster_lock()
+        return self.restore_and_check(view, conf, self.rost)
+
+    def quit_kitty(self):
+        """kitty を終わらせ、残った claude と claude-wait を片付ける（同じプロセスのときだけ）。"""
+        plan = self.plan
+        kpid = plan["kitty_pid"]
         self.phase("quitting-kitty", kitty=kpid)
         if RB.kitty_quit_ok(plan["kitty_start"], start_time(kpid)):
             # kitty は SIGTERM で確認のダイアログを出さずに終わる（0.51、confirm_os_window_close 1 でも【計測】）
             send_signal(kpid, signal.SIGTERM)
-            self.killed_kitty = True
             deadline = time.monotonic() + envf("CLAUDE_ROSTER_REBOOT_KITTY_TIMEOUT", 20)
             while time.monotonic() < deadline and start_time(kpid) == plan["kitty_start"]:
                 time.sleep(0.2)
@@ -1552,10 +1667,11 @@ class RebootWorker:
                 while time.monotonic() < deadline and start_time(kpid) == plan["kitty_start"]:
                     time.sleep(0.2)
         else:
-            self.killed_kitty = True
             self.say("kitty はもう終わっていた")
+        self.killed_kitty = True
         # 残ったもの: 止めた claude（端末の SIGHUP でも終わらなかった）と、ペインの claude-wait。残ると restore が
-        # 「いま動いている」として開かないので片付ける（同じプロセスのときだけ）
+        # 「いま動いている」として開かないので片付ける
+        stops = self.stops
         deadline = time.monotonic() + envf("CLAUDE_ROSTER_REBOOT_LEFTOVER_WAIT", 10)
         while time.monotonic() < deadline and any(start_time(s["pid"]) == s["start"] for s in stops):
             time.sleep(0.2)
@@ -1563,33 +1679,36 @@ class RebootWorker:
             if start_time(s["pid"]) == s["start"]:
                 self.say(f"SIGKILL（残った claude）: {s['role'] or '-'} pid {s['pid']}")
                 send_signal(s["pid"], signal.SIGKILL)
-        for role, wp, st in waiters:
+        for role, wp, st in self.waiters:
             if st is not None and start_time(wp) == st:
                 self.say(f"SIGTERM（残った claude-wait）: {role or '-'} pid {wp}")
                 send_signal(wp, signal.SIGTERM)
-        rlock.close()
-        return self.restore_and_check(view, conf, rost)
 
     def restore_and_check(self, view, conf, rost, failed=None):
-        self.restored = True
+        self.release_roster_lock()
         self.phase("restoring")
         rost = json.loads(json.dumps(rost))
         expect, _, _ = reboot_expect(rost, {}, view["pinned"])
+        exclude = set(self.before_socks or ())
         skipped_all = {}
-        roles = None
+        roles, to = None, None
         delay = envf("CLAUDE_ROSTER_REBOOT_RETRY_DELAY", 5)
         for attempt in range(3):
+            # force: kitty を終わらせたあとなので、保護する窓・プロセスがあっても起動する（放っておかない）。
+            # exclude: 終わらせる前からあった kitty（試験用など）には足さない
             ns = argparse.Namespace(roles=roles, source=None, dry_run=False, include_absent=False,
-                                    include_sleeping=False, force=True, to=None)
+                                    include_sleeping=False, force=True, to=to, exclude=exclude, started=None)
             try:
-                # force: kitty を終わらせたあとなので、保護する窓・プロセスがあっても起動する（放っておかない）
+                self.test_point(f"restore-{attempt + 1}")
                 _, launch, skipped = restore(ns, view, conf, rost)
-            except SystemExit as e:
-                self.say(f"restore が止まった（{attempt + 1} 回目、終了コード {e.code}）")
-                launch, skipped = [], []
+            except (Exception, SystemExit) as e:  # noqa: BLE001  kitten の時間切れなども、回数の中で試し直す
+                code = e.code if isinstance(e, SystemExit) else f"{type(e).__name__}: {e}"
+                self.say(f"restore が止まった（{attempt + 1} 回目、{code}）")
                 roles = None
                 time.sleep(delay)
                 continue
+            if ns.started:
+                to = ns.started  # 起動した kitty（もう一度開くときはそこへ足す）
             for r, why in skipped:
                 skipped_all[r] = why
             for r in launch:
@@ -1605,7 +1724,7 @@ class RebootWorker:
         deadline = time.monotonic() + envf("CLAUDE_ROSTER_REBOOT_VERIFY_WAIT", 30)
         main = next((t for t in rost["tabs"] if "rows" in t), None)
         while True:
-            ok, bad, layout = self.check(rost, expect, main, view)
+            ok, bad, layout = self.check(rost, expect, main, view, exclude)
             if not bad and not layout or time.monotonic() >= deadline:
                 break
             time.sleep(1.0)
@@ -1616,18 +1735,20 @@ class RebootWorker:
         if failed:
             text = f"途中で失敗した（{failed}）が、名簿から戻した。\n" + text
         self.say(text)
-        self.finish({"ok": ok, "bad": bad, "layout": layout, "failed": failed})
         self.relay(text)
         if bad or failed:
             self.desktop(f"claude-roster reboot: 戻らなかった役割がある（{len(bad)} 人）" if bad and not failed
                          else f"claude-roster reboot が途中で失敗した: {failed}")
+        self.finish({"ok": ok, "bad": bad, "layout": layout, "failed": failed})  # 知らせたあとで「終わった」の印
         return 0 if not bad and not failed else 1
 
-    def check(self, rost, expect, main, view):
+    def check(self, rost, expect, main, view, exclude):
         left = rost["left"]
-        sock, data = find_kitty_quiet(left, expect)
-        if data is None:
-            return [], [(r, "kitty が無い") for r in expect], None
+        hits = [(s, d) for s, d in kitties() if s not in exclude and (left in roles_in(d) or set(expect) & roles_in(d))]
+        if len(hits) != 1:
+            why = "kitty が無い" if not hits else "起動し直した kitty が 2 つある"
+            return [], [(r, why) for r in expect], None
+        data = hits[0][1]
         panes, _ = reboot_panes(data)
         by_role = {p["role"]: p["ps"] for p in panes if p["role"]}
         rows_now = rows_exp = None
@@ -1644,14 +1765,6 @@ class RebootWorker:
 
 def conf_for_check():
     return dict(load_roster_config(ENV), models={})
-
-
-def find_kitty_quiet(left, roles):
-    """find_kitty と同じ選び方で、決められなくても止まらない（確認のとき）。"""
-    try:
-        return find_kitty(None, left, roles)
-    except SystemExit:
-        return None, None
 
 
 def cmd_reboot_worker(plan_path):

@@ -179,7 +179,7 @@ kitty そのものを終わらせて起動し直し、元の配置・会話に�
 | 切り離して動かす手段が無い | 3 |
 | 統括（`view.left`）のペインが kitty に無い（段組みを名簿に残せないので） | 3 |
 | 背景セッション（kind=bg）の claude がいる（`--allow-bg` で、restart と同じく JSON の pid を止める） | 3 |
-| 呼んだ claude 以外に idle でない claude がいる（判定は restart と同じ。理由を 1 人 1 行で出す）。`--wait 秒` はその秒数まで全員の idle を待つ。`--force` は進める | 3 |
+| 呼んだ claude 以外に idle でない claude がいる（判定は restart と同じだが、claude-state の waiting（待受中。ターンを終えて人を待っている）は止めてよいに数える。理由を 1 人 1 行で出す）。`--wait 秒` はその秒数まで全員の idle を待つ。`--force` は進める | 3 |
 | 対象の kitty が無い（kitty ごと開くのは `restore`）・kitty が複数あって決められない（`--to` で指定） | 1 |
 
 呼んだ claude は、自分の祖先のプロセスのうち `~/.claude/sessions` にある pid（見つからなければ `$CLAUDE_PID`）。
@@ -195,30 +195,42 @@ kitty の外から呼んだときは呼んだ claude がいないので、作業
    （名簿も保存しない）。
 3. 切り離した作業プロセスを起こす。Linux は `systemd-run --user --scope`（自分の scope に入る。kitty の scope に巻き込まれない）、
    使えなければ二重 fork（setsid）。macOS は二重 fork（kitty が終わると子は端末の SIGHUP で終わるが、setsid した孫は端末を持たない）。
-   作業プロセスの環境からは `CLAUDE_*`（`CLAUDECODE`・`CLAUDE_CODE_*`・`CLAUDE_CONFIG_DIR` など）と `KITTY_*` を消す
-   （起動し直した kitty の中の claude が子セッション扱いになって会話記録を残さない・終わった kitty を指し続ける、を防ぐ。
-   残すのは `CLAUDE_KITTY_*`・`CLAUDE_VIEW_*`・`CLAUDE_ROSTER_*`・`CLAUDE_WAIT_*`・`CLAUDE_SESSIONS_DIR`・`CLAUDE_PROJECTS_DIR`・
-   `KITTY_CONFIG_DIRECTORY`）。作業プロセスが始まった印を確認してから戻る。
+   作業プロセスの環境は、**いまの kitty 本体が起動したときの環境**を土台にする（Linux は `/proc/<kitty の pid>/environ`、
+   macOS は sysctl）。新しい kitty と全部のペインはこの環境を受け継ぐので、呼んだ claude の Bash の環境（`GIT_EDITOR=true`・
+   `AI_AGENT`・`SHLVL`・`PWD` など）を土台にしない。kitty 本体の環境が読めないときは、呼んだ側の環境のうち決まった名前
+   （`PATH`・`HOME`・`USER`・`LOGNAME`・`SHELL`・`LANG`・`LANGUAGE`・`TZ`・`TMPDIR`・`DISPLAY`・`WAYLAND_DISPLAY`・
+   `DBUS_SESSION_BUS_ADDRESS`・`SSH_AUTH_SOCK`・`XAUTHORITY`・`KITTY_CONFIG_DIRECTORY`・`LC_*`・`XDG_*`）だけを渡し、
+   そのことを出す。どちらにも呼んだ側から claude-kitty 自身の設定（`CLAUDE_KITTY_*`・`CLAUDE_VIEW_*`・`CLAUDE_ROSTER_*`・
+   `CLAUDE_WAIT_*`・`CLAUDE_SESSIONS_DIR`・`CLAUDE_PROJECTS_DIR`・`XDG_RUNTIME_DIR`）を足す。そのうえで `CLAUDE_*`
+   （`CLAUDECODE`・`CLAUDE_CODE_*`・`CLAUDE_CONFIG_DIR` など）と `KITTY_*`（`KITTY_CONFIG_DIRECTORY` を除く）を消す
+   （起動し直した kitty の中の claude が子セッション扱いになって会話記録を残さない・終わった kitty を指し続ける、を防ぐ）。
+   作業プロセスが始まった印を確認してから戻る。印が来ないまま「起こせなかった」と戻るときは、取り消しの印
+   （`reboot-*.cancel`）を置いてからロックを放すので、遅れて始まった作業プロセスは何もせずに終わる。
 4. 作業プロセス:
-   1. 呼んだ claude が idle になるのを待つ（最大 600 秒。`$CLAUDE_ROSTER_REBOOT_CALLER_WAIT`）。ならなければやめる（`--force` なら進む）。
+   1. 呼んだ claude がターンを終えるのを待つ（`status` が idle で、claude-state が空・idle・done・waiting。最大 600 秒。
+      `$CLAUDE_ROSTER_REBOOT_CALLER_WAIT`）。終えなければやめる（`--force` なら進む）。
    2. 保護するプロセスと、全員（呼んだ claude も）の idle をもう一度確認する（`--wait` の秒数まで待つ）。だめならやめる。
    3. 名簿のロックを持ち（自動の保存が途中の名簿を書かないように）、名簿をもう一度保存する。
    4. 各 claude を止める: claude-wait から開いたものは `<ID>.next` に「終わる」の指示（sleep と同じ）を書き、claude-wait が開き直さずに
-      終わるようにしてから、SIGTERM を送る（ほかの役割 → 統括 → 呼んだ本人の順）。会話記録が書き終わるよう、終わるのを待つ（30 秒）。
+      終わるようにする。止める直前にもう一度（restart と同じ）、全員の idle と保護するプロセスを確かめ、だめならやめる（書いた指示は消す）。
+      SIGTERM は全員に続けて送り（順番に意味は無い）、会話記録が書き終わるよう、全員が終わるのを待つ（30 秒）。
    5. kitty に SIGTERM を送る（確認のダイアログを出さずに終わる。kitty 0.51 で `confirm_os_window_close 1` でも出ないのを計測した）。
       送る前に pid の起動時刻が計画のときと同じかを見る。20 秒で終わらなければ SIGKILL。
    6. 残ったもの（SIGTERM でも端末の SIGHUP でも終わらなかった claude、ペインの claude-wait）は、同じプロセスのときだけ止める
       （残ると restore が「いま動いている」として開かない）。名簿のロックを放す。
    7. `restore` と同じ処理で起動する（kitty が無いので `claude-kitty <セッションファイル>`、段組みは `claude-view rows`）。kitty を
       終わらせたあとなので、保護する窓・プロセスがあっても起動する（`--force` と同じ。終わらせたまま放っておかない）。
-      「いま動いている」と見えて開かなかった役割は、5 秒おいてその役割だけもう一度開く（落ちた直後の待ち。最大 3 回）。
+      終わらせる前からあった kitty（試験用など）には足さず、新しく起動した kitty だけを見る（確認も同じ）。
+      「いま動いている」と見えて開かなかった役割は、5 秒おいてその役割だけ、起動した kitty にもう一度開く（落ちた直後の待ち）。
+      restore が止まった（`die`・kitten の時間切れなどの例外）ときも、同じく最大 3 回まで試し直す。
    8. 戻ったかを確認する（最大 30 秒）: 名簿の役割のペインがあり、会話の ID（claude-wait の引数か、動いている claude の ID）が
       名簿と同じか。統括のタブの段組みが名簿どおりか。
    9. 結果をログに書き、呼んだ役割と統括に `claude-relay send local/<役割>` で 1 通知らせる（戻った人数、戻らなかった役割と理由、
       配置、ログの場所）。
-5. 途中で失敗したとき: ログに書き、デスクトップに通知を 1 つだけ出す（音なし。Linux は `notify-send` に `suppress-sound`、
+5. 途中で失敗したとき（例外も、中の `die` による終了も）: ログに書き、デスクトップに通知を 1 つだけ出す（音なし。Linux は `notify-send` に `suppress-sound`、
    macOS は `osascript` の `display notification`。無ければ黙る）。通知の文には、手で戻す手順（端末で `claude-roster restore`）と
-   ログの場所を入れる。kitty を終わらせたあとなら、できる範囲で restore まで進める。止める前にやめたとき（呼んだ claude の
+   ログの場所を入れる。SIGTERM を 1 人にでも送ったあとなら、kitty を終わらせて restore まで進める（半分止まった kitty を
+   残さない）。名簿のロックはどの道でも restore の前に放す。止める前にやめたとき（呼んだ claude の
    ターンが終わらない・idle でない・保護するプロセス）は kitty に何もせず、relay とデスクトップで知らせる。戻らなかった役割があるときも
    デスクトップに通知を出す。
 
@@ -229,7 +241,7 @@ kitty の外から呼んだときは呼んだ claude がいないので、作業
 
 | 戻る | 戻らない |
 |---|---|
-| 名簿の役割のペイン（タブ・統括のタブの段組み・等分割・`view.pinned`）、フォルダ、モデル、会話（同じ ID を resume）、`config_dir`、寝ている役割は寝たまま | ペインの背景のシェルとそのジョブ（claude の背景のタスクを含む）、スクロールバック、`claude-browser`・`claude-show` の重ね表示、claude と claude-wait 以外でペインの前面にいたプロセス、名簿に載らない claude（止めるだけ）、保存の前からペインが無かった役割 |
+| 名簿の役割のペイン（タブ・統括のタブの段組み・等分割・`view.pinned`）、フォルダ、モデル、会話（同じ ID を resume）、`config_dir`、寝ている役割は寝たまま | ペインの背景のシェルとそのジョブ（claude の背景のタスクを含む）、スクロールバック、`claude-browser`・`claude-show` の重ね表示、claude-state の待受中（waiting）の印（計画に役割を出す。会話は戻る）、claude と claude-wait 以外でペインの前面にいたプロセス、名簿に載らない claude（止めるだけ）、保存の前からペインが無かった役割 |
 
 ### 失敗したときに手で戻す
 
@@ -315,7 +327,7 @@ NEW は claude-wait から開いていないので、そのままでは `restart
 reboot: `CLAUDE_ROSTER_DETACH`（`systemd-run`・`double-fork`・`none`。既定は OS で決める）、`CLAUDE_ROSTER_RELAY_CMD`（知らせる claude-relay）、
 `CLAUDE_ROSTER_REBOOT_CALLER_WAIT`（呼んだ claude を待つ秒、既定 600）、`CLAUDE_ROSTER_REBOOT_STOP_TIMEOUT`（30）、
 `CLAUDE_ROSTER_REBOOT_KITTY_TIMEOUT`（20）、`CLAUDE_ROSTER_REBOOT_VERIFY_WAIT`（30）、`CLAUDE_ROSTER_KITTY_WAIT`（restore が新しい kitty を待つ秒、20）。
-ほかの `CLAUDE_ROSTER_REBOOT_*`・`CLAUDE_ROSTER_SYSTEMD_RUN` は試験用。
+ほかの `CLAUDE_ROSTER_REBOOT_*`・`CLAUDE_ROSTER_SYSTEMD_RUN` は試験用（`CLAUDE_ROSTER_REBOOT_TEST_HOOK` は段階の名前で呼ぶ差し込み。本番では設定しない）。
 `claude-kitty` は `CLAUDE_KITTY_CLASS`（窓のクラス。`kitty-claude` 以外のときは KWin で動かさない）と `CLAUDE_KITTY_START_AS` で、
 試験用の kitty を別に起動できる。claude-wait は `CLAUDE_WAIT_CLAUDE`（試験用の偽の claude）。
 
