@@ -173,6 +173,8 @@ def _apply(event, payload, env, now, d, sid, wid, sock, hooked=True):
     if nested:
         return "nested claude"
     c = conf(env)
+    if not (c.get("pending_judge") or {}).get("enabled"):
+        new.pop("human_at", None)  # 判定を使わないなら、判定のための時刻を記録に増やさない
     kit = Kitten(kitten_path(env), sock, KITTEN_TIMEOUT)
     was_waiting = (prev or {}).get("state") == "waiting"
     if new["state"] == "end":
@@ -333,6 +335,8 @@ def cmd_judge(env, sid, run=None):
             return  # 起動した後で無効にした: 判定しない（stale は次の判定か手で外す）
         try:
             prev = list(((rec.get("pending") or {}).get("items")) or [])
+            # 一覧の印（at）を覚えておき、入れる時点で比べる（判定の途中に手で下ろされたら結果を捨てる）
+            base = {"base_at": rec["pending"].get("at")} if prev else {}
             turn = pending.read_turn(entry.get("transcript_path"), entry.get("end"), entry.get("last_message"))
             items = pending.run_judge(pj, pending.build_message(prev, turn), env, pending.judge_cwd(d),
                                       run=run or subprocess.run)
@@ -340,7 +344,7 @@ def cmd_judge(env, sid, run=None):
             log_error(env, "judge", f"{sid}: {e}" if isinstance(e, (OSError, ValueError)) else f"{sid}: {type(e).__name__}: {e}")
             apply("pending-keep", {"session_id": sid, "turn_at": at}, env)
             return
-        apply("pending-set", {"session_id": sid, "items": items, "turn_at": at}, env)
+        apply("pending-set", dict({"session_id": sid, "items": items, "turn_at": at}, **base), env)
 
     pending.drain(d, sid, process, log=lambda m: log_error(env, "judge", f"{sid}: {m}"))
     return 0

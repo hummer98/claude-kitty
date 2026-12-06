@@ -25,8 +25,9 @@ DEFAULT_PENDING_JUDGE = {"enabled": False, "model": "haiku", "timeout_sec": 60, 
 PROMPT_FILE = Path(__file__).resolve().parent / "pending_prompt.txt"
 # 会話記録の末尾から読む量。ターンの頭（turnOrigin の付いた入力）がこれより前なら、入力は「読めない」として判定する
 TRANSCRIPT_WINDOW = 4 * 1024 * 1024
+MAX_WINDOW = 64 * 1024 * 1024  # 頭が見つからないときに広げる上限（判定は切り離した子なので、たまに大きく読んでよい）
 # 待ち行列に溜まってよい数。溜まりすぎたら古いものを捨てる（判定器が長く落ちていたときに、何十回も呼ばないため。
-# 一覧は最後のターンの判定で決め直せるので、古いターンを飛ばしても色が残り続けることは無い）
+# 捨てたターンで新しく出た問いは、後の返答が言い直さない限り入らない。docs/pending.md の「制限」）
 MAX_QUEUE = 8
 KEPT_DAYS = 7  # SessionEnd で残した一覧を、resume を待って持っておく日数
 _SKIP_INPUT = ("<artifact-content-authored-by-others/>", "This session is being continued")
@@ -98,6 +99,8 @@ def _turn_head(j):
     【計測 2026-12-06、2.1.322〜2.1.336 の会話記録で完了の通知の約 2 割】ので、両方を見る（lib/active.py と同じ見方）。"""
     if j.get("type") != "user":
         return False
+    if j.get("isCompactSummary") or _text_of((j.get("message") or {}).get("content")).lstrip().startswith(_SKIP_INPUT):
+        return False  # 要約（compact）は前の会話の言い直し。本当の頭はその前にある
     if "turnOrigin" in j:
         return True
     origin = j.get("origin") if isinstance(j.get("origin"), dict) else {}
@@ -105,6 +108,55 @@ def _turn_head(j):
         return True
     c = (j.get("message") or {}).get("content")
     return isinstance(c, str) and c.lstrip().startswith("<task-notification")
+
+
+_INTERRUPTED = "[Request interrupted"
+
+
+def _turn_heads(recs):
+    """頭の候補（_turn_head）を、ターンを始めたもの（starts）と、ターンの途中に入ったもの（mids）の添字に分ける。
+
+    会話記録では、ほかのセッションの知らせ・サブエージェントの報告（turnOrigin peer、isMeta）・人が作業中に
+    打ち足した入力が、ターンの途中（ツールを呼ぶ返答 stop_reason "tool_use" とその結果の間・後）にも入る
+    【計測 2026-12-06、aom-* の会話記録 6 本。直前の記録が tool_result・ツールを呼ぶ返答のもの】。
+    それを頭にすると、そのターンを始めた人の入力が判定器に渡らない。本体の返答の stop_reason（tool_use で
+    ターンが続く、end_turn などで終わる）・system の turn_duration（ターンの終わり）・中断の印で、いまターンの
+    途中かを追う。途中から読み始めたときは、ターンの外から始まるとみなす。"""
+    starts, mids, open_ = [], [], False
+    for i, j in enumerate(recs):
+        t = j.get("type")
+        if t == "assistant":
+            sr = (j.get("message") or {}).get("stop_reason")
+            if sr == "tool_use":
+                open_ = True
+            elif sr is not None:
+                open_ = False
+        elif t == "system":
+            if j.get("subtype") == "turn_duration":
+                open_ = False
+        elif t == "user":
+            if _text_of((j.get("message") or {}).get("content")).lstrip().startswith(_INTERRUPTED):
+                open_ = False  # Esc で止めた: 次の入力は新しいターン
+            elif _turn_head(j):
+                (mids if open_ else starts).append(i)
+    return starts, mids
+
+
+def _records(data, partial):
+    lines = data.split(b"\n")
+    if partial:
+        lines = lines[1:]  # 途中から読んだ最初の行は欠けている
+    recs = []
+    for raw in lines:
+        if b'"user"' not in raw and b'"assistant"' not in raw and b'"system"' not in raw:  # 速く飛ばす
+            continue
+        try:
+            j = json.loads(raw)
+        except ValueError:
+            continue
+        if isinstance(j, dict) and not j.get("isSidechain"):
+            recs.append(j)
+    return recs
 
 
 def read_turn(transcript, end=None, last_message=None, window=TRANSCRIPT_WINDOW):
@@ -117,31 +169,34 @@ def read_turn(transcript, end=None, last_message=None, window=TRANSCRIPT_WINDOW)
         f.seek(0, os.SEEK_END)
         size = f.tell()
         stop = size if not isinstance(end, int) or end <= 0 or end > size else end
-        start = max(0, stop - window)
-        f.seek(start)
-        data = f.read(stop - start)
-    lines = data.split(b"\n")
-    if start > 0:
-        lines = lines[1:]  # 途中から読んだ最初の行は欠けている
-    recs = []
-    for raw in lines:
-        if b'"user"' not in raw and b'"assistant"' not in raw:  # 速く飛ばす（ツールの結果の大きな行など）
-            continue
-        try:
-            j = json.loads(raw)
-        except ValueError:
-            continue
-        if isinstance(j, dict) and not j.get("isSidechain"):
-            recs.append(j)
-    head = None
-    for i in range(len(recs) - 1, -1, -1):
-        if _turn_head(recs[i]):
-            head = i
-            break
+        while True:
+            # ツールの結果が大きいターンは頭が窓の外にある。見つかるまで窓を広げる（上限 MAX_WINDOW）
+            start = max(0, stop - window)
+            f.seek(start)
+            recs = _records(f.read(stop - start), start > 0)
+            starts, mids = _turn_heads(recs)
+            if starts or start == 0 or window >= MAX_WINDOW:
+                break
+            window = min(MAX_WINDOW, window * 4)
+    head = starts[-1] if starts else None
     if head is None:
         kind, inp, body = "不明（入力は読めない）", "", recs
     else:
-        kind, inp = _kind(recs[head])
+        # 同じターンの頭にまとめて届いた入力（間に返答の無い頭の並び。ほかのセッションの知らせが 2 通など）
+        group = [head]
+        for i in reversed(starts[:-1]):
+            if any(r.get("type") == "assistant" for r in recs[i:group[0]]):
+                break
+            group.insert(0, i)
+        parts = [_kind(recs[i]) for i in group]
+        kinds = [k for k, _ in parts]
+        kind = "ユーザー" if "ユーザー" in kinds else kinds[-1]
+        inp = parts[0][1] if len(parts) == 1 else "\n\n".join(f"［{k}］{t}" for k, t in parts)
+        # ターンの途中に人が打った入力（作業中に打ち足したもの）は、判断待ちへの答えのことがあるので足す。
+        # 途中に届いたほかのセッションの知らせ・サブエージェントの報告は、頭と取り違えないよう飛ばすだけにする
+        extra = [_kind(recs[i])[1] for i in mids if i > head and _kind(recs[i])[0] == "ユーザー"]
+        if extra:
+            inp = inp + "\n\n（ターンの途中に届いたユーザーの入力）\n" + "\n\n".join(extra)
         body = recs[head + 1:]
     replies, seen = [], set()
     for j in body:
@@ -229,7 +284,8 @@ def judge_argv(conf, prompt):
 # 利用者の claude がそのまま動くように渡す。ペインの KITTY_*・セッションの CLAUDE_CODE_SESSION_ID・CLAUDECODE などは
 # 渡さない（入れ子の claude として振る舞わせない）
 PASS_ENV = ("HOME", "PATH", "USER", "LOGNAME", "LANG", "LC_", "TZ", "TMPDIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
-            "XDG_CACHE_HOME", "XDG_RUNTIME_DIR", "CLAUDE_CONFIG_DIR", "ANTHROPIC_", "CLAUDE_CODE_USE_BEDROCK",
+            "XDG_CACHE_HOME", "XDG_RUNTIME_DIR", "CLAUDE_CONFIG_DIR", "ANTHROPIC_", "CLAUDE_CODE_OAUTH_TOKEN",
+            "CLAUDE_CODE_USE_BEDROCK",
             "CLAUDE_CODE_USE_VERTEX", "AWS_", "GOOGLE_", "CLOUD_ML_", "VERTEX_", "HTTP_PROXY", "HTTPS_PROXY",
             "NO_PROXY", "http_proxy", "https_proxy", "no_proxy", "NODE_EXTRA_CA_CERTS", "SSL_CERT_")
 

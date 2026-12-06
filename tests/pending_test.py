@@ -75,11 +75,18 @@ class Transition(unittest.TestCase):
 
     def test_tool_and_idle_events_do_not_drop(self):
         rec = with_pending(Q)
-        for ev, pl in (("PreToolUse", {"tool_name": "Bash", "tool_input": {}}), ("PostToolUse", {"tool_name": "Bash"}),
-                       ("Notification", {"notification_type": "idle_prompt"}), ("Stop", {}), ("StopFailure", {})):
-            rec = transition(rec, ev, pl, 30) or rec
-            self.assertEqual(rec["pending"]["items"], Q, ev)
-        self.assertEqual(rec["state"], "waiting")
+        # 変わるもの（本体が動き始めた・止まった）は返り値の一覧を、変わらないもの（None）はそう返すことを確認する
+        for ev, pl, changes in (("PreToolUse", {"tool_name": "Bash", "tool_input": {}}, True),
+                                ("PostToolUse", {"tool_name": "Bash"}, False),
+                                ("Notification", {"notification_type": "idle_prompt"}, True), ("Stop", {}, False),
+                                ("StopFailure", {}, False)):
+            n = transition(rec, ev, pl, 30)
+            if not changes:
+                self.assertIsNone(n, ev)
+                continue
+            self.assertIsNotNone(n, ev)
+            self.assertEqual((n["pending"]["items"], n["state"]), (Q, "waiting"), ev)
+            rec = n
 
     def test_empty_list_clears(self):
         rec = transition(with_pending(Q), "pending-set", {"items": [], "turn_at": 5}, 6)
@@ -125,6 +132,31 @@ class Transition(unittest.TestCase):
         rec = transition(None, "UserPromptSubmit", {"prompt": "<task-notification>x</task-notification>"}, 5)
         self.assertNotIn("human_at", rec)
 
+    def test_turn_ended_without_judge_restores_colour(self):
+        # 人が打ったターンが StopFailure・Esc（入力欄に戻った通知）で終わった: 判定が起動しないので、stale を外す
+        for ev, pl in (("StopFailure", {}), ("Notification", {"notification_type": "idle_prompt"})):
+            rec = transition(with_pending(Q), "UserPromptSubmit", {"prompt": "B で"}, 10)
+            self.assertEqual(rec["state"], "working")
+            n = transition(rec, ev, pl, 20)
+            self.assertIsNotNone(n, ev)
+            self.assertEqual((n["state"], n["pending"]["items"], n["pending"]["stale"]), ("waiting", Q, False), ev)
+            self.assertNotIn("stale_at", n["pending"])
+        # 通常の Stop では外さない（判定が決め直す）
+        rec = transition(with_pending(Q), "UserPromptSubmit", {"prompt": "B で"}, 10)
+        self.assertTrue(transition(rec, "Stop", {}, 20)["pending"]["stale"])
+
+    def test_result_dropped_when_cleared_meanwhile(self):
+        rec = with_pending(Q)
+        base = rec["pending"]["at"]
+        cleared = transition(rec, "pending-clear", {}, 5)
+        self.assertIsNone(transition(cleared, "pending-set", {"items": Q, "turn_at": 4, "base_at": base}, 6))
+        n = transition(rec, "pending-set", {"items": ["別"], "turn_at": 4, "base_at": base}, 6)
+        self.assertEqual(n["pending"]["items"], ["別"])  # 下ろされていなければ入れる
+        moved = transition(rec, "pending-set", {"items": ["別"], "turn_at": 4}, 6)
+        self.assertIsNone(transition(moved, "pending-set", {"items": Q, "turn_at": 4, "base_at": base}, 7))
+        # 前の一覧が無かった判定（base_at を付けない）は、そのまま入れる
+        self.assertEqual(transition(cleared, "pending-set", {"items": Q, "turn_at": 4}, 6)["pending"]["items"], Q)
+
     def test_clear(self):
         rec = transition(with_pending(Q), "pending-clear", {}, 9)
         self.assertNotIn("pending", rec)
@@ -155,8 +187,7 @@ class Transition(unittest.TestCase):
     def test_session_start(self):
         rec = with_pending(Q)
         self.assertIsNone(transition(rec, "SessionStart", {"source": "compact"}, 9))
-        n = transition(rec, "SessionStart", {"source": "resume"}, 9) or rec
-        self.assertEqual((n["state"], n["pending"]["items"]), ("waiting", Q))  # 待受のまま
+        self.assertIsNone(transition(rec, "SessionStart", {"source": "resume"}, 9))  # 待受のまま（何も変わらない）
         n = transition(dict(rec, main=True), "SessionStart", {"source": "resume"}, 9)
         self.assertEqual((n["state"], n["pending"]["items"]), ("waiting", Q))
         for src in ("startup", "clear", None):
@@ -234,11 +265,48 @@ class ReadTurn(unittest.TestCase):
         task = user("<task-notification>…</task-notification>", origin="task_notification")
         for line, kind, inp in ((peer, "他のセッションからの知らせ（送り手: aom-ops）", "本文"),
                                 (hb, "サブエージェントの作業報告（ユーザーではない）", "報告"),
-                                (comp, "会話の要約のあとの続き（入力は読めない）", ""),
+                                (comp, "不明（入力は読めない）", ""),  # 要約は頭にしない（前に頭が無ければ不明）
                                 (task, "背景の作業の通知（ユーザーではない）", "<task-notification>…</task-notification>")):
             self.write(line, assistant("返答"))
             t = P.read_turn(self.t)
             self.assertEqual((t["kind"], t["input"]), (kind, inp))
+
+    def test_mid_turn_records_are_not_heads(self):
+        # 人が始めたターンの途中（ツールを呼ぶ返答と結果の間）に、サブエージェントの報告（turnOrigin peer・isMeta）・
+        # 要約（isCompactSummary）・人の打ち足しが入る: 頭は人の入力のまま、打ち足しは入力に足す
+        def call(mid):
+            return tline(type="assistant", isSidechain=False, message={"id": mid, "model": "m", "stop_reason": "tool_use",
+                                                                         "content": [{"type": "tool_use", "id": mid}]})
+        hb = tline(type="user", turnOrigin="peer", isMeta=True, isSidechain=False, message={"content": "Another…"},
+                   origin={"kind": "peer", "handback": True, "handbackReportText": "報告"})
+        comp = tline(type="user", turnOrigin="human", isCompactSummary=True, isSidechain=False,
+                     message={"content": "This session is being continued from a previous conversation"})
+        done = tline(type="system", subtype="turn_duration", isSidechain=False)
+        end = tline(type="assistant", isSidechain=False, message={"id": "e", "model": "m", "stop_reason": "end_turn",
+                                                                    "content": [{"type": "text", "text": "前の返答"}]})
+        self.write(user("前の入力"), end, done, user("B で"), call("c1"), tool_result(), hb, call("c2"), tool_result(),
+                   comp, user("急いで", origin="human"), call("c3"), tool_result(), assistant("B で実装しました", "m9"))
+        t = P.read_turn(self.t)
+        self.assertEqual(t["kind"], "ユーザー")
+        self.assertEqual(t["input"], "B で\n\n（ターンの途中に届いたユーザーの入力）\n急いで")
+        self.assertEqual(t["reply"], "B で実装しました")
+        # Esc で止めた後の入力は、新しいターンの頭
+        stop = tline(type="user", isSidechain=False, message={"content": [{"type": "text", "text": "[Request interrupted by user]"}]})
+        self.write(user("前"), call("c1"), stop, user("やり直して"), assistant("はい", "m2"))
+        self.assertEqual(P.read_turn(self.t)["input"], "やり直して")
+        # 返答の無いまま並んだ知らせ 2 通は、つないで 1 つのターンの入力にする
+        p1 = tline(type="user", turnOrigin="peer", isMeta=True, isSidechain=False, message={"content": "x"},
+                   origin={"kind": "peer", "name": "a", "body": "1 通目"})
+        p2 = tline(type="user", turnOrigin="peer", isMeta=True, isSidechain=False, message={"content": "y"},
+                   origin={"kind": "peer", "name": "b", "body": "2 通目"})
+        self.write(user("前"), end, done, p1, p2, assistant("了解", "m3"))
+        t = P.read_turn(self.t)
+        self.assertIn("1 通目", t["input"])
+        self.assertIn("2 通目", t["input"])
+
+    def test_head_beyond_window(self):
+        self.write(user("頭"), tool_result(), *[assistant("x" * 1000, f"m{i}") for i in range(20)])
+        self.assertEqual(P.read_turn(self.t, window=2000)["input"], "頭")  # 窓を広げて探す
 
     def test_task_notification_without_turn_origin(self):
         # 完了の通知の一部は turnOrigin が無く origin.kind だけ: 前の人の入力をターンの頭と取り違えない
@@ -323,9 +391,12 @@ class Config(unittest.TestCase):
         self.assertEqual(P.judge_argv({"command": "judge --x 'a b'"}, "p"), ["judge", "--x", "a b"])
         e = P.judge_env({"HOME": "/h", "PATH": "/p", "KITTY_WINDOW_ID": "4", "CLAUDE_CODE_SESSION_ID": "s",
                          "CLAUDECODE": "1", "CLAUDE_CONFIG_DIR": "/acct2", "ANTHROPIC_API_KEY": "k", "HTTPS_PROXY": "p",
-                         "CLAUDE_CODE_USE_BEDROCK": "1", "AWS_REGION": "r", "LANG": "en_US.UTF-8"}, "/pf", "haiku")
+                         "CLAUDE_CODE_USE_BEDROCK": "1", "AWS_REGION": "r", "LANG": "en_US.UTF-8",
+                         "CLAUDE_CODE_OAUTH_TOKEN": "t", "CLAUDE_CODE_ENTRYPOINT": "cli"}, "/pf", "haiku")
         self.assertEqual((e["CLAUDE_KITTY_STATE"], e["HOME"], e["TERM"]), ("off", "/h", "dumb"))
-        for k in ("CLAUDE_CONFIG_DIR", "ANTHROPIC_API_KEY", "HTTPS_PROXY", "CLAUDE_CODE_USE_BEDROCK", "AWS_REGION"):
+        self.assertNotIn("CLAUDE_CODE_ENTRYPOINT", e)  # ほかの CLAUDE_CODE_* は渡さない
+        for k in ("CLAUDE_CONFIG_DIR", "ANTHROPIC_API_KEY", "HTTPS_PROXY", "CLAUDE_CODE_USE_BEDROCK", "AWS_REGION",
+                  "CLAUDE_CODE_OAUTH_TOKEN"):
             self.assertIn(k, e)  # 別のアカウント・API 鍵・Bedrock・プロキシの利用者でも判定が動くように
         self.assertEqual(e["LANG"], "en_US.UTF-8")
         self.assertFalse(any(k.startswith("KITTY_") or k in ("CLAUDE_CODE_SESSION_ID", "CLAUDECODE") for k in e))
@@ -596,7 +667,10 @@ class Cli(unittest.TestCase):
         self.turn("色を決めたい", "トンマナ A・B・C のどれにしますか")
         self.assertEqual(self.inputs(), [])
         self.assertFalse((self.sdir / "pending-judge" / self.SID).exists())
-        self.assertNotIn("pending", self.state())
+        # 無効のときは、変更前の記録の欄だけ（pending・human_at を増やさない）
+        old_keys = {"session_id", "state", "since", "updated", "reason", "waits", "agents", "main", "seen", "quiet",
+                    "seen_before", "window", "socket", "role", "pid", "cwd", "background", "idle_background", "done_dwell"}
+        self.assertLessEqual(set(self.state()), old_keys)
         self.conf.write_text(json.dumps({"state": {}}))  # 書かなければ無効（既定）
         self.turn("もう一度", "はい")
         self.assertEqual(self.inputs(), [])
@@ -635,6 +709,27 @@ class Cli(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         self.assertEqual(self.state()["pending"]["items"], Q)
         self.assertIn("KeyError", self.errors())
+
+    def test_clear_during_judge_wins(self):
+        self.answers([Q])
+        self.turn("色を決めたい", "トンマナ A・B・C のどれにしますか")
+        cs = load_cli()
+        cs.start_judge({"session_id": self.SID, "transcript_path": str(self.transcript)}, self.env, "done",
+                       spawn=lambda a: None)
+
+        def run(argv, **kw):  # 判定の途中に、手で下ろす
+            r = self.cli("pending", "--clear", self.SID)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"pending": Q}), "")
+        old = dict(os.environ)
+        os.environ.clear()
+        os.environ.update(self.env)
+        try:
+            cs.cmd_judge(dict(self.env), self.SID, run=run)
+        finally:
+            os.environ.clear()
+            os.environ.update(old)
+        self.assertNotIn("pending", self.state())  # 判定の結果で戻さない
 
     def test_not_started_for_subagent_off_or_outside(self):
         self.answers([Q])

@@ -311,6 +311,7 @@ def transition(prev, event, payload, now):
             for w in waits.values():
                 if w.get("agent") is None and w.get("kind") == "manual":
                     w.pop("older", None)
+            _unstale(rec)  # 判定は起動しない（返答を書けていない）: 判断待ちの色を戻す
         if isinstance(payload.get("background_tasks"), list):
             _reconcile(agents, payload["background_tasks"], now)
             running = set(running_agents(rec))
@@ -372,6 +373,7 @@ def transition(prev, event, payload, now):
                 drop(lambda kk, w: w.get("agent") == k)
             if interrupted:
                 rec["seen"] = True  # 止めたのはユーザー自身（見ている）
+                _unstale(rec)  # Esc で止めたターンは Stop が来ず判定が起動しない: 判断待ちの色を戻す
         elif nt is None or nt == "permission_prompt":
             # matcher で絞って登録するので、種類が書かれていない通知は許可の待ちと見なす。
             # PermissionRequest で既に数えている（約 6 秒前に来る）か、より強い理由があれば足さない
@@ -398,7 +400,7 @@ def transition(prev, event, payload, now):
     elif event == "pending-set":
         # 判定器の新しい一覧（claude-state judge）。waits に入れないのは、Stop・入力で外れず、判定でだけ入れ替えるため
         items = payload.get("items")
-        if not valid_pending_items(items):
+        if not valid_pending_items(items) or _cleared_meanwhile(rec, payload):
             return None
         old = rec.get("pending") or {}
         if not items:
@@ -423,6 +425,23 @@ def transition(prev, event, payload, now):
     else:
         return None
     return _finish(prev, rec, now)
+
+
+def _unstale(rec):
+    """判断待ちの決め直し待ち（stale）を外す（判定が起動しないまま終わったターン。pending-keep と同じ扱い）。"""
+    p = rec.get("pending")
+    if p and p.get("stale"):
+        p["stale"] = False
+        p.pop("stale_at", None)
+
+
+def _cleared_meanwhile(rec, payload):
+    """判定の前に読んだ一覧（payload の base_at = その一覧の at。一覧が無ければ省く）が、入れる時点までに手で
+    下ろされたか（claude-state pending --clear）。下ろされていれば判定の結果を捨てる（前の一覧から作った結果で戻さない）。"""
+    if "base_at" not in payload:
+        return False
+    cur = rec.get("pending")
+    return not cur or cur.get("at") != payload["base_at"]
 
 
 def _newer_prompt(rec, payload):
