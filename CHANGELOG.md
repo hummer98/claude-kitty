@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+### 追加
+
+- `claude-state`: 判断待ち（pending）。`claude-state waiting` の手の印は次のターン（完了の通知・ほかのセッションのメッセージ・ユーザーが質問で返しただけ、など）で外れ、判断待ちが残っているのに待受中の色が消えていたため、ターンが終わるたびにセッションの外から安いモデル（既定 Haiku）に「前の判断待ちの一覧＋そのターンの入力＋返答」を読ませて一覧を決め直し、記録の `pending` に持たせる（一覧があれば待受中、reason `pending`）。Stop の hook は待ち行列に置いて切り離した `claude-state judge` を起動するだけで待たず、判定はセッションごとに 1 本ずつターンの順に行う。人が打ったターンの間は色を出さず（答えたかもしれないため）、通知のターンでは残す。判定の失敗は一覧を保ち `errors.log` に 1 行。resume では一覧を戻す。`claude-state pending [--json] [--clear]` で見る・手で下ろす。`claude-state list` に件数。設定 `state.pending_judge`（`enabled`・`model`・`timeout_sec`・`command`・`prompt_file`）。トークンを使うので既定は無効（[docs/pending.md](docs/pending.md)）。
+
 ## [0.9.8] - 2026-12-04
 
 ### 追加

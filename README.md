@@ -231,6 +231,7 @@ Claude Code の hook から呼び、セッションの状態をペインの背�
   - 制限: 1 秒ごとに見るので、1 秒より短くよそへ移ってすぐ戻ったのは、離れたと気づかないことがある。消えるのは、続けて 2 秒見てから最大 1 秒後。設定（`state.watch_sockets`）は起動時にだけ読む（変えたら `systemctl --user restart claude-state-watch`、macOS は `launchctl kickstart -k gui/$(id -u)/claude-kitty.state-watch`）。`watch_sockets` や `--to` で固定のパスを使い、kitty を起動し直すと、ペインの id が振り直されて古い記録に当たることがある（既定の `kitty-<pid>` では起きない）。
 - `claude-state watch [--to SOCKET]... [--interval 1] [--once]`: 上の常駐。`--once` は 1 回だけ見て終わる（数え始めるだけなので、ふつうは何も変えない。socket に届くかの確認用）。
 - `claude-state waiting`: ふつうの文で問いを残したときに担当が手で呼ぶ。そのターンの Stop でも done に変わらず、人が打てば working に戻る。人が打たずに次のターンが始まったとき（他のセッションからのメッセージなど）は、そのターンの最後の返答でも呼べば待受のまま、呼ばなければその Stop で待受が消える。
+- `claude-state pending [SESSION_ID] [--json] [--clear]`: 判断待ち（ユーザーの判断を待っている問い）の一覧を出す・手で下ろす。一覧はターンが終わるたびに外から安いモデルが決め直し、一覧があれば待受中の色にする（設定 `state.pending_judge.enabled`、既定は無効。[docs/pending.md](docs/pending.md)）。
 - `claude-state list [--json] [--all]`: 統括用。1 行 1 セッションで role・状態・続いている時間（waiting・done・working・idle の順）。`--all` は claude が動いていない古い記録も出す。
 - `claude-state get [SESSION_ID]` / `claude-state paint SESSION_ID TEXT`: ステータス行用（状態の 1 語 / TEXT を状態の色で）。SESSION_ID を省くと `$CLAUDE_CODE_SESSION_ID`。
 - `claude-state marks [--clear]`: タブの題の「●」を付け直す（ふつうは hook と claude-view が行う）。

@@ -2,7 +2,7 @@
 
 状態は 4 つ:
   working  作業中（ユーザーの入力を受けてから終わるまで）
-  waiting  待受中（許可の確認・AskUserQuestion・手で付けた「問いを残した」）
+  waiting  待受中（許可の確認・AskUserQuestion・手で付けた「問いを残した」・判断待ちの一覧 pending）
   done     終わって、まだユーザーがそのペインを見ていない（完了・未読）
   idle     終わって何も待っていない（done のペインを見たあと）
 目立たせるのは waiting だけにする（working・done・idle は控えめ）。
@@ -40,7 +40,12 @@ STALE_WAIT = 2.0
 DEFAULT_NOTICE = {"contains": [], "prefix": []}
 _PEER = re.compile(r"<cross-session-message\b[^>]*>(.*?)</cross-session-message>", re.S)
 # 待ちの理由の強さ（list と waiting の reason に出すのは、いちばん強いもの）
-KIND_ORDER = ("manual", "ask", "permission", "notify", "relay")
+# pending（判断待ちの一覧。外の判定器が付ける。docs/pending.md）は、その場の待ち（許可・問い）より弱く、
+# 別の端末から届いて渡していない relay より強い（自分のペインの人の判断を待っているので）
+KIND_ORDER = ("manual", "ask", "permission", "notify", "pending", "relay")
+# 判断待ちの一覧の上限（判定器の出力を受けるときの検証と、記録を読むときの両方で使う）
+PENDING_MAX_ITEMS = 10
+PENDING_MAX_CHARS = 300
 
 
 def parse_hook_input(text):
@@ -100,7 +105,35 @@ def normalize(prev):
         rec["seen"] = st not in ("done", "working", "waiting")
     rec["quiet"] = rec.get("quiet") is True
     rec.pop("tool_use_id", None)
+    p = _norm_pending(rec.get("pending"))
+    if p:
+        rec["pending"] = p
+    else:
+        rec.pop("pending", None)
     return rec
+
+
+def valid_pending_items(items):
+    """判断待ちの一覧として受け付けられるか（文字列のリストで、件数と 1 件の長さが上限まで）。"""
+    return (isinstance(items, list) and len(items) <= PENDING_MAX_ITEMS
+            and all(isinstance(x, str) and x.strip() and len(x) <= PENDING_MAX_CHARS for x in items))
+
+
+def _norm_pending(p):
+    """記録の pending をそろえた写し。形が違う・一覧が空なら None（壊れた記録で待受の色を出さない）。"""
+    if not isinstance(p, dict) or not p.get("items") or not valid_pending_items(p.get("items")):
+        return None
+    out = {"items": list(p["items"]), "at": p.get("at") if isinstance(p.get("at"), (int, float)) else None,
+           "stale": p.get("stale") is True}
+    if out["stale"] and isinstance(p.get("stale_at"), (int, float)):
+        out["stale_at"] = p["stale_at"]
+    return out
+
+
+def pending_active(rec):
+    """判断待ちの一覧があって、人が打った後の決め直し待ち（stale）でない。"""
+    p = (rec or {}).get("pending")
+    return isinstance(p, dict) and bool(p.get("items")) and not p.get("stale")
 
 
 def running_agents(rec):
@@ -110,21 +143,22 @@ def running_agents(rec):
 def derive(rec):
     """ペインの状態: 待ちが 1 つでもあれば waiting > 本体かサブエージェントが動いていれば working
     > まだ見ていなければ done > idle。"""
-    if rec.get("waits") or rec.get("relay"):
+    if rec.get("waits") or rec.get("relay") or pending_active(rec):
         return "waiting"
     if rec.get("main") or running_agents(rec):
         return "working"
     return "idle" if rec.get("seen") else "done"
 
 
-_COMPARED = ("state", "reason", "waits", "agents", "main", "seen", "quiet", "relay")
+_COMPARED = ("state", "reason", "waits", "agents", "main", "seen", "quiet", "relay", "pending")
 
 
 def _finish(prev, rec, now):
     st = derive(rec)
     if st in ("working", "waiting") and not rec.get("quiet"):
         rec["seen"] = False  # 次に終わったら未読にする（通知のターンは、終わっても前の状態に戻す）
-    kinds = [w.get("kind") for w in rec["waits"].values()] + (["relay"] if rec.get("relay") else [])
+    kinds = ([w.get("kind") for w in rec["waits"].values()] + (["relay"] if rec.get("relay") else [])
+             + (["pending"] if pending_active(rec) else []))
     rec["reason"] = next((k for k in KIND_ORDER if k in kinds), None) if st == "waiting" else None
     if prev.get("state") != st:
         rec["since"] = now
@@ -192,6 +226,12 @@ def transition(prev, event, payload, now):
             return None  # 自動の compact は同じ作業の続き。今の状態を保つ
         rec = {k: v for k, v in prev.items() if k not in _COMPARED}
         rec.update(waits={}, agents={}, main=False, seen=True, quiet=False)
+        if payload.get("source") == "resume":
+            # 判断待ちは会話の中身のもの。同じ会話を開き直したなら、まだ答えていない（SessionEnd で記録が消えたときは
+            # 呼ぶ側が残しておいた一覧を _pending で渡す。startup・clear は別の会話なので持ち越さない）
+            p = _norm_pending(prev.get("pending")) or _norm_pending(payload.get("_pending"))
+            if p:
+                rec["pending"] = p
         return _finish(prev, rec, now)
     rec = normalize(prev)
     a = _agent(payload)
@@ -238,6 +278,16 @@ def transition(prev, event, payload, now):
             # 手の「問いを残した」は、人が打ったときはすぐ外す（そうでなければ、このターンの Stop で外す）
             human = not _system_prompt(payload.get("prompt"))
             drop(lambda k, w: w.get("agent") is None and (human or w.get("kind") != "manual"))
+            if human:
+                # 人が打った時刻は一覧が無くても残す（前のターンの判定が、この入力より後に届いたときに stale にするため）。
+                # 比べる項目には入れない: これだけで記録を書き直さない（ターンの途中の入力では残らないが、そのターンを
+                # 始めた入力の時刻が、前のターンの Stop より後なので足りる）
+                rec["human_at"] = now
+            if human and rec.get("pending"):
+                # 人が打った = 判断待ちに答えたかもしれない。このターンの間は色を出さず、Stop のあとの判定で決め直す
+                # （通知・完了の通知・他のセッションのメッセージで始まったターンでは、人はまだ答えていないので残す）
+                rec["pending"]["stale"] = True
+                rec["pending"]["stale_at"] = now
             if not rec["main"]:
                 rec["seen_before"] = rec["seen"]  # 通知のターンだったと後で分かったら、ここへ戻す
             rec["main"] = True
@@ -345,9 +395,40 @@ def transition(prev, event, payload, now):
     elif event == "relay-clear":
         if not rec.pop("relay", None):
             return None
+    elif event == "pending-set":
+        # 判定器の新しい一覧（claude-state judge）。waits に入れないのは、Stop・入力で外れず、判定でだけ入れ替えるため
+        items = payload.get("items")
+        if not valid_pending_items(items):
+            return None
+        old = rec.get("pending") or {}
+        if not items:
+            if not rec.pop("pending", None):
+                return None
+        else:
+            items = list(items)
+            rec["pending"] = {"items": items, "at": old.get("at") if old.get("items") == items else now, "stale": False}
+            if _newer_prompt(rec, payload):
+                # 判定したターンの後に人がまた打った: その入力への答えはまだ出ていないので、次の判定まで色を出さない
+                rec["pending"].update(stale=True, stale_at=rec["human_at"])
+    elif event == "pending-keep":
+        # 判定に失敗した: 一覧はそのまま、決め直し待ちだけ外す（色を戻す。答えたかは次のターンの判定で分かる）
+        p = rec.get("pending")
+        if not p or not p.get("stale") or _newer_prompt(rec, payload):
+            return None
+        p["stale"] = False
+        p.pop("stale_at", None)
+    elif event == "pending-clear":
+        if not rec.pop("pending", None):
+            return None
     else:
         return None
     return _finish(prev, rec, now)
+
+
+def _newer_prompt(rec, payload):
+    """判定したターン（payload の turn_at = その Stop の時刻）より後に、人が打ったか（記録の human_at）。"""
+    ha, ta = rec.get("human_at"), payload.get("turn_at")
+    return isinstance(ha, (int, float)) and isinstance(ta, (int, float)) and ha > ta
 
 
 def peer_body(prompt):
@@ -484,7 +565,8 @@ def list_rows(entries, now):
         since = e.get("since") if isinstance(e.get("since"), (int, float)) else now
         rows.append({"role": e.get("role") or (f"w{e['window']}" if e.get("window") is not None else "?"),
                      "state": st, "minutes": int(max(0, now - since) // 60), "for": duration(now - since),
-                     "reason": e.get("reason"), "session": e.get("session_id"), "window": e.get("window")})
+                     "reason": e.get("reason"), "session": e.get("session_id"), "window": e.get("window"),
+                     "pending": len((_norm_pending(e.get("pending")) or {}).get("items") or [])})
     rows.sort(key=lambda r: (order.get(r["state"], 4), -r["minutes"], str(r["role"])))
     return rows
 
@@ -496,6 +578,8 @@ def format_list(rows):
     out = []
     for r in rows:
         extra = f"  ({r['reason']})" if r["state"] == "waiting" and r.get("reason") else ""
+        if r["state"] == "waiting" and r.get("reason") == "pending" and r.get("pending"):
+            extra = f"  (pending {r['pending']})"  # 判断待ちの件数（中身は claude-state pending で）
         out.append(f"{str(r['role']).ljust(w)}  {str(r['state']).ljust(7)}  {r['for']:>6}{extra}")
     return "\n".join(out)
 

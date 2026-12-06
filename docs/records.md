@@ -39,7 +39,7 @@
 ```
 
 - 状態の名前は claude-state のまま: `working`（作業中）・`waiting`（待受中: 許可の確認・AskUserQuestion・`claude-state waiting`）・`done`（終わって未読）・`idle`（見た後）。セッションの終わり（SessionEnd）は `to` が `end`、セッションの最初の行は `from` が `null`。同じペインで新しいセッションに替わった（`/clear` など）ときは、前のセッションに `end` の行を書く。
-- `reason`: `to` が `waiting` のときだけ。待ちの理由のいちばん強いもの: `manual`（`claude-state waiting`）・`ask`（AskUserQuestion）・`permission`（許可の確認）・`notify`（そのほかの入力待ちの通知）・`relay`（claude-relay の受信箱に届いて渡していない）。待ちの間に理由だけが変わっても行は足さない。
+- `reason`: `to` が `waiting` のときだけ。待ちの理由のいちばん強いもの: `manual`（`claude-state waiting`）・`ask`（AskUserQuestion）・`permission`（許可の確認）・`notify`（そのほかの入力待ちの通知）・`pending`（判断待ちの一覧。[pending.md](pending.md)）・`relay`（claude-relay の受信箱に届いて渡していない）。待ちの間に理由だけが変わっても行は足さない。
 - 同じ状態への移りは書かない（ほとんどの PreToolUse / PostToolUse は何も書かない）。
 - claude-relay が受信箱に届いたときに付ける印 `relay`（`waiting` になる）と、渡して外したときの移りは claude-relay が書く。
 - `done` → `idle`（ユーザーがペインを見た）は kitty の watcher か `claude-state watch` が書く。kitty の watcher は kitty が設定を読み直したときに入れ替わるので、それまでは前の版のままで、この行は書かれない。

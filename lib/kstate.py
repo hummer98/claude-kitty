@@ -1,9 +1,10 @@
 """claude-state の副作用のある部分（state ファイル・ロック・kitten の呼び出し）。claude-view からも使う。
 
 state ファイル: $XDG_RUNTIME_DIR/claude-state/<session_id>.json（無ければ /tmp/claude-kitty-<uid>/claude-state。lib/rundir.py）
-  {"session_id", "state", "since", "updated", "reason", "waits", "agents", "main", "seen", "quiet", "seen_before",
+  {"session_id", "state", "since", "updated", "reason", "waits", "agents", "main", "seen", "quiet", "seen_before", "pending",
    "window", "socket", "role", "pid", "cwd", "background", "idle_background", "done_dwell"}
-  state は waits（待ち）・agents（サブエージェント）・main（本体が動いているか）・seen から state.derive() で決める。
+  state は waits（待ち）・agents（サブエージェント）・main（本体が動いているか）・seen・pending（判断待ちの一覧。docs/pending.md）から
+  state.derive() で決める。
 """
 import contextlib
 import fcntl

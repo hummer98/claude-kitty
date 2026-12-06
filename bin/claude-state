@@ -8,6 +8,8 @@
   claude-state list [--json] [--all]   統括用。1 行 1 セッションで role・状態・続いている時間
   claude-state marks [--clear]   standby などのタブの題の「●」を付け直す（--clear は全部外す）
   claude-state subagents [SESSION_ID]  ステータス行用。動いているサブエージェントの数「sub: N」（0 なら何も出さない）
+  claude-state pending [SESSION_ID] [--json] [--clear]  判断待ちの一覧を出す（--clear は手で下ろす。docs/pending.md）
+  claude-state judge SESSION_ID  判断待ちの判定の待ち行列を処理する（Stop の hook が切り離して起動する。手では呼ばない）
   claude-state repaint [--to SOCKET]   記録から全ペインの背景を塗り直す（kitty が設定を読み直すと色が消えるため）
   claude-state watch [--to SOCKET]... [--interval 1]   常駐。done のペインを見たら idle に戻す（systemd のユーザーサービスで動かす）。
                                  ディスクの使用率も見て、閾値を超えたら知らせる（config.json の disk_watch。lib/diskwatch.py）
@@ -46,7 +48,8 @@ def conf(env):
         return {"colors": merge_colors(None), "notice": merge_notice(None), "base": DEFAULT_BASE, "done_dwell": 2.0,
                 "watch_sockets": None,
                 "subagent_colors": merge_subagent_colors(None),
-                "left": env.get("CLAUDE_VIEW_LEFT") or "main"}
+                "left": env.get("CLAUDE_VIEW_LEFT") or "main",
+                "pending_judge": {"enabled": False}}  # 設定が壊れているときは判定しない（トークンを使うので、確かなときだけ）
 
 
 def ancestors(limit=12):
@@ -98,11 +101,16 @@ def session_for_window(d, wid, sock):
     return hits[0]["session_id"] if hits else None
 
 
+PENDING_EVENTS = ("pending-set", "pending-keep", "pending-clear")
+
+
 def apply(event, payload, env, now=None):
     """イベントを state に反映し、色とタブの題を変える。何をしたかを文字列で返す（テストと手での確認用）。"""
     now = time.time() if now is None else now
     if env.get("CLAUDE_KITTY_STATE") == "off":
         return "off"
+    if event in PENDING_EVENTS:
+        return apply_pending(event, payload, env, now)
     p = pane(env)
     if p is None:
         return "outside kitty"
@@ -120,9 +128,35 @@ def apply(event, payload, env, now=None):
         return _apply(event, payload, env, now, d, sid, wid, sock)
 
 
-def _apply(event, payload, env, now, d, sid, wid, sock):
+def apply_pending(event, payload, env, now):
+    """判断待ちのイベント（judge と claude-state pending --clear から）。hook と違って、呼んだプロセスのペインではなく、
+    記録にあるペインに効かせる（統括のペインから --clear しても、そのペインの記録を書き換えないため）。"""
+    sid = payload.get("session_id")
+    if not valid_session_id(sid):
+        return "no session id"
+    d = state_dir(env)
+    with session_lock(d, sid) as got:
+        if not got:
+            log_error(env, event, "セッションのロックを 5 秒で取れず、このイベントを捨てた")
+            return "busy"
+        prev = load(state_file(d, sid))
+        if prev is None:
+            return "no record"  # セッションが終わった（SessionEnd で消えた）
+        wid, sock = prev.get("window"), prev.get("socket")
+        if not isinstance(wid, int) or not isinstance(sock, str):
+            return "no pane"
+        return _apply(event, payload, env, now, d, sid, wid, sock, hooked=False)
+
+
+def _apply(event, payload, env, now, d, sid, wid, sock, hooked=True):
     path = state_file(d, sid)
     prev = load(path)
+    if event == "SessionStart" and payload.get("source") == "resume" and not (prev or {}).get("pending"):
+        # SessionEnd で記録が消えるときに残した判断待ちを、同じ会話を開き直したら戻す（lib/pending.py）
+        import pending
+        kept = pending.take_kept(d, sid)
+        if kept:
+            payload = dict(payload, _pending=kept)
     if event == "UserPromptSubmit" and "<cross-session-message" in str(payload.get("prompt") or ""):
         payload = dict(payload, _notice=is_notice(payload["prompt"], conf(env)["notice"]))
     if event == "Stop" and (prev or {}).get("main") and not (prev or {}).get("quiet") and payload.get("transcript_path"):
@@ -133,13 +167,22 @@ def _apply(event, payload, env, now, d, sid, wid, sock):
     new = transition(prev, event, payload, now)
     if new is None:
         return "unchanged"  # ほとんどの PostToolUse はここで終わる（祖先をたどる前に、速く）
-    cpid, nested = who(env)
+    # hook でないもの（判断待ちの判定・手の --clear）は、呼んだプロセスが claude の中とは限らないので、祖先を見ない
+    # （pid を書き換えない）
+    cpid, nested = who(env) if hooked else (None, False)
     if nested:
         return "nested claude"
     c = conf(env)
     kit = Kitten(kitten_path(env), sock, KITTEN_TIMEOUT)
     was_waiting = (prev or {}).get("state") == "waiting"
     if new["state"] == "end":
+        if (prev or {}).get("pending"):
+            # 記録は消えるが、判断待ちは会話の中身のもの。同じ会話を resume したら戻す（SessionStart の resume）
+            try:
+                import pending
+                pending.keep(d, sid, prev["pending"], now)
+            except Exception as e:  # noqa: BLE001 — 残せなくても終わりの処理は続ける
+                log_error(env, event, f"判断待ちを残せない: {type(e).__name__}: {e}")
         path.unlink(missing_ok=True)
         if prev:
             note_transition(env, sid, prev.get("role"), prev.get("state"), "end", None, now)
@@ -176,6 +219,9 @@ def _apply(event, payload, env, now, d, sid, wid, sock):
             state_file(d, e["session_id"]).unlink(missing_ok=True)
             note_transition(env, e["session_id"], e.get("role"), e.get("state"), "end", None, now)  # /clear の前のセッション
     save(path, new)
+    if payload.get("_pending"):
+        import pending
+        pending.drop_kept(d, sid)  # 記録に戻したので消す
     if (prev or {}).get("state") != new["state"]:
         note_transition(env, sid, new.get("role"), (prev or {}).get("state"), new["state"], new.get("reason"), now)
     # 別のペインで resume した: 前のペインを使う記録がもう無ければ、前のペインの色を元に戻す
@@ -210,6 +256,11 @@ def cmd_hook(event, env):
         result = apply(event, payload, env)
     except BaseException as e:  # noqa: BLE001 — hook は Claude Code を止めない
         log_error(env, event, f"{type(e).__name__}: {e}")
+    if event == "Stop":
+        try:
+            start_judge(payload, env, result)
+        except BaseException as e:  # noqa: BLE001
+            log_error(env, event, f"judge: {type(e).__name__}: {e}")
     if event == "UserPromptSubmit":
         try:
             note_presence(payload, env, result)
@@ -219,6 +270,107 @@ def cmd_hook(event, env):
         note_records(event, payload, env, result)
     except BaseException as e:  # noqa: BLE001
         log_error(env, event, f"records: {type(e).__name__}: {e}")
+    return 0
+
+
+def start_judge(payload, env, result, now=None, spawn=None):
+    """ターンの終わり（Stop）に、判断待ちの判定を切り離した子プロセスで起動する（hook は待たない。lib/pending.py）。
+
+    起動しないもの: 設定で無効・CLAUDE_KITTY_STATE=off・入れ子の claude・サブエージェントの Stop・kitty の外
+    （色を付ける記録が無い）・会話記録の場所が無い。何を決めたかを返す（テスト用）。"""
+    if result in ("off", "nested claude", "outside kitty", "no session id", "busy", None):
+        return "skip"
+    if payload.get("agent_id"):
+        return "skip"  # サブエージェントのターン（本体のターンの判定だけをする）
+    sid, tp = payload.get("session_id"), payload.get("transcript_path")
+    if not valid_session_id(sid) or not isinstance(tp, str) or not tp:
+        return "skip"
+    try:
+        pj = load_state_config(env).get("pending_judge") or {}
+    except ValueError:
+        return "skip"
+    if not pj.get("enabled"):
+        # 有効にしていたときの一覧が残っていれば下ろす（判定しないのに、通知のターンで待受の色が出続けないよう）
+        if (load(state_file(state_dir(env), sid)) or {}).get("pending"):
+            apply("pending-clear", {"session_id": sid}, env)
+        return "disabled"
+    if result not in ("working", "waiting", "done", "idle") and who(env)[1]:
+        return "skip"  # apply が入れ子かを確かめる前に終わった（変化なしなど）
+    import pending
+    try:
+        end = os.path.getsize(tp)
+    except OSError:
+        end = None
+    last = payload.get("last_assistant_message")
+    d = state_dir(env)
+    pending.enqueue(d, sid, {"transcript_path": tp, "end": end, "at": time.time() if now is None else now,
+                             "last_message": last if isinstance(last, str) else None})
+    argv = [sys.executable, str(HERE / "bin" / "claude-state"), "judge", sid]
+    if spawn is not None:
+        spawn(argv)
+        return "started"
+    import subprocess
+    subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     start_new_session=True, close_fds=True, env=dict(env))
+    return "started"
+
+
+def cmd_judge(env, sid, run=None):
+    """待ち行列を古い順に処理する（lib/pending.py の drain）。1 つずつ: 前の一覧をロックの後に記録から読み、判定し、入れる。"""
+    import subprocess
+    import pending
+    if not valid_session_id(sid):
+        return 2
+    d = state_dir(env)
+    pj = conf(env).get("pending_judge") or {}
+
+    def process(entry):
+        at = entry.get("at") if isinstance(entry.get("at"), (int, float)) else time.time()
+        rec = load(state_file(d, sid))
+        if rec is None:
+            return  # セッションが終わった
+        if not pj.get("enabled"):
+            return  # 起動した後で無効にした: 判定しない（stale は次の判定か手で外す）
+        try:
+            prev = list(((rec.get("pending") or {}).get("items")) or [])
+            turn = pending.read_turn(entry.get("transcript_path"), entry.get("end"), entry.get("last_message"))
+            items = pending.run_judge(pj, pending.build_message(prev, turn), env, pending.judge_cwd(d),
+                                      run=run or subprocess.run)
+        except Exception as e:  # noqa: BLE001 — 想定外の例外でも、残りの待ち行列の判定を止めない
+            log_error(env, "judge", f"{sid}: {e}" if isinstance(e, (OSError, ValueError)) else f"{sid}: {type(e).__name__}: {e}")
+            apply("pending-keep", {"session_id": sid, "turn_at": at}, env)
+            return
+        apply("pending-set", {"session_id": sid, "items": items, "turn_at": at}, env)
+
+    pending.drain(d, sid, process, log=lambda m: log_error(env, "judge", f"{sid}: {m}"))
+    return 0
+
+
+def cmd_pending(env, sid, as_json=False, clear=False):
+    sid = sid or env.get("CLAUDE_CODE_SESSION_ID")
+    if not sid:
+        p = pane(env)
+        sid = session_for_window(state_dir(env), *p) if p else None
+    if not valid_session_id(sid):
+        print("claude-state: セッションが分からない（SESSION_ID を指定する）", file=sys.stderr)
+        return 1
+    if clear:
+        r = apply("pending-clear", {"session_id": sid}, env)
+        print(r)
+        return 0 if r not in ("no record", "no pane", "busy", "no session id") else 1
+    e = load(state_file(state_dir(env), sid)) or {}
+    p = e.get("pending") if isinstance(e.get("pending"), dict) else {}
+    items = [x for x in (p.get("items") or []) if isinstance(x, str)]
+    if as_json:
+        print(json.dumps({"session": sid, "items": items, "stale": p.get("stale") is True, "at": p.get("at")},
+                         ensure_ascii=False))
+    elif not items:
+        print("（判断待ちは無い）")
+    else:
+        if p.get("stale"):
+            print("（人が打った後で、次の判定を待っている。色は出していない）")
+        for x in items:
+            print(f"- {x}")
     return 0
 
 
@@ -397,6 +549,9 @@ def main(argv=None):
     p = sub.add_parser("marks"); p.add_argument("--clear", action="store_true"); p.add_argument("--to")
     p = sub.add_parser("repaint"); p.add_argument("--to")
     p = sub.add_parser("subagents"); p.add_argument("session", nargs="?")
+    p = sub.add_parser("pending"); p.add_argument("session", nargs="?"); p.add_argument("--json", action="store_true")
+    p.add_argument("--clear", action="store_true", help="判断待ちを手で下ろす")
+    p = sub.add_parser("judge"); p.add_argument("session")
     p = sub.add_parser("watch"); p.add_argument("--to", action="append", help="見る kitty の socket（何度でも。省くと設定か $XDG_RUNTIME_DIR/kitty-*）")
     p.add_argument("--interval", type=float, default=1.0); p.add_argument("--once", action="store_true", help="1 回だけ見て終わる（確認用）")
     args = ap.parse_args(argv)
@@ -435,6 +590,10 @@ def main(argv=None):
         e = current(env, args.session)
         sys.stdout.write(subagent_summary(e, time.time(), conf(env)["subagent_colors"]) if e else "")
         return 0
+    if args.cmd == "pending":
+        return cmd_pending(env, args.session, args.json, args.clear)
+    if args.cmd == "judge":
+        return cmd_judge(env, args.session)
     if args.cmd == "watch":
         return cmd_watch(env, args.to, max(0.2, args.interval), args.once)
     if args.cmd == "repaint":

@@ -130,7 +130,7 @@ def kitty_conf_path(env):
 
 
 def load_state_config(env, path=None):
-    """claude-state の設定 {"colors", "notice", "base", "done_dwell", "watch_sockets", "left"} を返す。
+    """claude-state の設定 {"colors", "notice", "base", "done_dwell", "watch_sockets", "left", "pending_judge"} を返す。
 
       {"state": {"colors": {"waiting": {"background": "#2e2a22", "name": 208}},
                  "base_background": "#232627",
@@ -168,9 +168,14 @@ def load_state_config(env, path=None):
         raise ValueError(f"{path} の state.watch_sockets は socket（unix:/…）の文字列の一覧: {socks!r}")
     view = data.get("view") if isinstance(data, dict) else None
     left = view.get("left") if isinstance(view, dict) and isinstance(view.get("left"), str) else DEFAULT_VIEW["left"]
+    from pending import merge_pending_judge
+    try:
+        judge = merge_pending_judge(st.get("pending_judge"))
+    except ValueError as e:
+        raise ValueError(f"{path} の {e}")
     return {"colors": merge_colors(st.get("colors")), "notice": merge_notice(st.get("notice")), "base": base or DEFAULT_BASE,
             "done_dwell": float(dwell), "watch_sockets": socks or None, "subagent_colors": merge_subagent_colors(st.get("subagent_colors")),
-            "left": env.get("CLAUDE_VIEW_LEFT") or left}
+            "left": env.get("CLAUDE_VIEW_LEFT") or left, "pending_judge": judge}
 
 
 DEFAULT_ROSTER = {"models": {}, "ignore": [], "generations": 5, "keep_absent_hours": 24, "claude": {}}

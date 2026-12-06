@@ -4004,6 +4004,7 @@ SIDE_TESTS = {
     "records_test": "Records",
     "mode_test": "Mode",
     "reboot_test": "Reboot",
+    "pending_test": "Pending",
 }
 
 

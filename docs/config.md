@@ -72,6 +72,11 @@ Flatpak / Snap の Chrome（`command` に `flatpak run …` を書いたとき�
 | `notice.contains` | `[]` | 他のセッションからのメッセージの本文にこれのどれかがあれば「通知」とみて、色を変えない |
 | `notice.prefix` | `[]` | 本文がこれのどれかで始まれば「通知」 |
 | `subagent_colors.running` | `110` | `claude-state subagents`（ステータス行の `sub: N`）の色。`null` は色なし。前の版の `.ended`（終了済みの色）は、終了済みを出さなくなったので読み捨てる（書いてあっても断らない。値が 0〜255 か null でなければ今までどおり断る） |
+| `pending_judge.enabled` | `false` | 判断待ち（pending）の判定をするか。ターンが終わるたびに外から安いモデルに判断待ちの一覧を決め直させ、一覧があれば待受中の色にする（トークンを使うので既定では無効。[pending.md](pending.md)） |
+| `pending_judge.model` | `"haiku"` | 判定に使うモデル（`claude -p --model`） |
+| `pending_judge.timeout_sec` | `60` | 1 回の判定の上限（1〜600 秒）。超えたら失敗として一覧を保つ |
+| `pending_judge.command` | `null` | 判定器の差し替え（argv のリストか文字列）。標準入力に判定の文、標準出力に `{"pending": [...]}`。`null` は `claude -p --safe-mode` |
+| `pending_judge.prompt_file` | `null` | 判定の指示文のファイル。`null` は `lib/pending_prompt.txt` |
 
 `notice` の既定は空で、他のセッションからのメッセージはどれも普通の依頼と同じに色を変えます。セッション同士で「返事も作業も要らない知らせ」の決まった言い回しを使うなら、それを書きます。日本語で連絡するチームの例（0.4 までの既定）:
 
