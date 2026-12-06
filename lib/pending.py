@@ -23,7 +23,7 @@ from state import PENDING_MAX_CHARS, PENDING_MAX_ITEMS, valid_pending_items
 
 DEFAULT_PENDING_JUDGE = {"enabled": False, "model": "haiku", "timeout_sec": 60, "command": None, "prompt_file": None}
 PROMPT_FILE = Path(__file__).resolve().parent / "pending_prompt.txt"
-# 会話記録の末尾から読む量。ターンの頭（turnOrigin の付いた入力）がこれより前なら、入力は「読めない」として判定する
+# 会話記録の末尾からまず読む量。ターンの頭（turnOrigin の付いた入力）がこれより前なら、MAX_WINDOW まで広げて探す
 TRANSCRIPT_WINDOW = 4 * 1024 * 1024
 MAX_WINDOW = 64 * 1024 * 1024  # 頭が見つからないときに広げる上限（判定は切り離した子なので、たまに大きく読んでよい）
 # 待ち行列に溜まってよい数。溜まりすぎたら古いものを捨てる（判定器が長く落ちていたときに、何十回も呼ばないため。
@@ -284,15 +284,19 @@ def judge_argv(conf, prompt):
 # 利用者の claude がそのまま動くように渡す。ペインの KITTY_*・セッションの CLAUDE_CODE_SESSION_ID・CLAUDECODE などは
 # 渡さない（入れ子の claude として振る舞わせない）
 PASS_ENV = ("HOME", "PATH", "USER", "LOGNAME", "LANG", "LC_", "TZ", "TMPDIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
-            "XDG_CACHE_HOME", "XDG_RUNTIME_DIR", "CLAUDE_CONFIG_DIR", "ANTHROPIC_", "CLAUDE_CODE_OAUTH_TOKEN",
-            "CLAUDE_CODE_USE_BEDROCK",
+            "XDG_CACHE_HOME", "XDG_RUNTIME_DIR", "CLAUDE_CONFIG_DIR", "ANTHROPIC_", "CLAUDE_CODE_USE_BEDROCK",
             "CLAUDE_CODE_USE_VERTEX", "AWS_", "GOOGLE_", "CLOUD_ML_", "VERTEX_", "HTTP_PROXY", "HTTPS_PROXY",
             "NO_PROXY", "http_proxy", "https_proxy", "no_proxy", "NODE_EXTRA_CA_CERTS", "SSL_CERT_")
 
 
+# 名前がちょうど一致するものだけ渡す（CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR のような、切り離した子には無い fd を
+# 指す変数まで渡さないため）
+PASS_ENV_EXACT = ("CLAUDE_CODE_OAUTH_TOKEN",)
+
+
 def judge_env(env, prompt_path, model):
     """判定器に渡す環境: 要るものだけ（PASS_ENV）。"""
-    out = {k: v for k, v in env.items() if isinstance(v, str) and k.startswith(PASS_ENV)}
+    out = {k: v for k, v in env.items() if isinstance(v, str) and (k.startswith(PASS_ENV) or k in PASS_ENV_EXACT)}
     out.setdefault("HOME", str(Path.home()))
     out.setdefault("PATH", os.defpath)
     out.setdefault("LANG", "ja_JP.UTF-8")

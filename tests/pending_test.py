@@ -392,9 +392,11 @@ class Config(unittest.TestCase):
         e = P.judge_env({"HOME": "/h", "PATH": "/p", "KITTY_WINDOW_ID": "4", "CLAUDE_CODE_SESSION_ID": "s",
                          "CLAUDECODE": "1", "CLAUDE_CONFIG_DIR": "/acct2", "ANTHROPIC_API_KEY": "k", "HTTPS_PROXY": "p",
                          "CLAUDE_CODE_USE_BEDROCK": "1", "AWS_REGION": "r", "LANG": "en_US.UTF-8",
-                         "CLAUDE_CODE_OAUTH_TOKEN": "t", "CLAUDE_CODE_ENTRYPOINT": "cli"}, "/pf", "haiku")
+                         "CLAUDE_CODE_OAUTH_TOKEN": "t", "CLAUDE_CODE_ENTRYPOINT": "cli",
+                         "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR": "5"}, "/pf", "haiku")
         self.assertEqual((e["CLAUDE_KITTY_STATE"], e["HOME"], e["TERM"]), ("off", "/h", "dumb"))
         self.assertNotIn("CLAUDE_CODE_ENTRYPOINT", e)  # ほかの CLAUDE_CODE_* は渡さない
+        self.assertNotIn("CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR", e)  # 名前がちょうど一致するものだけ（子に無い fd を指す）
         for k in ("CLAUDE_CONFIG_DIR", "ANTHROPIC_API_KEY", "HTTPS_PROXY", "CLAUDE_CODE_USE_BEDROCK", "AWS_REGION",
                   "CLAUDE_CODE_OAUTH_TOKEN"):
             self.assertIn(k, e)  # 別のアカウント・API 鍵・Bedrock・プロキシの利用者でも判定が動くように
