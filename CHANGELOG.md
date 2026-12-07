@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+### 修正
+
+- `claude-guard`: 背景ジョブ（daemon）に移ったセッションで、`allow_owner` の `same_role` が役割を読めず、自分が起動したゲームへの `--owner` 付きの命令まで止めていた。背景に移ると hook の session_id が新しい ID になり、`KITTY_WINDOW_ID` が無いので claude-state の記録が作られないため。記録に role が無いときだけ、Claude Code の `sessions/<pid>.json` の `jobId` と `parkedJobId` で元の対話セッションを引き、その役割を使う（当たりが 1 つに決まらなければ今までどおり止める。[docs/guard-hook.md](docs/guard-hook.md)）。
+
 ## [0.9.10] - 2026-12-07
 
 ### 追加

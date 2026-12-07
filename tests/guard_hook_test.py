@@ -1427,6 +1427,145 @@ class AllowOwner(Base):
         self.assertIn("deny", r.stdout)
 
 
+class ParkedSession(Base):
+    """背景ジョブ（daemon）に移ったセッション: hook の session_id が新しい ID になり claude-state の記録が無い。
+    Claude Code の sessions/<pid>.json の parkedJobId と jobId で元の対話セッションの役割を引く。"""
+    PARENT = "cf7e6693-d1dd-4c53-a40e-c51ab074cf90"
+    BG = "3294a010-8a2d-43cf-aa17-458961786793"
+    HINT = AllowOwner.HINT
+    write_owner_config = AllowOwner.write_owner_config      # AllowOwner の試験を二重に回さないよう、継がずに借りる
+    launched = AllowOwner.launched
+    role = AllowOwner.role
+
+    def setUp(self):
+        super().setUp()
+        self.rec_dir = self.run_dir / "svcctl"
+        self.rec_dir.mkdir()
+        self.rec = self.rec_dir / "launched.json"
+        self.write_owner_config()
+        self.argv = {4242: ["./fullscreen-app", "--x"]}
+        for p in (mock.patch("proc.argv", side_effect=lambda pid: self.argv.get(pid)),
+                  mock.patch("proc.alive", side_effect=lambda pid: pid in self.argv)):
+            p.start()
+            self.addCleanup(p.stop)
+        self.sess_dir = self.real_home / ".claude" / "sessions"
+        self.sess_dir.mkdir(parents=True)
+        self.launched()
+        self.role(self.PARENT, "probe")
+
+    def sess(self, file_pid, **data):
+        (self.sess_dir / f"{file_pid}.json").write_text(json.dumps(data))
+
+    def interactive(self, pid=1892661, sid=PARENT, parked="3294a010", name="probe"):
+        self.sess(pid, pid=pid, sessionId=sid, kind="interactive", name=name, status="idle", parkedJobId=parked)
+
+    def bg(self, pid=467655, sid=BG, job="3294a010", name="probe"):
+        self.sess(pid, pid=pid, sessionId=sid, kind="bg", name=name, jobId=job, status="busy")
+
+    def test_bg_session_gets_parent_role_and_owner_passes(self):
+        self.interactive()
+        self.bg()
+        self.assertEqual(gh.session_role(self.env, self.BG), "probe")
+        self.assertIsNone(self.bash("svcctl --owner probe quit", session=self.BG))       # allow_owner の端から端
+        self.assertIsNotNone(self.bash("svcctl --owner other quit", session=self.BG))    # 別の名乗りは止める
+        r = self.bash("svcctl quit", session=self.BG)                                     # 名乗り忘れの文も役割で出る
+        self.assertIn(self.HINT, r or "")
+
+    def test_end_to_end_through_decide(self):
+        self.interactive()
+        self.bg()
+        data = self.hook_input("Bash", {"command": "svcctl --owner probe quit"}, session=self.BG)
+        out = gh.decide(json.dumps(data), self.env, probe=fake_probe(process=True))
+        self.assertIsNone(out)
+
+    def test_own_record_wins_without_reading_sessions(self):
+        self.role(self.BG, "ui")
+        self.interactive()
+        self.bg()
+        with mock.patch.object(gh, "parked_session_role", side_effect=AssertionError("sessions を読んだ")):
+            self.assertEqual(gh.session_role(self.env, self.BG), "ui")
+
+    def test_parked_job_mismatch(self):
+        self.interactive(parked="deadbeef")
+        self.bg()
+        self.assertIsNone(gh.session_role(self.env, self.BG))
+        self.assertIsNotNone(self.bash("svcctl --owner probe quit", session=self.BG))
+
+    def test_no_bg_record_does_not_fall_back_to_prefix(self):
+        self.interactive()                                   # parkedJobId は BG の頭と同じだが bg の記録が無い
+        self.assertIsNone(gh.session_role(self.env, self.BG))
+        self.assertIsNotNone(self.bash("svcctl --owner probe quit", session=self.BG))
+
+    def test_parent_state_missing_or_without_role(self):
+        self.interactive()
+        self.bg()
+        (self.run_dir / "claude-state" / f"{self.PARENT}.json").unlink()
+        self.assertIsNone(gh.session_role(self.env, self.BG))
+        self.role(self.PARENT, None)
+        self.assertIsNone(gh.session_role(self.env, self.BG))
+        self.assertIsNotNone(self.bash("svcctl --owner probe quit", session=self.BG))
+
+    def test_broken_empty_and_odd_records(self):
+        self.interactive()
+        self.bg()
+        (self.sess_dir / "1.json").write_text("")                       # 書き直しの瞬間の空のファイル
+        (self.sess_dir / "2.json").write_text("{broken")
+        (self.sess_dir / "3.json").write_text("[1, 2]")
+        self.sess(4, sessionId=None, kind="interactive", parkedJobId=["3294a010"])
+        self.sess(5, sessionId=self.BG, kind="bg", jobId=None)          # jobId の無い bg 記録 → あいまい
+        self.assertIsNone(gh.session_role(self.env, self.BG))
+        (self.sess_dir / "5.json").unlink()
+        self.assertEqual(gh.session_role(self.env, self.BG), "probe")   # 壊れたものは飛ばして引ける
+        # bg の記録自体が壊れていれば None
+        (self.sess_dir / "467655.json").write_text("")
+        self.assertIsNone(gh.session_role(self.env, self.BG))
+        self.assertIsNotNone(self.bash("svcctl --owner probe quit", session=self.BG))
+
+    def test_odd_types_in_matching_records(self):
+        self.sess(1892661, sessionId={"x": 1}, kind="interactive", parkedJobId="3294a010")
+        self.bg()
+        self.assertIsNone(gh.session_role(self.env, self.BG))
+        self.sess(1892661, sessionId="../../etc", kind="interactive", parkedJobId="3294a010")
+        self.assertIsNone(gh.session_role(self.env, self.BG))
+
+    def test_no_sessions_dir(self):
+        import shutil
+        shutil.rmtree(self.sess_dir.parent)
+        self.assertIsNone(gh.session_role(self.env, self.BG))
+        env = {k: v for k, v in self.env.items() if k != "HOME"}         # HOME も無ければ探さない
+        self.assertIsNone(gh.session_role(env, self.BG))
+
+    def test_multiple_matches_are_ambiguous(self):
+        self.interactive()
+        self.interactive(pid=2, sid="other-parent")                     # 同じ parkedJobId の対話が 2 つ
+        self.role("other-parent", "probe")
+        self.bg()
+        self.assertIsNone(gh.session_role(self.env, self.BG))
+        (self.sess_dir / "2.json").unlink()
+        self.bg(pid=3, job="aaaaaaaa")                                   # 同じ sessionId の bg が別の jobId で 2 つ
+        self.assertIsNone(gh.session_role(self.env, self.BG))
+        self.assertIsNotNone(self.bash("svcctl --owner probe quit", session=self.BG))
+
+    def test_name_alone_is_not_evidence(self):
+        self.interactive(parked=None)                                    # name は同じでも parkedJobId が無い
+        self.bg()
+        self.assertIsNone(gh.session_role(self.env, self.BG))
+
+    def test_claude_config_dir(self):
+        alt = Path(self.tmp.name) / "cfgdir" / "sessions"
+        alt.mkdir(parents=True)
+        self.interactive()
+        self.bg()
+        env = dict(self.env, CLAUDE_CONFIG_DIR=str(alt.parent))         # HOME の下は見ない
+        self.assertIsNone(gh.session_role(env, self.BG))
+        self.assertIsNotNone(self.bash("svcctl --owner probe quit", session=self.BG, env=env))
+        for f in self.sess_dir.glob("*.json"):
+            f.rename(alt / f.name)
+        self.assertEqual(gh.session_role(env, self.BG), "probe")
+        self.assertIsNone(self.bash("svcctl --owner probe quit", session=self.BG, env=env))
+        self.assertIsNone(gh.session_role(self.env, self.BG))           # CLAUDE_CONFIG_DIR が無ければ HOME の下
+
+
 class OpenUnlessOwned(Base):
     """allow_owner の open_unless_owned: 占有（記録が生きていて owner が役割）でないゲームでは、だれの命令も止めない。"""
     NOW = 1_800_000_000
