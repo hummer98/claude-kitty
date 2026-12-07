@@ -119,6 +119,8 @@ enabled_layouts splits,stack,tall:bias=60;full_size=2
 map ctrl+shift+m launch --type=background claude-view hot @active-kitty-window-id
 ```
 
+等分割もキーに割り当てられる（例: 既定の next_layout を置き換える `map ctrl+shift+l launch --type=background claude-view equalize`）。
+
 書いたら `kitten @ load-config`（か kitty の再起動）。`claude-view` が kitty から見つからなければ（kitty はログインシェルの PATH から探す）、`/path/to/claude-kitty/bin/claude-view` と絶対パスで書く。
 
 - kitty の tall レイアウトを使う。統括を左の列（`move_window_to_top`）、注目のペインをそのすぐ右（`move_window_backward` を 2 列目に来るまで）に並べ、ほかは右の列に積む。列の幅は 30% / 30% / 右 40%（`bias=60`）。tall は列の幅の偏りを覚えているので、毎回 `resize-window --axis reset` で戻す。幅を resize で寄せると数秒ガクガク動くので寄せない。
