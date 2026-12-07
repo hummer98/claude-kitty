@@ -1378,7 +1378,16 @@ def parked_session_role(env, session):
     - bg の記録が見つからないときは、session_id の頭と parkedJobId の一致では代えない（jobId が ID の頭と同じなのは
       観察 1 件だけで約束ではなく、古い対話の記録に残った parkedJobId に当たる恐れがある。読めないのは書き直しの
       一瞬のことが多く、止める側に倒しても次の命令で通る）。
-    - jobId・対話セッションが 2 つ以上に当たればあいまいなので None。name は根拠にしない。"""
+    - jobId・対話セッションが 2 つ以上に当たればあいまいなので None。name は根拠にしない。
+    どんな例外でも None（止める側）: 外へ出すと bin/claude-guard が通す側に倒れ、hook 全体が素通しになる
+    （極端に深い入れ子の JSON の RecursionError など、OSError・ValueError 以外もありうる）。"""
+    try:
+        return _parked_session_role(env, session)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _parked_session_role(env, session):
     d = _claude_sessions_dir(env)
     if d is None:
         return None

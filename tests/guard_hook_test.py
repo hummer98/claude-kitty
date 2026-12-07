@@ -1565,6 +1565,52 @@ class ParkedSession(Base):
         self.assertIsNone(self.bash("svcctl --owner probe quit", session=self.BG, env=env))
         self.assertIsNone(gh.session_role(self.env, self.BG))           # CLAUDE_CONFIG_DIR が無ければ HOME の下
 
+    def test_any_exception_is_none_and_blocks(self):
+        # OSError・ValueError 以外（深い入れ子の JSON の RecursionError）が外へ出ると hook 全体が素通しになる
+        self.interactive()
+        self.bg()
+        n = 200000
+        (self.sess_dir / "9.json").write_text("[" * n + "]" * n)
+        with self.assertRaises(RecursionError):
+            json.loads((self.sess_dir / "9.json").read_text())         # 前提: json が RecursionError を出す
+        self.assertIsNone(gh.session_role(self.env, self.BG))
+        self.assertIsNotNone(self.bash("svcctl --owner probe quit", session=self.BG))
+        with mock.patch.object(gh, "_parked_session_role", side_effect=MemoryError()):
+            self.assertIsNone(gh.parked_session_role(self.env, self.BG))
+
+    def test_other_role_session_side_by_side(self):
+        # 別の役割の対話セッション（別のジョブを持つ）が並んでいても、正しい側の役割を引く
+        self.interactive()
+        self.bg()
+        other_parent, other_bg = "aaaa1111-0000-0000-0000-000000000000", "bbbb2222-0000-0000-0000-000000000000"
+        self.role(other_parent, "ui")
+        self.interactive(pid=11, sid=other_parent, parked="bbbb2222", name="ui")
+        self.bg(pid=12, sid=other_bg, job="bbbb2222", name="ui")
+        self.assertEqual(gh.session_role(self.env, self.BG), "probe")
+        self.assertEqual(gh.session_role(self.env, other_bg), "ui")
+        self.assertIsNone(self.bash("svcctl --owner probe quit", session=self.BG))
+        self.assertIsNotNone(self.bash("svcctl --owner ui quit", session=self.BG))      # 別の役割の名乗りは止める
+        self.assertIsNotNone(self.bash("svcctl --owner probe quit", session=other_bg))  # ui の背景ジョブは probe でない
+
+    def test_non_interactive_record_is_not_parent(self):
+        self.bg()
+        self.sess(20, sessionId=self.PARENT, kind="bg", jobId="cccccccc", parkedJobId="3294a010")
+        self.assertIsNone(gh.session_role(self.env, self.BG))
+        self.sess(20, sessionId=self.PARENT, parkedJobId="3294a010")     # kind が無い記録も数えない
+        self.assertIsNone(gh.session_role(self.env, self.BG))
+        self.assertIsNotNone(self.bash("svcctl --owner probe quit", session=self.BG))
+
+    def test_block_log_records_parent_role(self):
+        self.interactive()
+        self.bg()
+        state = Path(self.tmp.name) / "state"
+        env = dict(self.env, XDG_STATE_HOME=str(state))
+        data = self.hook_input("Bash", {"command": "svcctl --owner other quit"}, session=self.BG)
+        self.assertIsNotNone(gh.decide(json.dumps(data), env, probe=fake_probe(process=True)))
+        lines = (state / "claude-kitty" / "guard" / "blocks.jsonl").read_text().splitlines()
+        rec = json.loads(lines[-1])
+        self.assertEqual((rec["ev"], rec["role"], rec["sid"]), ("guard-block", "probe", self.BG))
+
 
 class OpenUnlessOwned(Base):
     """allow_owner の open_unless_owned: 占有（記録が生きていて owner が役割）でないゲームでは、だれの命令も止めない。"""
