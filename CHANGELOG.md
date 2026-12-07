@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+## [0.9.10] - 2026-12-07
+
 ### 追加
 
 - `claude-waits add … --when-cmd CMD --repeat`: 繰り返しの待ち。CMD が「0 以外 → 0」に変わるたびに知らせ、done にせず台帳に残す。使用量の 5 時間の枠は 1 日に何度も当たり、上限に当たっている間はどのセッションも登録し直せないので、「一度知らせて人が登録し直す」では回らなかったため。登録して最初に調べた結果は基準にするだけで知らせない。前に見た結果は記録の `last_ok` に持つので、常駐を起動し直しても二重に知らせない（add し直しで基準を取り直す）。時間切れ・起動の失敗は前の結果のままとする。`--expires never` が使える。`--gh-pr`・`--at`・`--cloud` とは組めない。`list` に「繰り返し」・前回の結果・知らせた回数、`--json` に `repeat`。docs/statusline.md に 5 時間の枠の「超えたら／戻ったら」の組の例（[docs/waits.md](docs/waits.md#繰り返しの待ち--repeat)）。
@@ -572,7 +574,8 @@
 - 設定ファイル `~/.config/claude-kitty/config.json`（`view.left`・`view.restore`・`view.guard`）。
 - テスト `python3 tests/run.py`（標準ライブラリだけ。kitty や Chrome は偽物）。
 
-[Unreleased]: https://github.com/hummer98/claude-kitty/compare/v0.9.9...HEAD
+[Unreleased]: https://github.com/hummer98/claude-kitty/compare/v0.9.10...HEAD
+[0.9.10]: https://github.com/hummer98/claude-kitty/compare/v0.9.9...v0.9.10
 [0.9.9]: https://github.com/hummer98/claude-kitty/compare/v0.9.8...v0.9.9
 [0.9.8]: https://github.com/hummer98/claude-kitty/compare/v0.9.7...v0.9.8
 [0.9.7]: https://github.com/hummer98/claude-kitty/compare/v0.9.6...v0.9.7
