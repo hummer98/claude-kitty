@@ -828,6 +828,315 @@ class Prompt(Base):
         self.assertIn("prompt=まとめる", body)
 
 
+class Repeat(Base):
+    """--when-cmd --repeat: 失敗 → 成功の変わり目ごとに知らせ、台帳に残す。"""
+    def setUp(self):
+        super().setUp()
+        self.flag = self.d / "flag"
+
+    def add_r(self, key="k1", **kw):
+        kw.setdefault("when_cmd", f"test -e {self.flag}")
+        kw.setdefault("every", "1m")
+        kw.setdefault("expires", "never")
+        return self.add(key, repeat=True, **kw)
+
+    def flip(self, on):
+        if on:
+            self.flag.write_text("")
+        else:
+            self.flag.unlink(missing_ok=True)
+
+    def test_fires_only_on_change_and_stays(self):
+        now = time.time()
+        self.add_r()
+        self.check(now)  # 最初は基準だけ（失敗）
+        rec = W.get_record(self.env, "k1")
+        self.assertEqual((rec["status"], rec["last_ok"], rec["fired"]), ("active", False, 0))
+        self.assertIn("基準", rec["last_result"])
+        self.assertEqual(self.inbox("dev-a"), [])
+        self.flip(True)
+        self.check(now + 61)
+        rec = W.get_record(self.env, "k1")
+        self.assertEqual((rec["status"], rec["last_ok"], rec["fired"]), ("active", True, 1))
+        items = self.inbox("dev-a")
+        self.assertEqual(len(items), 1)
+        body = items[0]["body"]
+        self.assertTrue(body.startswith("待ち k1 が成立: "), body[:40])
+        self.assertIn("繰り返しの待ち", body)
+        self.assertIn("claude-waits rm k1", body)
+        self.assertNotIn("一度きり", body)
+        # 成立のまま続いても 1 回だけ
+        self.check(now + 122)
+        self.check(now + 183)
+        self.assertEqual(len(self.inbox("dev-a")), 1)
+        # 成立 → 不成立 → 成立で 2 回目
+        self.flip(False)
+        self.check(now + 244)
+        self.assertEqual(W.get_record(self.env, "k1")["last_ok"], False)
+        self.assertEqual(len(self.inbox("dev-a")), 1)
+        self.flip(True)
+        self.check(now + 305)
+        self.assertEqual(len(self.inbox("dev-a")), 2)
+        self.assertEqual(W.get_record(self.env, "k1")["fired"], 2)
+        self.assertEqual(W.get_record(self.env, "k1")["status"], "active")
+
+    def test_satisfied_from_start_is_not_notified(self):
+        now = time.time()
+        self.flip(True)
+        self.add_r()
+        self.check(now)
+        self.check(now + 61)
+        rec = W.get_record(self.env, "k1")
+        self.assertEqual((rec["status"], rec["last_ok"], rec["fired"]), ("active", True, 0))
+        self.assertEqual(self.inbox("dev-a"), [])
+
+    def test_restart_does_not_notify_twice(self):
+        # 常駐の起動し直し = 手元の状態は消え、前の結果は台帳のファイルにだけある。check は毎回台帳を読むので、
+        # 台帳のファイルを書き直さずに続けて調べ、二重に知らせず、次の変わり目は知らせることを見る
+        now = time.time()
+        self.add_r()
+        self.check(now)
+        self.flip(True)
+        self.check(now + 61)
+        self.assertEqual(len(self.inbox("dev-a")), 1)
+        self.assertIs(json.loads(W.record_path(self.env, "k1").read_text())["last_ok"], True)
+        W._REPORTED_BAD.clear()
+        W._RUNNERS.clear()
+        self.check(now + 122)
+        self.check(now + 183)
+        self.assertEqual(len(self.inbox("dev-a")), 1)
+        self.flip(False)
+        self.check(now + 244)
+        self.assertIs(json.loads(W.record_path(self.env, "k1").read_text())["last_ok"], False)
+        self.flip(True)
+        self.check(now + 305)
+        self.assertEqual(len(self.inbox("dev-a")), 2)
+
+    def test_readd_takes_baseline_again(self):
+        now = time.time()
+        self.add_r()
+        self.check(now)  # 基準: 失敗
+        self.flip(True)
+        self.add_r()     # add し直し: 基準を取り直す（成功のまま見ても知らせない）
+        self.assertNotIn("last_ok", W.get_record(self.env, "k1"))
+        self.check(now + 61)
+        self.assertEqual(self.inbox("dev-a"), [])
+        self.assertEqual(W.get_record(self.env, "k1")["last_ok"], True)
+
+    def test_timeout_keeps_previous_result(self):
+        # 失敗 → 時間切れ → 成功 は知らせる。成功 → 時間切れ → 成功 は知らせない（時間切れを「失敗」と見ない）
+        self.config(waits={"cmd_timeout_seconds": 1})
+        slow = self.d / "slow"
+        now = time.time()
+        self.add_r(when_cmd=f"if test -e {slow}; then sleep 5; fi; test -e {self.flag}")
+        self.check(now)
+        self.flip(True)
+        self.check(now + 61)
+        self.assertEqual(len(self.inbox("dev-a")), 1)
+        slow.write_text("")
+        self.check(now + 122)
+        rec = W.get_record(self.env, "k1")
+        self.assertIn("時間切れ", rec["last_result"])
+        self.assertEqual(rec["last_ok"], True)
+        slow.unlink()
+        self.check(now + 183)
+        self.assertEqual(len(self.inbox("dev-a")), 1)
+
+    def test_fail_timeout_success_notifies_once(self):
+        self.config(waits={"cmd_timeout_seconds": 1})
+        slow = self.d / "slow"
+        now = time.time()
+        self.add_r(when_cmd=f"if test -e {slow}; then sleep 5; fi; test -e {self.flag}")
+        self.check(now)  # 基準: 失敗
+        slow.write_text("")
+        self.check(now + 61)  # 時間切れ: 前の結果（失敗）のまま
+        self.assertEqual(W.get_record(self.env, "k1")["last_ok"], False)
+        slow.unlink()
+        self.flip(True)
+        self.check(now + 122)
+        self.assertEqual(len(self.inbox("dev-a")), 1)
+
+    def test_launch_failure_keeps_previous_result(self):
+        now = time.time()
+        self.add_r()
+        self.check(now)
+        self.flip(True)
+
+        def broken(*a, **kw):
+            raise OSError("起動できない（テスト）")
+        W.check(self.env, now=now + 61, run=broken, alive=self.alive, log=self.logs.append)
+        rec = W.get_record(self.env, "k1")
+        self.assertEqual(rec["last_ok"], False)
+        self.assertIn("起動できない", rec["last_result"])
+        self.assertEqual(self.inbox("dev-a"), [])
+        self.check(now + 122)
+        self.assertEqual(len(self.inbox("dev-a")), 1)
+
+    def test_timeout_as_first_result_is_not_baseline(self):
+        self.config(waits={"cmd_timeout_seconds": 1})
+        now = time.time()
+        self.add_r(when_cmd="sleep 5")
+        self.check(now)
+        self.assertNotIn("last_ok", W.get_record(self.env, "k1"))
+
+    def test_rejects_other_conditions_and_allows_never(self):
+        with self.assertRaises(W.Usage):
+            self.add("g", gh_pr="o/r#1", repeat=True, expires="never")
+        with self.assertRaises(W.Usage):
+            self.add("a", at="09:00", repeat=True)
+        with self.assertRaises(W.Usage):
+            self.add("c", cloud="trig_1", repeat=True)
+        with self.assertRaises(W.Usage) as cm:
+            self.add("n", when_cmd="true", expires="never")  # --repeat なしは今までどおり never 不可
+        self.assertIn("--repeat", str(cm.exception))
+        rec, _ = self.add_r()
+        self.assertIsNone(rec["expires"])
+        self.assertTrue(rec["cond"]["repeat"])
+        rec, _ = self.add_r("k2", expires="2d")
+        self.assertIsNotNone(rec["expires"])
+
+    def test_expired_repeat_says_finished(self):
+        now = time.time()
+        self.add_r(expires="1h")
+        self.check(now + 7200)
+        rec = W.get_record(self.env, "k1")
+        self.assertEqual(rec["status"], "expired")
+        body = self.inbox("main")[0]["body"]
+        self.assertTrue(body.startswith("待ち k1 の期限切れ: 役割 dev-a の定例"), body[:60])
+        self.assertNotIn("成立しないまま", body)
+        self.assertIn("期限", body)
+
+    def test_old_record_without_new_fields_is_read(self):
+        now = time.time()
+        rec, _ = self.add(when_cmd="false")
+        p = W.record_path(self.env, "k1")
+        data = json.loads(p.read_text())
+        data["cond"].pop("repeat", None)
+        data.pop("last_ok", None)
+        p.write_text(json.dumps(data))
+        self.assertIsNotNone(W.get_record(self.env, "k1"))
+        self.assertFalse(W.is_repeat(W.get_record(self.env, "k1")))
+        self.check(now)
+        self.assertEqual(W.get_record(self.env, "k1")["status"], "active")
+        # 新しい欄の型が違う記録は読めないとする
+        data["last_ok"] = "yes"
+        p.write_text(json.dumps(data))
+        self.assertIsNone(W.get_record(self.env, "k1"))
+
+    def test_without_repeat_unchanged(self):
+        now = time.time()
+        self.add(when_cmd="true")
+        rec = W.get_record(self.env, "k1")
+        self.assertNotIn("repeat", rec["cond"])
+        self.check(now)
+        rec = W.get_record(self.env, "k1")
+        self.assertEqual(rec["status"], "done")
+        self.assertNotIn("last_ok", rec)
+        self.assertIn("一度きりの待ちなので done にした", self.inbox("dev-a")[0]["body"])
+
+    def test_prompt_file_with_repeat(self):
+        claude = self.bin / "claude"
+        claude.write_text(FAKE_CLAUDE.format(py=sys.executable))
+        claude.chmod(0o755)
+        self.config(waits={"claude": [str(claude), "-p"]})
+        pf = self.d / "p.txt"
+        pf.write_text("見て")
+        now = time.time()
+        self.add_r(prompt_file=str(pf))
+        self.check(now)
+        self.flip(True)
+        self.check(now + 61)
+        rec = W.get_record(self.env, "k1")
+        self.assertEqual(rec["status"], "active")
+        self.assertTrue(rec.get("running"))
+        end = time.monotonic() + 20
+        while time.monotonic() < end:
+            try:
+                if json.loads(Path(rec["running"]["state"]).read_text()).get("done"):
+                    break
+            except (OSError, ValueError):
+                pass
+            time.sleep(0.05)
+        self.check(now + 62)
+        items = self.inbox("dev-a")
+        self.assertEqual(len(items), 1)
+        self.assertIn("claude -p で実行した", items[0]["body"])
+        self.assertIn("繰り返しの待ち", items[0]["body"])
+        self.assertEqual(W.get_record(self.env, "k1")["status"], "active")
+
+    def test_list_and_hook_show_repeat(self):
+        self.add_r()
+        rec = W.get_record(self.env, "k1")
+        self.assertIn("繰り返し", W.cond_text(rec))
+        self.assertIn("繰り返し", W.short_line(rec))
+        self.assertTrue(W.public(rec)["repeat"])
+        self.assertIn("期限なし", W.short_line(rec))
+        r = subprocess.run([sys.executable, str(BIN), "list", "--all"], env=self.env, capture_output=True, text=True,
+                           timeout=30)
+        self.assertIn("繰り返し", r.stdout)
+        self.assertIn("前回 未調査", r.stdout)
+        r = subprocess.run([sys.executable, str(BIN), "list", "--all", "--json"], env=self.env, capture_output=True,
+                           text=True, timeout=30)
+        self.assertTrue(json.loads(r.stdout)["waits"][0]["repeat"])
+
+    def test_cli_repeat_and_never(self):
+        r = subprocess.run([sys.executable, str(BIN), "add", "u", "--role", "dev-a", "--why", "w", "--then", "t",
+                            "--repeat", "--expires", "never", "--when-cmd", "! true"], env=self.env,
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("繰り返し", r.stdout)
+        r = subprocess.run([sys.executable, str(BIN), "add", "g", "--role", "dev-a", "--why", "w", "--then", "t",
+                            "--repeat", "--expires", "never", "--at", "09:00"], env=self.env,
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("--repeat", r.stderr)
+
+    def test_shell_negation_works(self):
+        # --when-cmd は /bin/sh -c を通すので、`!` で結果を逆にできる
+        now = time.time()
+        self.add_r(when_cmd=f"! test -e {self.flag}")
+        self.flip(True)
+        self.check(now)   # 基準: 失敗（flag がある）
+        self.flip(False)
+        self.check(now + 61)
+        self.assertEqual(len(self.inbox("dev-a")), 1)
+
+    def test_usage_five_hour_pair_with_stalled_file(self):
+        """5 時間の枠の組（docs/statusline.md）: 超えたら知らせる・戻ったら知らせる。上限で止まって usage.json を
+        誰も書き直さなくても、戻る時刻を過ぎれば「戻った」が成立する（前の窓の値は未満と判定されるため）。"""
+        sl = ROOT / "bin" / "claude-statusline"
+        f = self.d / "usage.json"
+        f.write_text(json.dumps({"five_hour": 50, "five_hour_resets_at": time.time() + 3600}))
+        over = f"{sys.executable} {sl} usage --over 90 --window five_hour --file {f}"
+        now = time.time()
+        self.add_r("usage-5h", when_cmd=over, role="dev-a")
+        self.add_r("usage-5h-back", when_cmd=f"! {over}", role="dev-a")
+        self.check(now)  # 基準: 超えていない / 戻っている（成立だが最初なので知らせない）
+        self.assertEqual(self.inbox("dev-a"), [])
+        reset = time.time() + 6  # 間の 2 回の check（statusline を 4 回起動）が終わるまでに過ぎない余裕
+        f.write_text(json.dumps({"five_hour": 96, "five_hour_resets_at": reset}))
+        self.check(now + 61)
+        items = self.inbox("dev-a")
+        self.assertEqual([i["body"].split("\n")[0][:16] for i in items], ["待ち usage-5h が成立: "[:16]])
+        self.assertIn("five_hour 96% ≥ 90%", items[0]["body"])
+        # 上限で止まった: usage.json はもう書き直されない。戻る時刻を過ぎるまで「戻った」は成立しない
+        self.check(now + 122)
+        self.assertEqual(len(self.inbox("dev-a")), 1)
+        while time.time() <= reset + 0.2:
+            time.sleep(0.2)
+        self.check(now + 183)
+        items = self.inbox("dev-a")
+        self.assertEqual(len(items), 2)
+        self.assertTrue(items[1]["body"].startswith("待ち usage-5h-back が成立: "), items[1]["body"][:40])
+        self.assertEqual(json.loads(f.read_text())["five_hour"], 96)  # ファイルは止まったまま
+        # 次の窓でまた超えたら、もう一度「超えた」を知らせる
+        f.write_text(json.dumps({"five_hour": 97, "five_hour_resets_at": time.time() + 3600}))
+        self.check(now + 244)
+        items = self.inbox("dev-a")
+        self.assertEqual(len(items), 3)
+        self.assertTrue(items[2]["body"].startswith("待ち usage-5h が成立: "))
+
+
 class Hook(Base):
     def setUp(self):
         super().setUp()

@@ -12,7 +12,8 @@
 
 1 件の記録（キー 1 つ = ファイル 1 つ。add は同じキーを上書きして冪等）:
   key, role（持ち主の役割。セッション id ではない: /clear・restore で id が変わっても続く）, why, then,
-  kind = cmd | gh_pr | at | cloud と cond（条件）, action（deliver か prompt）, expires（エポック秒か None = never）,
+  kind = cmd | gh_pr | at | cloud と cond（条件。cmd の cond.repeat = true は繰り返しの待ち）, action（deliver か prompt）,
+  expires（エポック秒か None = never）, last_ok（繰り返しの待ちが前に見た結果。true・false か無し = まだ見ていない）,
   status = active | done | expired, rev（add のたびに変わる。調べている間に登録し直された結果を捨てる印）,
   outbox（まだ届けられていない知らせ。届いたら id で消す。届かなければ間を伸ばして届け直す）,
   running（--prompt-file の claude -p を切り離して動かしている間の pid・開始時刻・状態のファイル）, 調べた・発火した時刻と結果。
@@ -311,6 +312,8 @@ def valid_record(rec, stem):
         return False
     if "fired" in rec and not _int(rec["fired"]):
         return False
+    if rec.get("last_ok") is not None and not isinstance(rec["last_ok"], bool):
+        return False
     for k in ("last_check", "last_fired", "t_done", "t"):
         if rec.get(k) is not None and not _num(rec[k]):
             return False
@@ -325,7 +328,7 @@ def valid_record(rec, stem):
     c, k = rec["cond"], rec["kind"]
     if k == "cmd":
         return (isinstance(c.get("cmd"), str) and _num(c.get("every", DEFAULT_EVERY))
-                and isinstance(c.get("cwd"), (str, type(None))))
+                and isinstance(c.get("cwd"), (str, type(None))) and isinstance(c.get("repeat", False), bool))
     if k == "gh_pr":
         return (isinstance(c.get("repo"), str) and _int(c.get("number")) and _num(c.get("every", DEFAULT_EVERY))
                 and isinstance(c.get("base", {}), dict))
@@ -421,8 +424,9 @@ def build_record(env, key, now, role, why, then, kind, cond, expires_text, promp
     if len(then) > THEN_MAX:
         raise Usage(f"--then は {THEN_MAX} 字まで（長い手順はファイルに書いて、そのパスを書く）")
     expires = parse_expires(expires_text, now)
-    if kind in EVENT_KINDS and expires is None:
-        raise Usage("出来事の待ち（--when-cmd・--gh-pr）は期限が要る（--expires 2d など。never は使えない）")
+    if kind in EVENT_KINDS and expires is None and not cond.get("repeat"):
+        # 一度きりの待ちは、成立しないまま台帳に残り続けないよう期限を要る。繰り返しの待ちは --at と同じく never 可
+        raise Usage("出来事の待ち（--when-cmd・--gh-pr）は期限が要る（--expires 2d など。never は --repeat のときだけ）")
     action = {"kind": "deliver"}
     if prompt_file:
         if kind == "cloud":
@@ -497,7 +501,7 @@ def gh_counts(env, repo, number, conf=None, run=run_group):
 
 
 def add(env, key, now=None, role=None, why=None, then=None, when_cmd=None, every=None, gh_pr=None, at=None,
-        days=None, cloud=None, desc=None, expires=None, prompt_file=None, cwd=None, run=run_group):
+        days=None, cloud=None, desc=None, expires=None, prompt_file=None, cwd=None, repeat=False, run=run_group):
     """登録する（同じキーは上書き）。(記録, 上書きしたか)。誤りは Usage、gh の失敗は OSError。"""
     from config import load_waits_config
     now = time.time() if now is None else now
@@ -514,6 +518,8 @@ def add(env, key, now=None, role=None, why=None, then=None, when_cmd=None, every
         raise Usage("--every は --when-cmd・--gh-pr と一緒に")
     if desc and not cloud:
         raise Usage("--desc は --cloud と一緒に")
+    if repeat and not when_cmd:
+        raise Usage("--repeat は --when-cmd と一緒に（--gh-pr・--at・--cloud には付けられない）")
     role = role or own_role(env)
     if not role:
         raise Usage("役割が分からない（kitty の外・claude-state の記録が無い）。--role で持ち主の役割を書く")
@@ -523,6 +529,8 @@ def add(env, key, now=None, role=None, why=None, then=None, when_cmd=None, every
     base_cwd = str(Path(cwd).expanduser()) if cwd else os.getcwd()
     if when_cmd:
         kind, cond = "cmd", {"cmd": when_cmd, "every": ev, "cwd": base_cwd}
+        if repeat:
+            cond["repeat"] = True  # 記録は last_ok を持たずに始まる（最初に調べた結果は基準にするだけ）
     elif gh_pr:
         repo, number = parse_pr(gh_pr)
         kind, cond = "gh_pr", {"repo": repo, "number": number, "every": ev}
@@ -595,8 +603,15 @@ def remove(env, key):
 
 # ---- 説明の文 -----------------------------------------------------------------------------
 
+def is_repeat(rec):
+    return rec.get("kind") == "cmd" and (rec.get("cond") or {}).get("repeat") is True
+
+
 def cond_text(rec):
     c, k = rec["cond"], rec["kind"]
+    if is_repeat(rec):
+        return (f"コマンド `{one_line(c.get('cmd', ''), 80)}` が失敗から成功に変わるたびに"
+                f"（{int(c.get('every', DEFAULT_EVERY))} 秒ごと、繰り返し）")
     if k == "cmd":
         return f"コマンド `{one_line(c.get('cmd', ''), 80)}` が成功したら（{int(c.get('every', DEFAULT_EVERY))} 秒ごと）"
     if k == "gh_pr":
@@ -631,10 +646,10 @@ def fire_body(rec, what, extra=None, tail=None):
 
 
 def expired_body(rec):
-    if rec["kind"] in EVENT_KINDS:
+    if rec["kind"] in EVENT_KINDS and not is_repeat(rec):
         what = (f"待ち {rec['key']} の期限切れ: 役割 {rec['role']} の条件（{cond_text(rec)}）が、"
                 f"成立しないまま期限（{when_ja(rec['expires'])}）を過ぎた。")
-    else:  # 時刻・クラウドは繰り返しなので「成立しない」ではない
+    else:  # 時刻・クラウド・繰り返しの待ちは「成立しない」ではない
         what = (f"待ち {rec['key']} の期限切れ: 役割 {rec['role']} の定例（{cond_text(rec)}）は、"
                 f"期限（{when_ja(rec['expires'])}）が来たので終えた。")
     return "\n".join([
@@ -691,16 +706,23 @@ def child_env(env):
             if not (k.startswith("CLAUDE_CODE_") or k == "CLAUDECODE" or k.startswith("KITTY_"))}
 
 
-def run_cmd(env, cmd, cwd, timeout, run=run_group):
-    """(成立したか, stdout, 説明)。終了コード 0 で成立。時間切れ・起動の失敗は成立しない。"""
+def run_cmd3(env, cmd, cwd, timeout, run=run_group):
+    """(成立したか, stdout, 説明)。終了コード 0 で True、0 以外で False、時間切れ・起動の失敗は None（分からない）。
+    繰り返しの待ちは None を「前の結果のまま」と扱う（1 回の時間切れを挟んだだけで「失敗 → 成功」と誤って知らせない）。"""
     try:
         r = run(["/bin/sh", "-c", cmd], cwd=cwd if cwd and os.path.isdir(cwd) else None, timeout=timeout,
                 env=child_env(env))
     except subprocess.TimeoutExpired:
-        return False, "", f"{timeout:g} 秒で終わらない（時間切れ）"
+        return None, "", f"{timeout:g} 秒で終わらない（時間切れ）"
     except OSError as e:
-        return False, "", f"起動できない: {e}"
+        return None, "", f"起動できない: {e}"
     return r.returncode == 0, r.stdout or "", f"終了コード {r.returncode}"
+
+
+def run_cmd(env, cmd, cwd, timeout, run=run_group):
+    """(成立したか, stdout, 説明)。終了コード 0 で成立。時間切れ・起動の失敗は成立しない。"""
+    ok, out, how = run_cmd3(env, cmd, cwd, timeout, run=run)
+    return bool(ok), out, how
 
 
 # ---- claude -p を切り離して動かす ----------------------------------------------------------------
@@ -1010,6 +1032,9 @@ def check_one(env, conf, rec, now, run=run_group, log=None):
     last = rec.get("last_check")
     if _num(last) and now - last < every:
         return
+    if is_repeat(rec):
+        check_repeat(env, conf, rec, now, run=run, log=log)
+        return
     ok, what, extra, how, _ = evaluate(env, conf, rec, now, run=run)
     if not ok:
         _commit(env, key, rev, lambda r: r.update(last_check=now, last_result=clean(how, 300)))
@@ -1026,6 +1051,39 @@ def check_one(env, conf, rec, now, run=run_group, log=None):
     if _commit(env, key, rev, fire, active=True):
         if log:
             log(f"{key}: 成立（{what}）")
+        if prompt:
+            fire_action(env, conf, key, what, extra, tail, "成立", now, log=log)
+
+
+def check_repeat(env, conf, rec, now, run=run_group, log=None):
+    """繰り返しの待ち（--when-cmd --repeat）: 前に見た結果（last_ok）が False で、今が成功なら知らせる。done にはしない。
+    last_ok が無い（登録して最初・add し直した）なら、今の結果を基準にするだけで知らせない（最初から成立していても）。
+    last_ok は台帳に書くので、常駐を起動し直しても同じ変わり目を二重に知らせない。時間切れ・起動の失敗は last_ok を変えない。"""
+    key, rev, c = rec["key"], rec["rev"], rec["cond"]
+    ok, out, how = run_cmd3(env, c["cmd"], c.get("cwd"), conf["cmd_timeout_seconds"], run=run)
+    how = clean(how, 300)
+    prev = rec.get("last_ok")
+    if ok is None or prev is None or not ok or prev is True:
+        def seen(r):
+            r.update(last_check=now, last_result=how if ok is None or prev is not None else f"{how}（基準）")
+            if ok is not None:
+                r["last_ok"] = ok
+        _commit(env, key, rev, seen, active=True)
+        return
+    prompt = rec["action"].get("kind") == "prompt"
+    what = f"コマンド `{one_line(c['cmd'], 120)}` が成功した（終了コード 0）"
+    extra = [f"出力の先頭: {clean(out.strip(), conf['body_max'])}"] if out.strip() else []
+    tail = f"繰り返しの待ち（次は一度失敗してから成功したら、また知らせる。消すなら claude-waits rm {key}）"
+
+    def fire(r):
+        r.update(last_ok=True, last_check=now, last_fired=now, fired=int(r.get("fired") or 0) + 1, last_result="成立")
+        if prompt:
+            r["running"] = {"pending": True, "started": now, "what": what, "extra": list(extra), "tail": tail, "label": "成立"}
+        else:
+            _add_outbox(r, r["role"], fire_body(r, what, extra, tail), now, "成立")
+    if _commit(env, key, rev, fire, active=True):
+        if log:
+            log(f"{key}: 成立（繰り返し。{what}）")
         if prompt:
             fire_action(env, conf, key, what, extra, tail, "成立", now, log=log)
 
@@ -1135,6 +1193,7 @@ def public(rec):
     """--json に出す形（outbox の本文は長いので数だけ）。"""
     out = {k: v for k, v in rec.items() if k != "outbox"}
     out["undelivered"] = len(rec.get("outbox") or [])
+    out["repeat"] = is_repeat(rec)  # 繰り返しの待ちか（cond.repeat を読まなくても分かるように）
     return out
 
 

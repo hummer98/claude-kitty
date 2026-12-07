@@ -4,6 +4,7 @@
   claude-waits add KEY --why TEXT --then TEXT [--role R] 条件 --expires 2d|ISO|never [--prompt-file F] [--cwd D]
       条件（どれか 1 つ）:
         --when-cmd CMD [--every 5m]     出来事: CMD が終了コード 0 で成立（stdout の先頭を添える）
+          [--repeat]                    繰り返し: 0 以外 → 0 に変わるたびに知らせ、done にしない（最初の結果は基準だけ。--expires never 可）
         --gh-pr URL|owner/repo#N [--every 5m]  出来事: PR のレビュー・コメント・行へのコメントが登録時より増えたら
         --at HH:MM [--days daily|mon-fri|mon,wed]  時刻: 繰り返し（止まっていた間の分は 1 回だけ後追い）
         --cloud ROUTINE_ID [--desc TEXT]  /schedule（クラウド）に回したもののポインタ（常駐は何もしない）
@@ -57,6 +58,8 @@ def fmt_row(r):
     extra = []
     if r.get("kind") == "at" and r["status"] == "active" and isinstance(r.get("next_at"), (int, float)):
         extra.append(f"次 {W.when_ja(r['next_at'])}")
+    if W.is_repeat(r) and r["status"] == "active":
+        extra.append({True: "前回 成功", False: "前回 失敗"}.get(r.get("last_ok"), "前回 未調査") + f"・知らせ {int(r.get('fired') or 0)} 回")
     if r.get("outbox"):
         extra.append(f"届け残り {len(r['outbox'])}")
     if r.get("last_error"):
@@ -106,12 +109,14 @@ def main(argv=None):
     a.add_argument("--then", help="届いたら何をするか・終わったら何を消すか（届く本文はこれだけで分かるように）")
     a.add_argument("--when-cmd", help="出来事: このコマンドが終了コード 0 で成立")
     a.add_argument("--gh-pr", help="出来事: PR の URL か owner/repo#N。レビュー・コメントが増えたら成立")
+    a.add_argument("--repeat", action="store_true",
+                   help="--when-cmd を繰り返しの待ちにする: 失敗 → 成功に変わるたびに知らせ、台帳に残す（最初に調べた結果は基準にするだけ）")
     a.add_argument("--every", help="出来事を調べる間隔（既定 5m。30s 以上）")
     a.add_argument("--at", help="時刻: HH:MM（手元の時刻）")
     a.add_argument("--days", help="--at の曜日: daily（既定）・mon-fri・mon,wed・sat-sun")
     a.add_argument("--cloud", help="/schedule に回したルーティンの ID（台帳にはポインタとして残すだけ）")
     a.add_argument("--desc", help="--cloud の説明")
-    a.add_argument("--expires", help="期限: 2d・12h・ISO の日時・never（出来事は never 不可）")
+    a.add_argument("--expires", help="期限: 2d・12h・ISO の日時・never（出来事は --repeat のときだけ never 可）")
     a.add_argument("--prompt-file", help="届ける代わりに、このファイルを claude -p で実行して結果を届ける")
     a.add_argument("--cwd", help="--when-cmd・--prompt-file を動かすフォルダ（既定は今のフォルダ・プロンプトのフォルダ）")
     ls = sub.add_parser("list", help="一覧")
@@ -130,7 +135,7 @@ def main(argv=None):
         if o.cmd == "add":
             rec, replaced = W.add(env, o.key, role=o.role, why=o.why, then=o.then, when_cmd=o.when_cmd, every=o.every,
                                   gh_pr=o.gh_pr, at=o.at, days=o.days, cloud=o.cloud, desc=o.desc, expires=o.expires,
-                                  prompt_file=o.prompt_file, cwd=o.cwd)
+                                  prompt_file=o.prompt_file, cwd=o.cwd, repeat=o.repeat)
             print(f"{'上書きした' if replaced else '登録した'}: {rec['key']}（役割 {rec['role']}。{W.cond_text(rec)}、"
                   f"{W.expires_text(rec)}）")
             return 0

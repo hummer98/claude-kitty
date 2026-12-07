@@ -79,7 +79,25 @@ claude-waits add usage-96 --role main --why "7 日の使用量が 96% に達し�
   --when-cmd "claude-statusline usage --over" --every 2m --expires 8d
 ```
 
+5 時間の枠は 1 日に何度も当たるので、一度きりの待ち（知らせたら done、枠が戻ったら人が登録し直す）では回りません（上限に当たっている間は、どのセッションも登録し直せない）。`--repeat`（[waits.md](waits.md#繰り返しの待ち--repeat)）で、「超えたら知らせる」と「戻ったら知らせる」を組にして台帳に置きます。どちらも、条件が「成立しない → 成立」に変わるたびに知らせ、台帳に残ります（登録して最初に調べた結果は基準にするだけで、知らせない）。
+
+```sh
+# 超えたら知らせる
+claude-waits add usage-5h --role main --repeat --expires never --every 2m \
+  --why "5 時間の使用量が 90% に達したら作業を止める" --then "重い作業を止め、戻る時刻まで待つ（usage-5h-back が知らせる）" \
+  --when-cmd "claude-statusline usage --over 90 --window five_hour"
+# 枠が戻ったら知らせる（`--when-cmd` は /bin/sh -c を通すので `!` で逆にできる）
+claude-waits add usage-5h-back --role main --repeat --expires never --every 2m \
+  --why "5 時間の枠が戻ったら作業を再開する" --then "止めていた作業を再開する" \
+  --when-cmd "! claude-statusline usage --over 90 --window five_hour"
+```
+
+- 上限で全部のセッションが止まって usage.json を誰も書き直さなくても、「戻ったら」は戻る時刻（`five_hour_resets_at`）を過ぎた最初の回に成立します（前の窓の値は「未満」と判定されるため。上の「いまが戻る時刻を過ぎていれば…」）。usage.json に戻る時刻が無いときは、この判定ができないので、新しい値が書かれるまで成立しません。
+- `!` で逆にしているので、claude-statusline が常駐の PATH に無い（127）・引数の誤り（2）だと「戻った」が常に成立のままになり、知らせが来ません。PATH に無ければ両方とも絶対パスで書く。
+- 7 日の枠も同じ形で繰り返しにできます（`--window` を省くか `seven_day`）。
+
 - claude-waits の常駐の環境には `CLAUDE_CONFIG_DIR` が無いことが多いので、`~/.claude` 以外のアカウントの値を見るときは `--file`（`claude-statusline --usage-file` で出た場所）を渡す。常駐の PATH に claude-statusline が無ければ絶対パスで書く（[waits.md](waits.md)）。
+- `--file` を渡すときは、組の 2 つに同じ `--file` を書く。
 - jq で読むなら `jq -e '.seven_day >= 96' ~/.local/state/claude-kitty/usage.json` でもよい（前の窓の値の扱いは無い）。
 
 ## 入れ方（任意）

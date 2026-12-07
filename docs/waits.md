@@ -25,7 +25,8 @@ claude-waits add KEY --why TEXT --then TEXT [--role R] 条件 --expires 2d|ISO|n
 
 | 条件（どれか 1 つ） | 意味 | 期限 |
 |---|---|---|
-| `--when-cmd CMD [--every 5m]` | 出来事。`/bin/sh -c CMD` が終了コード 0 で成立し、stdout の先頭を知らせに添える。時間切れ（`waits.cmd_timeout_seconds`）・0 以外は成立しない | 必須（`never` 不可） |
+| `--when-cmd CMD [--every 5m]` | 出来事。`/bin/sh -c CMD` が終了コード 0 で成立し、stdout の先頭を知らせに添える。時間切れ（`waits.cmd_timeout_seconds`）・0 以外は成立しない。シェルを通すので `! CMD`（逆）・`&&`・パイプが使える | 必須（`never` 不可） |
+| `--when-cmd CMD --repeat [--every 5m]` | 繰り返しの出来事。CMD が「0 以外 → 0」に変わるたびに知らせ、done にしない（下の「繰り返しの待ち」） | `never` か期限 |
 | `--gh-pr URL\|owner/repo#N [--every 5m]` | 出来事。登録したときに `gh api` でレビュー・コメント（会話）・行へのコメントの数を基準として記録し、どれかが増えたら成立。`gh` が無い・認証が無いときは add が失敗する（終了コード 1） | 必須（`never` 不可） |
 | `--at HH:MM [--days daily\|mon-fri\|mon,wed]` | 時刻（手元の時刻）。繰り返し。`--days` は `daily`（既定）・`weekdays`・`weekends`・`mon-fri`・`sat-sun`・`mon,wed` | `never` を明示するか期限 |
 | `--cloud ROUTINE_ID [--desc TEXT]` | `/schedule`（クラウド）に回したもののポインタ。常駐は何もしない。一覧と hook に出すだけ | `never` を明示するか期限 |
@@ -35,11 +36,32 @@ claude-waits add KEY --why TEXT --then TEXT [--role R] 条件 --expires 2d|ISO|n
 - `KEY` は英数字と `. _ -`（64 字まで）。同じキーで add すると上書き（状態も active に戻る。冪等）。
 - `--every` は 30 秒以上（既定 5 分）。常駐の間隔（`waits.poll_seconds`）より短くしても、その間隔ごとにしか調べない。
 - `--expires` は `2d`・`12h`・`90m`・ISO の日時（`2026-12-01T09:00`。時刻帯が無ければ手元の時刻）・`never`。1 年まで。
-- **出来事は成立したら done**（一度きり）。**時刻は繰り返し**。
+- **出来事は成立したら done**（一度きり。`--repeat` を除く）。**時刻は繰り返し**。
 - `--prompt-file F` を付けると、成立・定刻に `claude -p`（設定 `waits.claude`。プロンプトは標準入力）を `--cwd`（既定はプロンプトのファイルのフォルダ）で動かし、出力を `waits/out/<キー>-<日時>.txt`（0600）に残して、その場所と先頭を持ち主に届ける。会話の文脈の要らない定例を、セッションを起こさずに回すため。上限は `waits.prompt_timeout_seconds`（超えたら止めて「時間切れ」とそこまでの出力を届ける）。
   - 常駐は `claude -p` を待ちません。`claude-waits _prompt-run` を新しいセッションで切り離して起こし、記録に `running`（pid・開始時刻）を書いて次へ進みます。動いている間もほかの待ちは調べ続け、次の回の check が結果を拾って届けます。同じ待ちを重ねて動かしません。
   - 時刻の待ちは、動かす前に次の予定（`next_at`）へ進めて書くので、多くても 1 回しか動きません。runner が結果を書かずに居なくなっていたら（常駐ごと止まった・pid が別のプロセスに使い回された）、また発火を書いてから runner を起こす前に常駐が止まっていたら、「中断した」と持ち主に届け、再実行はしません。runner が上限で止められないまま上限を 2 分過ぎたら、常駐が止めて「時間切れ」と届けます（PC が寝ていた時間も数えるので、定例の最中に寝かせると時間切れになりうる）。
   - 動いている間に `claude-waits rm` すると、runner と claude を止めて片付けます（結果を受け取る記録が無くなるため）。
+
+### 繰り返しの待ち（--repeat）
+
+`--when-cmd` に `--repeat` を付けると、成立しても done にせず台帳に残し、**条件が「成立しない（0 以外）→ 成立（0）」に変わるたびに**知らせます。使用量の 5 時間の枠（1 日に何度も当たる）のように、上限に当たっている間はどのセッションも登録し直せないものを、台帳の側で繰り返すためです。
+
+- **登録して最初に調べた結果は基準にするだけで、知らせません**（最初から成立していても知らせない）。知らせるのは、前に見た結果が「成立しない」で、今が「成立」のときだけ。
+- 成立のまま続いても 1 回だけ。次に知らせるのは、一度「成立しない」を見てから、また成立したとき。
+- 前に見た結果は記録の `last_ok` に書くので、常駐を起動し直しても同じ変わり目を二重に知らせません。同じキーで add し直すと `last_ok` を捨て、基準を取り直します。
+- 時間切れ・起動の失敗は「分からない」として `last_ok` を変えません（「成立 → 時間切れ → 成立」で誤って 2 回知らせない。最初の回が時間切れなら、次の回が基準になる）。0 以外の終了コードはどれも「成立しない」です（`! CMD` で逆にするときは、CMD の引数の誤り（2）・見つからない（127）なども「成立」になり、成立のまま動かないので知らせが二度と来ない点に注意。常駐の PATH に無いものは絶対パスで書く）。
+- `--gh-pr`・`--at`・`--cloud` には付けられません（断る）。`--prompt-file` とは組めます（変わり目ごとに `claude -p` を動かす。動いている間は調べないので、その間に「成立しない → 成立」と戻ったものは知らせない）。
+- 止めるなら `claude-waits rm <キー>`（`done` でも止まり、記録は `keep_days` のあと消える）。
+- 期限は `--expires never` か期限（期限を書かなければ断る）。期限が来たら expired にし、統括に「定例を終えた」と知らせます。
+- 知らせの末尾は「繰り返しの待ち（次は一度失敗してから成功したら、また知らせる。消すなら claude-waits rm <キー>）」。`list` の条件は「〜が失敗から成功に変わるたびに（N 秒ごと、繰り返し）」で、前回の結果と知らせた回数も出ます。`list --json` は `repeat`（どの待ちにも出る。繰り返しなら true）と `last_ok`（最初に調べるまでは無い）。
+
+```sh
+# 5 時間の枠: 超えたら知らせる / 戻ったら知らせる（docs/statusline.md）
+claude-waits add usage-5h --role main --repeat --expires never --every 2m \
+  --when-cmd "claude-statusline usage --over 90 --window five_hour" --why "…" --then "…"
+claude-waits add usage-5h-back --role main --repeat --expires never --every 2m \
+  --when-cmd "! claude-statusline usage --over 90 --window five_hour" --why "…" --then "…"
+```
 
 ## 届け方
 
@@ -138,5 +160,6 @@ mkdir -p ~/.claude/skills && ln -s ~/claude-kitty/contrib/skills/claude-waits ~/
 
 - 同じ役割のセッションが 2 つあると、どちらに渡るかは relay と同じ（新しく動いた方から起こし、先に hook が走った方が受け取る）。
 - `--gh-pr` は数が増えたことだけを見るので、自分や bot のコメントでも成立します（自分が書き込んでから登録する）。
+- `--repeat` は `--when-cmd` だけ。変わり目は `poll_seconds`・`--every` ごとに見るので、その間に「成立しない → 成立 → 成立しない」と戻ったものは見落とす。
 - 出来事の条件は `--when-cmd` と `--gh-pr` だけ（Slack の返事などは `--when-cmd` にコマンドを書く）。
 - `/schedule` のルーティンの作成・削除は行いません（台帳はポインタだけ）。

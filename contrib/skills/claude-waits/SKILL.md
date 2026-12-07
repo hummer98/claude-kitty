@@ -22,11 +22,14 @@ description: 返事を待つ・あとで・毎朝 N 時に などの待ちや定
 ## 登録のしかた
 
 ```sh
-# 出来事（一度きり。成立したら done）。期限は必須（never は使えない）
+# 出来事（一度きり。成立したら done）。期限は必須（never は使えない。--repeat を除く）
 claude-waits add pr-42 --gh-pr https://github.com/OWNER/REPO/pull/42 --expires 3d \
   --why "PR 42 のレビューを待つ（README の節の書き直し）" \
   --then "レビューを読んで直し、push して返信する。終わったら何も消さなくてよい（done になる）"
 claude-waits add ci-done --when-cmd 'gh run view 123 --json status -q .status | grep -qx completed' --every 2m --expires 6h \
+  --why "…" --then "…"
+# 繰り返しの出来事: 失敗 → 成功に変わるたびに知らせ、台帳に残る（最初に調べた結果は基準だけ。never 可）
+claude-waits add usage-5h --repeat --when-cmd 'claude-statusline usage --over 90 --window five_hour' --every 2m --expires never \
   --why "…" --then "…"
 
 # 時刻（繰り返し）。期限は never を明示するか、期限を書く
