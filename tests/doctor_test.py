@@ -234,6 +234,29 @@ class Doctor(unittest.TestCase):
         self.assertEqual(items["設定: model_policy"]["status"], "ng")
         self.assertNotIn(name, items)
 
+    def test_model_policy_rows_advise(self):
+        name = "モデルの切り替え"
+        cfg = self.w.root / "config.json"
+        settings = self.w.home / ".claude/settings.json"
+        cfg.write_text('{"model_policy": {"enabled": true, "action": "advise"}}')
+        items = self.by_name(self.w.ctx())                       # FakeWorld は hook を全部入れる
+        self.assertEqual(items[name]["status"], "ok")
+        self.assertIn("知らせるだけ", items[name]["detail"])
+        self.assertIn("haiku でない", items[name]["detail"])
+        self.assertNotIn("有効（", items[name]["detail"])         # 切り替えるとは書かない
+        self.assertEqual(items["設定: model_policy"]["status"], "ok")
+        _l, data = M.install({}, str(ROOT), ["state", "guard"])  # claude-presence の hook が無い
+        settings.write_text(json.dumps(data))
+        items = self.by_name(self.w.ctx())
+        self.assertEqual(items[name]["status"], "ng")
+        self.assertIn("知らせるだけ", items[name]["detail"])
+        self.assertIn("hook が入っていない", items[name]["detail"])
+        self.assertIn("--hooks=model", items[name]["fix"])
+        cfg.write_text('{"model_policy": {"enabled": true, "action": "warn"}}')
+        items = self.by_name(self.w.ctx())
+        self.assertEqual(items["設定: model_policy"]["status"], "ng")
+        self.assertNotIn(name, items)
+
     def test_old_kitty_without_pairs(self):
         self.w.answers["ls"] = (0, json.dumps(LS_OLD))
         items = self.by_name(self.w.ctx())

@@ -405,8 +405,11 @@ class AdviseRun(unittest.TestCase):
         self.assertEqual(hso["hookEventName"], "PreToolUse")
         self.assertEqual(set(out), {"hookSpecificOutput"})  # systemMessage（人にだけ見える）も出さない
         ctx = hso["additionalContext"]
-        for want in ("離席中", "推奨 model は haiku", "止めずに通した", "このままでよい", "何に・なぜ", "1 行", "opus"):
+        for want in ("離席中", "推奨 model は haiku", "止めずに通した", "このままでよい", "何に・なぜ", "1 行", "opus",
+                     "ユーザーや依頼元への報告", "次の呼び出しから haiku が推奨"):
             self.assertIn(want, ctx)
+        for imperative in ("書くこと", "にする。", "してください"):  # 公式の文書の勧め: 命令でなく事実の形で書く
+            self.assertNotIn(imperative, ctx)
         self.assertEqual((P.read_log(self.env, P.DENIALS, None), P.recent_switches(self.env)), ([], []))
         log = self.advisories()
         self.assertEqual(len(log), 1)
@@ -685,6 +688,22 @@ class PresenceCli(unittest.TestCase):
             self.assertIn(want, text)
         self.assertNotIn("モデルの切り替え: 有効", text)  # 切り替えているとは書かない
         self.assertNotIn("断った呼び出し", text)
+
+    def test_status_policy_error_and_disabled_advise(self):
+        P.record_human(self.env, "s0", "main", None, now=time.time() - 25 * 60)
+        self.cfg.write_text('{"model_policy": {"enabled": true, "action": "warn"}}')
+        s = json.loads(self.run_("--json"))
+        self.assertIn("model_policy.action", s["policy_error"])
+        self.assertEqual((s["policy"]["enabled"], s["action"]), (False, "deny"))
+        text = self.run_()
+        self.assertIn("モデルの切り替え: 設定が読めないので無効", text)
+        self.assertNotIn("知らせるだけ", text)
+        self.cfg.write_text('{"model_policy": {"enabled": false, "action": "advise"}}')
+        s = json.loads(self.run_("--json"))
+        self.assertEqual((s["policy_error"], s["action"]), (None, "advise"))
+        text = self.run_()
+        self.assertIn("モデルの切り替え: 無効", text)
+        self.assertNotIn("知らせるだけ", text)
 
     def test_status(self):
         s = json.loads(self.run_("--json"))

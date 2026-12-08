@@ -210,8 +210,9 @@ def advice_output(d):
     文書は、命令の形より事実の形で書くよう勧める（命令の形は prompt injection の防ぎに当たり、人に回されうる）。"""
     msg = (f"claude-presence: 人の入力が {int(d['idle_minutes'])} 分なく、離席中。設定 model_policy では、離席中の"
            f"実装のサブエージェントの推奨 model は {d['to']}。この呼び出し（model: {d['from'] or '（指定なし）'}）は"
-           f"止めずに通した。{d['to']} で足りない仕事なら、このままでよい。その場合の約束は、報告に、何に・なぜ "
-           f"{d['to']} 以外を使ったかを 1 行書くこと。{d['to']} で足りる仕事は、次から model を {d['to']} にする。")
+           f"止めずに通した。{d['to']} で足りない仕事なら、このままでよい。設定 model_policy の取り決め: 離席中に "
+           f"{d['to']} 以外を使った場合は、この作業の結果を伝える報告（ユーザーや依頼元への報告）に、何に・なぜ使ったかが "
+           f"1 行入る。{d['to']} で足りる種類の仕事は、次の呼び出しから {d['to']} が推奨。")
     return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": msg}}
 
 
