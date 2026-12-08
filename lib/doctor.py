@@ -716,13 +716,17 @@ def check_model_policy(ctx, rep):
     if not pol["enabled"]:
         rep.ok(name, "無効（model_policy.enabled が false）" + ("。hook は入っているが何もしない" if hook != "none" else ""))
         return
-    what = f"有効（{pol['away_minutes']:g} 分だれも打たなければ、実装のサブエージェントを {pol['away_model']} に）"
+    from presence import policy_action
+    if policy_action(pol) == "advise":
+        what = f"知らせるだけ（{pol['away_minutes']:g} 分だれも打たなければ、{pol['away_model']} でない実装のサブエージェントに推奨を知らせる）"
+    else:
+        what = f"有効（{pol['away_minutes']:g} 分だれも打たなければ、実装のサブエージェントを {pol['away_model']} に）"
     if hook == "none":
-        rep.ng(name, f"{what}。だが hook が入っていない（切り替わらない）", "tools/install.sh --hooks=model")
+        rep.ng(name, f"{what}。だが hook が入っていない（働かない）", "tools/install.sh --hooks=model")
     elif lost:
         rep.ng(name, f"{what}。だが hook のツールが見つからない: {', '.join(lost)}", "tools/install.sh --links")
     elif "UserPromptSubmit" in st["state"][1]:
-        rep.ng(name, f"{what}。だが claude-state の UserPromptSubmit の hook が無い（人が打った時刻を記録できず、切り替わらない）",
+        rep.ng(name, f"{what}。だが claude-state の UserPromptSubmit の hook が無い（人が打った時刻を記録できず、働かない）",
                "tools/install.sh --hooks=state")
     else:
         rep.ok(name, f"{what}。hook も入っている")

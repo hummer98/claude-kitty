@@ -7,6 +7,10 @@
   出し直すよう理由の文で頼む。入力は書き換えない（updatedInput は auto mode の判定を無効にし、同じ返答の
   ほかの呼び出しまで断られるため）。断ったら `<置き場>/claude-presence/denials.jsonl` に、出し直し（model が
   away_model のもの）が通ったら `<置き場>/claude-presence/switches.jsonl` に残す（切り替えが実際に起きた記録）。
+- 知らせるだけ（model_policy.action が "advise"）: 同じ条件で、断らずに通し、hookSpecificOutput.additionalContext で
+  「離席中は away_model が推奨。足りない仕事ならこのままでよく、その場合は報告に何に・なぜを 1 行」と呼んだ Claude に
+  伝える。知らせたら `<置き場>/claude-presence/advisories.jsonl` に残す。軽い model だけでは段取りが進まない仕事が
+  あり、断ると離席中の作業そのものが止まったため（止めると本末転倒）。
 離席中の作業はゆっくりでよく（トークンが少ない方がよい）、人がいるときは速さを優先する、という利用者の要望から。
 """
 import hashlib
@@ -31,15 +35,26 @@ SKIP_TYPES = ("claude-code-guide", "Explore", "Plan", "web-fetch", "fork")
 SKIP_MODELS = ("fable",)
 DEFAULT_KEEP = ["review", "レビュー", "評価", "verify", "検証", "調べ", "guide"]
 DEFAULT_MODEL_POLICY = {"enabled": False, "away_minutes": 20, "away_model": "haiku", "keep": DEFAULT_KEEP}
+# 離席中の、away_model でない実装の呼び出しの扱い。deny = 断って出し直しを頼む（今までの動き）、advise = 通して知らせる。
+# 既定は deny（ほかの端末の動きを変えない）。DEFAULT_MODEL_POLICY には入れない: 書いていない設定の読み出しの形を
+# 前の版と同じに保つ（既定の写し・比べる側を変えないため）。読むときは policy_action を使う
+ACTIONS = ("deny", "advise")
+DEFAULT_ACTION = "deny"
 
 DIR_NAME = "claude-presence"
 LOG_MAX = 256 * 1024  # これを超えたら switches.jsonl.1（denials.jsonl.1）に回す
 SWITCHES = "switches.jsonl"  # 出し直しが away_model で通った（切り替わった）記録。claude-presence が直近を見せる
 DENIALS = "denials.jsonl"    # 断った記録。出し直しの見分けに使う
+ADVISORIES = "advisories.jsonl"  # 断らずに知らせた記録（action advise）。同じ依頼に知らせをくり返さない見分けにも使う
 # 同じセッションの同じ prompt を、これだけの秒数の間に断っていたら、もう断らない。Claude が元の model のまま
 # 出し直したとき（従わなかった・人が model を指定した）に、断りをくり返して作業を止めないため（2 回目は通す）。
 # away_model での出し直しを切り替えとして記録するのも、この間に断ったものだけ
 RETRY_SECONDS = 300
+
+
+def policy_action(policy):
+    """model_policy の action（書いていなければ DEFAULT_ACTION）。"""
+    return policy.get("action", DEFAULT_ACTION)
 
 
 def presence_dir(env=None):
@@ -188,6 +203,37 @@ def hook_output(d):
                                    "permissionDecisionReason": msg}}
 
 
+def advice_output(d):
+    """action advise の PreToolUse の hook の stdout。permissionDecision を付けない（判定はふだんの流れのまま）。
+
+    additionalContext は Claude の文脈に system reminder として入る（PreToolUse では呼び出しの結果の隣）。公式の
+    文書は、命令の形より事実の形で書くよう勧める（命令の形は prompt injection の防ぎに当たり、人に回されうる）。"""
+    msg = (f"claude-presence: 人の入力が {int(d['idle_minutes'])} 分なく、離席中。設定 model_policy では、離席中の"
+           f"実装のサブエージェントの推奨 model は {d['to']}。この呼び出し（model: {d['from'] or '（指定なし）'}）は"
+           f"止めずに通した。{d['to']} で足りない仕事なら、このままでよい。その場合の約束は、報告に、何に・なぜ "
+           f"{d['to']} 以外を使ったかを 1 行書くこと。{d['to']} で足りる仕事は、次から model を {d['to']} にする。")
+    return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": msg}}
+
+
+def recent_advice(env, sid, prompt, now):
+    """同じセッションの同じ prompt に RETRY_SECONDS 以内に知らせたなら、その記録。読めなければ None（知らせる側に倒す）。"""
+    return _recent_match(read_log(env, ADVISORIES, None, since=now - RETRY_SECONDS), sid, prompt_key(prompt), now)
+
+
+def advise(env, payload, d, now):
+    """action advise: 記録して知らせの出力を返す。同じ依頼に RETRY_SECONDS 以内に知らせていれば何も出さない。"""
+    sid = payload.get("session_id")
+    prompt = payload["tool_input"]["prompt"]
+    if recent_advice(env, sid, prompt, now):
+        return None  # 同じ依頼の出し直し: 文脈に同じ知らせを重ねない（約束はもう伝わっている）
+    try:
+        append_log(env, ADVISORIES, _entry(env, payload, now, sid, **{k: d[k] for k in ("from", "to", "description")},
+                                           idle_minutes=round(d["idle_minutes"], 1), prompt_key=prompt_key(prompt)))
+    except Exception as e:  # noqa: BLE001 — 知らせは止めないので、記録が書けなくても知らせる（数えられないだけ）
+        log_error(env, "hook", f"{ADVISORIES} に書けない（知らせは出す）: {type(e).__name__}: {e}")
+    return advice_output(d)
+
+
 def append_log(env, name, entry):
     p = presence_dir(env) / name
     p.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -254,6 +300,11 @@ def denial_counts(env):
     return {"denied": len(denials), "switched": switched}
 
 
+def advisory_count(env):
+    """記録にある、断らずに知らせた数（回した .1 も含む）。"""
+    return len(read_log(env, ADVISORIES, None))
+
+
 def recent_switches(env, n=5):
     return read_log(env, SWITCHES, n)
 
@@ -302,7 +353,7 @@ def note_retry(env, payload, policy, now):
 
 
 def run_hook(text, env, now=None, policy_loader=None):
-    """PreToolUse の hook の本体。断るときだけ出力の dict を返す。例外は呼ぶ側で握りつぶす。"""
+    """PreToolUse の hook の本体。断る・知らせるときだけ出力の dict を返す。例外は呼ぶ側で握りつぶす。"""
     now = time.time() if now is None else now
     if policy_loader is None:
         from config import load_model_policy
@@ -328,6 +379,8 @@ def run_hook(text, env, now=None, policy_loader=None):
             log_error(env, "hook", f"出し直しを {SWITCHES} に残せない（{DENIALS} が読めないか、{SWITCHES} に書けない）: "
                                    f"{type(e).__name__}: {e}")
         return None
+    if policy_action(policy) == "advise":
+        return advise(env, payload, d, now)
     sid = payload.get("session_id")
     try:
         if recent_denial(env, sid, payload["tool_input"]["prompt"], now):

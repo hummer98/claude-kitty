@@ -560,13 +560,16 @@ MODEL_NAME = r"^[A-Za-z0-9][A-Za-z0-9._:\[\]-]{0,63}$"
 
 
 def load_model_policy(env, path=None):
-    """離席中のサブエージェントのモデルの切り替え（claude-presence）の設定 {"enabled", "away_minutes", "away_model", "keep"}。
+    """離席中のサブエージェントのモデルの切り替え（claude-presence）の設定 {"enabled", "away_minutes", "away_model", "keep"}
+    （書いてあれば "action" も）。
 
-      {"model_policy": {"enabled": true, "away_minutes": 20, "away_model": "haiku", "keep": ["review", "レビュー"]}}
+      {"model_policy": {"enabled": true, "away_minutes": 20, "away_model": "haiku", "keep": ["review", "レビュー"],
+                        "action": "advise"}}
 
-    既定は無効（enabled: false）。壊れていれば ValueError（hook は書き換えずに通す）。"""
+    既定は無効（enabled: false）。action（"deny" か "advise"）は書いたときだけ返す（書いていない設定の形を前の版と
+    同じに保つ。読む側は presence.policy_action）。壊れていれば ValueError（hook は書き換えずに通す）。"""
     import re
-    from presence import DEFAULT_MODEL_POLICY
+    from presence import ACTIONS, DEFAULT_MODEL_POLICY
     path = Path(path) if path else config_path(env)
     out = {k: (list(v) if isinstance(v, list) else v) for k, v in DEFAULT_MODEL_POLICY.items()}
     try:
@@ -580,7 +583,7 @@ def load_model_policy(env, path=None):
         mp = {}
     if not isinstance(mp, dict):
         raise ValueError(f"{path} の model_policy がオブジェクトでない")
-    unknown = sorted(set(mp) - set(DEFAULT_MODEL_POLICY))
+    unknown = sorted(set(mp) - set(DEFAULT_MODEL_POLICY) - {"action"})
     if unknown:
         raise ValueError(f"{path} の model_policy に知らない項目: {', '.join(unknown)}")
     e = mp.get("enabled", out["enabled"])
@@ -596,6 +599,11 @@ def load_model_policy(env, path=None):
     if not isinstance(k, list) or not all(isinstance(x, str) and x for x in k):
         raise ValueError(f"{path} の model_policy.keep は空でない文字列のリスト: {k!r}")
     out.update(enabled=e, away_minutes=m, away_model=am, keep=list(k))
+    if "action" in mp:
+        a = mp["action"]
+        if a not in ACTIONS:  # 書き間違いで黙って断る側（または知らせる側）に倒さない
+            raise ValueError(f"{path} の model_policy.action は {' か '.join(map(json.dumps, ACTIONS))}: {a!r}")
+        out["action"] = a
     return out
 
 

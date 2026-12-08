@@ -377,6 +377,106 @@ class HookRun(unittest.TestCase):
         self.assertEqual(P.recent_switches(self.env, 0), [])
 
 
+class AdviseRun(unittest.TestCase):
+    """model_policy.action "advise": 離席中でも断らず、away_model が推奨であることを Claude の文脈に知らせる。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.d = Path(self.tmp.name)
+        self.cfg = self.d / "config.json"
+        self.env = {"XDG_RUNTIME_DIR": str(self.d), "CLAUDE_KITTY_CONFIG": str(self.cfg)}
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def away(self, **mp):
+        self.cfg.write_text(json.dumps({"model_policy": dict({"enabled": True, "action": "advise"}, **mp)}))
+        P.record_human(self.env, "s0", "main", None, now=NOW - 30 * 60)
+
+    def advisories(self):
+        return P.read_log(self.env, P.ADVISORIES, None)
+
+    def test_away_call_passes_with_context_for_claude(self):
+        self.away()
+        out = P.run_hook(json.dumps(agent(model="opus", run_in_background=True)), self.env, now=NOW)
+        hso = out["hookSpecificOutput"]
+        # 断らない: permissionDecision（deny も allow も）と updatedInput を付けない（判定はふだんの流れ、auto mode も無効にしない）
+        self.assertEqual(set(hso), {"hookEventName", "additionalContext"})
+        self.assertEqual(hso["hookEventName"], "PreToolUse")
+        self.assertEqual(set(out), {"hookSpecificOutput"})  # systemMessage（人にだけ見える）も出さない
+        ctx = hso["additionalContext"]
+        for want in ("離席中", "推奨 model は haiku", "止めずに通した", "このままでよい", "何に・なぜ", "1 行", "opus"):
+            self.assertIn(want, ctx)
+        self.assertEqual((P.read_log(self.env, P.DENIALS, None), P.recent_switches(self.env)), ([], []))
+        log = self.advisories()
+        self.assertEqual(len(log), 1)
+        self.assertEqual({k: log[0][k] for k in ("session_id", "from", "to", "description", "idle_minutes")},
+                         {"session_id": "s1", "from": "opus", "to": "haiku", "description": "Implement the parser",
+                          "idle_minutes": 30.0})
+        self.assertEqual(log[0]["prompt_key"], P.prompt_key("Write lib/x.py and tests."))
+        self.assertIn("（指定なし）", P.advice_output(P.decide(agent(), dict(ON, away_model="sonnet"), last(25), NOW))
+                      ["hookSpecificOutput"]["additionalContext"])
+
+    def test_nothing_when_present_keep_skip_or_already_away_model(self):
+        self.away()
+        for p in (agent(description="差分のレビュー"), agent(prompt="VERIFY the fix"), agent(model="fable"),
+                  agent(subagent_type="Explore"), agent(subagent_type="fork"), agent(model="haiku")):
+            self.assertIsNone(P.run_hook(json.dumps(p), self.env, now=NOW), p)
+        self.assertIsNone(P.run_hook(json.dumps(agent(model="opus")), self.env, now=NOW - 29 * 60))  # 在席
+        self.assertIsNone(P.run_hook(json.dumps(dict(agent(), tool_name="Bash")), self.env, now=NOW))  # Agent でない
+        self.away(enabled=False)
+        self.assertIsNone(P.run_hook(json.dumps(agent(model="opus")), self.env, now=NOW))
+        self.assertEqual(self.advisories(), [])
+
+    def test_same_prompt_is_not_advised_twice_within_retry_seconds(self):
+        self.away()
+        call = json.dumps(agent(model="opus"))
+        self.assertIsNotNone(P.run_hook(call, self.env, now=NOW))
+        self.assertIsNone(P.run_hook(call, self.env, now=NOW + 10))
+        self.assertIsNone(P.run_hook(json.dumps(agent(model="sonnet")), self.env, now=NOW + 20))  # model だけ変えても同じ依頼
+        self.assertIsNotNone(P.run_hook(json.dumps(agent(model="opus", prompt="別の作業")), self.env, now=NOW + 30))
+        self.assertIsNotNone(P.run_hook(json.dumps(dict(agent(model="opus"), session_id="s2")), self.env, now=NOW + 40))
+        self.assertIsNotNone(P.run_hook(call, self.env, now=NOW + P.RETRY_SECONDS + 1))  # 時間がたてば新しい呼び出し
+        self.assertEqual(len(self.advisories()), 4)
+        self.assertEqual(P.advisory_count(self.env), 4)
+
+    def test_unwritable_or_unreadable_log_still_advises(self):
+        # 知らせは止めないので、記録が書けない・読めないときも知らせる（数えられないだけ）
+        self.away()
+        (self.d / "claude-presence").mkdir(exist_ok=True)
+        (self.d / "claude-presence" / P.ADVISORIES).mkdir()
+        call = json.dumps(agent(model="opus"))
+        self.assertIn("additionalContext", P.run_hook(call, self.env, now=NOW)["hookSpecificOutput"])
+        self.assertIn(P.ADVISORIES, (self.d / "claude-presence" / "errors.log").read_text())
+
+    def test_broken_config_does_nothing(self):
+        P.record_human(self.env, "s0", "main", None, now=NOW - 30 * 60)
+        self.cfg.write_text('{"model_policy": {"enabled": true, "action": "warn"}}')
+        self.assertIsNone(P.run_hook(json.dumps(agent(model="opus")), self.env, now=NOW))
+        self.assertIn("model_policy.action", (self.d / "claude-presence" / "errors.log").read_text())
+        self.assertEqual((self.advisories(), P.read_log(self.env, P.DENIALS, None)), ([], []))
+
+    def test_default_and_explicit_deny_still_deny(self):
+        for mp in ({"enabled": True}, {"enabled": True, "action": "deny"}):
+            with self.subTest(mp=mp):
+                self.tearDown()
+                self.setUp()
+                self.cfg.write_text(json.dumps({"model_policy": mp}))
+                P.record_human(self.env, "s0", "main", None, now=NOW - 30 * 60)
+                out = P.run_hook(json.dumps(agent(model="opus")), self.env, now=NOW)
+                self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
+                self.assertNotIn("additionalContext", out["hookSpecificOutput"])
+                self.assertEqual((len(P.read_log(self.env, P.DENIALS, None)), self.advisories()), (1, []))
+
+    def test_switching_to_deny_after_advice_still_denies(self):
+        # 知らせの記録は断りの 2 度目の見分けに使わない（action を deny に戻したら、知らせた依頼も 1 度は断る）
+        self.away()
+        call = json.dumps(agent(model="opus"))
+        self.assertIsNotNone(P.run_hook(call, self.env, now=NOW))
+        self.away(action="deny")
+        self.assertEqual(P.run_hook(call, self.env, now=NOW + 5)["hookSpecificOutput"]["permissionDecision"], "deny")
+
+
 class Config(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -408,6 +508,27 @@ class Config(unittest.TestCase):
         self.path.write_text("{broken")
         with self.assertRaises(ValueError):
             load_model_policy(self.env)
+
+    def test_action(self):
+        # 書かなければ返す形は前の版と同じ（action を含まない）で、読む側は deny とみる
+        self.path.write_text('{"model_policy": {"enabled": true}}')
+        pol = load_model_policy(self.env)
+        self.assertNotIn("action", pol)
+        self.assertEqual(P.policy_action(pol), "deny")
+        self.assertEqual(P.policy_action(load_model_policy({"CLAUDE_KITTY_CONFIG": str(self.path) + ".none"})), "deny")
+        for a in ("deny", "advise"):
+            self.path.write_text(json.dumps({"model_policy": {"action": a}}))
+            self.assertEqual(P.policy_action(load_model_policy(self.env)), a)
+        for a in ("warn", "Advise", "", None, True, 1, ["advise"], {"x": 1}):
+            self.path.write_text(json.dumps({"model_policy": {"action": a}}))
+            with self.assertRaises(ValueError, msg=repr(a)) as cm:
+                load_model_policy(self.env)
+            self.assertIn("model_policy.action", str(cm.exception))
+
+    def test_action_is_documented(self):
+        doc = (ROOT / "docs" / "config.md").read_text(encoding="utf-8")
+        sec = doc.split("## model_policy", 1)[1].split("\n## ", 1)[0]
+        self.assertIn(f'| `action` | `"{P.DEFAULT_ACTION}"` |', sec)
 
 
 def fake_kitten(d):
@@ -551,6 +672,20 @@ class PresenceCli(unittest.TestCase):
         P.record_human(self.env, "s0", "main", None)  # いま打った
         self.assertEqual(self.run_("hook", stdin=json.dumps(agent())), "")
 
+    def test_hook_and_status_advise(self):
+        P.record_human(self.env, "s0", "main", None, now=time.time() - 3600)
+        self.cfg.write_text('{"model_policy": {"enabled": true, "action": "advise"}}')
+        out = json.loads(self.run_("hook", stdin=json.dumps(agent(model="opus"))))
+        self.assertEqual(set(out["hookSpecificOutput"]), {"hookEventName", "additionalContext"})
+        self.assertEqual(self.run_("hook", stdin=json.dumps(agent(model="opus"))), "")  # 同じ依頼に重ねない
+        s = json.loads(self.run_("--json"))
+        self.assertEqual((s["action"], s["advisories"], s["denials"]["denied"]), ("advise", 1, 0))
+        text = self.run_()
+        for want in ("知らせるだけ", "推奨", "断らずに知らせた呼び出し: 1 件"):
+            self.assertIn(want, text)
+        self.assertNotIn("モデルの切り替え: 有効", text)  # 切り替えているとは書かない
+        self.assertNotIn("断った呼び出し", text)
+
     def test_status(self):
         s = json.loads(self.run_("--json"))
         self.assertEqual((s["last"], s["away"], s["policy"]["enabled"], s["hook"], s["recent"]), (None, None, False, "none", []))
@@ -572,6 +707,9 @@ class PresenceCli(unittest.TestCase):
         P.append_switch(self.env, {"at": "z", "t": 3, "session_id": "s1", "prompt_key": "k", "denied_at": "x", "to": "haiku"})
         self.assertIn("断った呼び出し: 2 件、うち出し直しで切り替わった 1 件", self.run_())
         self.assertEqual(json.loads(self.run_("--json"))["denials"], {"denied": 2, "switched": 1})
+        self.assertNotIn("断らずに知らせた", self.run_())
+        self.assertEqual(s["advisories"], 0)
+        self.assertEqual(s["action"], "deny")
         self.cfg.write_text('{"model_policy": {"away_minutes": -1}}')
         s = json.loads(self.run_("--json"))
         self.assertIn("away_minutes", s["policy_error"])

@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+### 追加
+
+- `claude-presence`: 設定 `model_policy.action`（`"deny"`・`"advise"`、既定 `"deny"` で今までどおり）。`"advise"` では、離席中の `away_model` でない実装の呼び出しを断らずに通し、PreToolUse の `hookSpecificOutput.additionalContext` で「離席中は `away_model` が推奨。足りない仕事ならこのままでよく、報告に何に・なぜを 1 行」と呼んだ Claude に知らせる。離席中の作業で haiku だけでは段取りが進まず、断ると作業そのものが止まって本末転倒になったため。同じ依頼に 300 秒以内は重ねて知らせない。知らせた回は `advisories.jsonl` に残し、`claude-presence` の表示（`--json` の `advisories`・`action`）と `claude-kitty doctor` に出す（[docs/config.md](docs/config.md#model_policyclaude-presence-離席中のサブエージェントのモデル)）。
+
 ### 修正
 
 - `claude-guard`: 背景ジョブ（daemon）に移ったセッションで、`allow_owner` の `same_role` が役割を読めず、自分が起動したゲームへの `--owner` 付きの命令まで止めていた。背景に移ると hook の session_id が新しい ID になり、`KITTY_WINDOW_ID` が無いので claude-state の記録が作られないため。記録に role が無いときだけ、Claude Code の `sessions/<pid>.json` の `jobId` と `parkedJobId` で元の対話セッションを引き、その役割を使う（当たりが 1 つに決まらなければ今までどおり止める。[docs/guard-hook.md](docs/guard-hook.md)）。
