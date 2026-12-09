@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+## [0.9.11] - 2026-12-09
+
 ### 追加
 
 - `claude-prompt-suffix`: 既定の略号に `rec`（直前の返答の推奨をすべて採用して、聞き返さずに進める。推奨の無い項目・外へ出す操作・元に戻せない操作は確認する）を足した（日本語と `language: "en"` の両方）。1 週間、設定の `suffixes` に足して試したところ、7 日で 31 回と全略号でいちばん使われたため。英語の文の終わりの語になることはまれなので、`next` と違って英語の既定にも入れた。設定の `suffixes` に `rec` を書いている端末は、今までどおり設定の文が使われる（`null` で消せる）（[docs/prompt-suffix.md](docs/prompt-suffix.md)）。
@@ -14,6 +16,11 @@
 ### 修正
 
 - `claude-guard`: 背景ジョブ（daemon）に移ったセッションで、`allow_owner` の `same_role` が役割を読めず、自分が起動したゲームへの `--owner` 付きの命令まで止めていた。背景に移ると hook の session_id が新しい ID になり、`KITTY_WINDOW_ID` が無いので claude-state の記録が作られないため。記録に role が無いときだけ、Claude Code の `sessions/<pid>.json` の `jobId` と `parkedJobId` で元の対話セッションを引き、その役割を使う（当たりが 1 つに決まらなければ今までどおり止める。[docs/guard-hook.md](docs/guard-hook.md)）。
+
+### 上げるときに手で行うこと
+
+- `claude-presence` を「止めずに知らせる」にするなら、設定の `model_policy` に `"action": "advise"` を足す（次の Agent の呼び出しから効く。起動し直しは要らない）。足さなければ今までどおり断る。
+- 設定の `prompt_suffix.suffixes` に `rec` を自分で足していた端末は、そのままでよい（設定の文が勝つ）。既定の文に任せるなら、設定の `rec` を消す。
 
 ## [0.9.10] - 2026-12-07
 
@@ -583,7 +590,8 @@
 - 設定ファイル `~/.config/claude-kitty/config.json`（`view.left`・`view.restore`・`view.guard`）。
 - テスト `python3 tests/run.py`（標準ライブラリだけ。kitty や Chrome は偽物）。
 
-[Unreleased]: https://github.com/hummer98/claude-kitty/compare/v0.9.10...HEAD
+[Unreleased]: https://github.com/hummer98/claude-kitty/compare/v0.9.11...HEAD
+[0.9.11]: https://github.com/hummer98/claude-kitty/compare/v0.9.10...v0.9.11
 [0.9.10]: https://github.com/hummer98/claude-kitty/compare/v0.9.9...v0.9.10
 [0.9.9]: https://github.com/hummer98/claude-kitty/compare/v0.9.8...v0.9.9
 [0.9.8]: https://github.com/hummer98/claude-kitty/compare/v0.9.7...v0.9.8
