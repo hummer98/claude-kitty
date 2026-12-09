@@ -42,6 +42,25 @@ def split_two(roles):
     return [r for r in (roles[:k], roles[k:]) if r]
 
 
+def balance_rows(rows):
+    """段の数を保ったまま、段ごとの人数をそろえる（差は 1 まで、余りは上の段から）。読む順は変えない。
+
+    ペインを足したり下げたりするうちに 6/4 のように偏るのを、キー 1 つで 5/5 に戻すため（利用者の依頼
+    「今上段が6、下段が4なんですが、こういう場合は5-5にしてほしい」）。split_two と違い段の数は変えない。
+    """
+    flat = [r for row in rows for r in row]
+    n = len([row for row in rows if row])
+    if not n:
+        return []
+    q, extra = divmod(len(flat), n)
+    out, i = [], 0
+    for k in range(n):
+        size = q + (1 if k < extra else 0)
+        out.append(flat[i:i + size])
+        i += size
+    return out
+
+
 def add_role(rows, role, row=None):
     """role を指定の段（0 始まり）か、一番少ない段の右端に足す。段が無ければ新しい段にする。"""
     rows = remove_role(rows, role)  # すでに右側にいれば、いったん抜いてから足す

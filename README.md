@@ -97,12 +97,13 @@ claude-kitty doctor                       # kitty のペインで。NG が無け
 
 ## claude-view（統括用の配置）
 
-`claude-view all | focus ROLE | pair A B | restore | add ROLE [--row N] | remove ROLE | swap A B | equalize | rows "a,b/c" | status | hot WINDOW_ID|ROLE`
+`claude-view all | focus ROLE | pair A B | restore | add ROLE [--row N] | remove ROLE | swap A B | equalize [--balance] | rows "a,b/c" | status | hot WINDOW_ID|ROLE`
 
 - ペインは kitty の user var `role`（セッションファイルの `--var role=...`）で呼ぶ。
 - 左の列（`--left`、既定は設定の `view.left`、無ければ `main`）は固定。毎回いったん左以外を standby タブへ下げてから組み直し、最後に入力先を左へ戻す。
 - 設定の `view.pinned`（役割のリスト）は左の列と同じく常時表示。どの操作のあとも右側の 1 段目の先頭（統括のすぐ右上。複数なら設定の順）に置き、`focus`・`remove`・`restore`・`all` でも standby に下げない。`rows` で別の位置を指定しても先頭へ移して残りはそのまま並べ（`pair A B` も A の左に入る）、並べ替えた結果を 1 行出す。`swap` で pinned を入れ替えようとすると断る（場所が固定なので）。kitty にいない pinned・`view.left` と同じ pinned は警告を 1 行出して置かずに続ける。`claude-roster restore` も統括のタブの 1 段目の先頭に開く。
 - どの操作も等分割にそろえる（段ごとに幅を等しく、左の列も 1 列分。pinned も 1 列に数える）。
+- `equalize` はいまの段組みのまま等分割にそろえる。`--balance` を付けると、段の数を保ったまま段ごとの人数もそろえる（右側の全員を読む順 = 上の段の左から右、次の段… に並べ、段の数で切り直す。差は 1 まで、余りは上の段から。6/4 → 5/5、7/2 → 5/4）。standby の人は足さない。pinned は先頭に置いてから切り直す。切り直したら結果を 1 行出す。
 - `restore` は設定の `view.restore`（既定は右上 `dev-a`、右下 `dev-b`）。
 - 設定の `view.guard`（プロセスの正規表現）に当たる窓（全画面のアプリや発表中の画面など、キーやフォーカスを奪われたくない窓）が前面なら何もせず通知だけ（`--force` で実行）。close 系と send-text は使わない。
 - ペインの位置は `kitten @ ls` の `layout_state.pairs`（分割の木）から計算する。`neighbors` の番号は window id ではなく group id で、ペインを移すとずれる。
@@ -119,7 +120,7 @@ enabled_layouts splits,stack,tall:bias=60;full_size=2
 map ctrl+shift+m launch --type=background claude-view hot @active-kitty-window-id
 ```
 
-等分割もキーに割り当てられる（例: 既定の next_layout を置き換える `map ctrl+shift+l launch --type=background claude-view equalize`）。
+等分割もキーに割り当てられる（例: 既定の next_layout を置き換える `map ctrl+shift+l launch --type=background claude-view equalize --balance`。ペインを足したり下げたりして偏った段の人数もそろう）。
 
 書いたら `kitten @ load-config`（か kitty の再起動）。`claude-view` が kitty から見つからなければ（kitty はログインシェルの PATH から探す）、`/path/to/claude-kitty/bin/claude-view` と絶対パスで書く。
 

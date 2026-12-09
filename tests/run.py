@@ -17,7 +17,7 @@ atexit.register(shutil.rmtree, _STATE_HOME, True)
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
 from geometry import (fit_correction, others_area_fraction, pane_fraction, right_area_fraction,  # noqa: E402
                       split_rects, tab_pane_fraction, target_rect)
-from view import (active_pins, add_role, current_rows, left_percent, parse_rows, pin_rows, plan,  # noqa: E402
+from view import (active_pins, add_role, balance_rows, current_rows, left_percent, parse_rows, pin_rows, plan,  # noqa: E402
                   remove_role, split_two, swap_roles, validate)
 ALLROWS = [["dev-a", "dev-c", "dev-d"], ["dev-b", "dev-e"]]
 import json  # noqa: E402
@@ -761,6 +761,21 @@ class ViewOps(unittest.TestCase):
         self.assertEqual(split_two(["a"]), [["a"]])
         self.assertEqual(split_two([]), [])
 
+    def test_balance_rows(self):
+        six_four = [list("abcdef"), list("ghij")]
+        self.assertEqual(balance_rows(six_four), [list("abcde"), list("fghij")])      # 6/4 → 5/5
+        self.assertEqual(balance_rows([list("abcdefg"), list("hi")]), [list("abcde"), list("fghi")])  # 7/2 → 5/4
+        self.assertEqual(balance_rows([list("abc"), list("def")]), [list("abc"), list("def")])  # 3/3 はそのまま
+        self.assertEqual(balance_rows([list("abcd")]), [list("abcd")])                 # 1 段はそのまま
+        self.assertEqual(balance_rows([list("abcde"), ["f"], ["g"]]), [list("abc"), list("de"), list("fg")])  # 3 段
+        self.assertEqual(balance_rows([list("ab"), list("cdef"), list("g")]), [list("abc"), list("de"), list("fg")])
+        self.assertEqual(balance_rows([]), [])
+        self.assertEqual(six_four, [list("abcdef"), list("ghij")])  # 元は変えない
+
+    def test_balance_after_pin_keeps_pinned_first(self):
+        rows = balance_rows(pin_rows([["a", "b"], ["ops", "c", "d"]], ["ops"]))
+        self.assertEqual(rows, [["ops", "a", "b"], ["c", "d"]])
+
     def test_add_to_shortest_row_or_given(self):
         self.assertEqual(add_role(ALLROWS, "x")[1], ["dev-b", "dev-e", "x"])
         self.assertEqual(add_role(ALLROWS, "x", 0)[0][-1], "x")
@@ -1280,6 +1295,32 @@ class ClaudeViewCli(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(brought[0], "bring dev-c")
         self.assertEqual(sorted(brought), sorted(f"bring dev-{x}" for x in "abcde"))  # 全員が main に出る
+
+    def test_equalize_balance(self):
+        # fixture は 3/2（dev-a,dev-c,dev-d/dev-b,dev-e）。すでにそろっていれば引数なしの equalize と同じ操作
+        plain = self.run_view("--dry-run", "equalize")
+        bal = self.run_view("--dry-run", "equalize", "--balance")
+        self.assertEqual(plain.returncode, 0, plain.stderr)
+        self.assertEqual(bal.returncode, 0, bal.stderr)
+        self.assertEqual(bal.stdout, plain.stdout)
+        self.assertNotIn("段の人数", bal.stdout)
+        self.assertEqual([x for x in plain.stdout.splitlines() if x.startswith("bring ")],
+                         ["bring dev-a", "bring dev-b", "bring dev-c", "bring dev-d", "bring dev-e"])
+        # pinned（dev-b）を先頭に移すと 4/1 になるので、移したあと 3/2 に切り直す（standby の人は足さない）
+        r, brought = self.pinned_run("equalize", "--balance", pinned=("dev-b",))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("常時表示（view.pinned）を 1 段目の先頭に置いた: dev-b,dev-a,dev-c,dev-d/dev-e", r.stdout)
+        self.assertIn("段の人数をそろえた: dev-b,dev-a,dev-c/dev-d,dev-e", r.stdout.splitlines())
+        self.assertEqual(brought, ["bring dev-b", "bring dev-d", "bring dev-a", "bring dev-c", "bring dev-e"])
+        # 引数なしの equalize は人数を変えない（4/1 のまま）
+        r, brought = self.pinned_run("equalize", pinned=("dev-b",))
+        self.assertNotIn("段の人数", r.stdout)
+        self.assertEqual(brought, ["bring dev-b", "bring dev-e", "bring dev-a", "bring dev-c", "bring dev-d"])
+        # --balance は equalize だけ
+        for args in (("all", "--balance"), ("--balance", "equalize"), ("restore", "--balance")):
+            r = self.run_view("--dry-run", *args)
+            self.assertEqual(r.returncode, 2, (args, r.stdout, r.stderr))
+            self.assertIn("--balance", r.stderr)
 
     def test_pinned_does_not_hide_duplicate_restore(self):
         # pinned を先頭に移すと重なりが消えて見えるが、pinned が無いときと同じく断る

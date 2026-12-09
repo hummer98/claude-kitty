@@ -8,7 +8,8 @@
   claude-view add ROLE [--row N]     いまの配置に ROLE を足す（既定は人数の少ない段、N は上から 0,1,…）
   claude-view remove ROLE            ROLE を standby タブへ下げる
   claude-view swap A B               A と B の位置を入れ替える（片方が standby なら、もう片方と交代）
-  claude-view equalize               いまの配置のまま等分割にそろえる
+  claude-view equalize [--balance]   いまの配置のまま等分割にそろえる。--balance は段の数を保ったまま段ごとの
+                                     人数もそろえる（読む順に並べて段の数で切り直す。6/4 → 5/5、余りは上の段から）
   claude-view rows "a,b/c"           任意の段組み（/ で段、, で横並び）
   claude-view status                 いまの配置
   claude-view hot WINDOW_ID|ROLE     そのペインを統括の右の 2 列目に縦 100% で出す（kitty の tall レイアウト）。
@@ -43,7 +44,7 @@ from geometry import tab_pane_fraction  # noqa: E402
 from guard import guarded_in_front as _guarded_in_front  # noqa: E402
 from kstate import Kitten, refresh_marks, state_dir, state_lock  # noqa: E402
 from rundir import live_kitty_sockets, runtime_dir  # noqa: E402
-from view import (active_pins, add_role, column_of, current_rows, find_window, focused_window,  # noqa: E402
+from view import (active_pins, add_role, balance_rows, column_of, current_rows, find_window, focused_window,  # noqa: E402
                   is_hot, overlay_ids, parse_rows, pin_rows, plan, remove_role, role_window, split_two,
                   swap_roles, validate)
 
@@ -265,8 +266,11 @@ def main(argv=None):
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--force", action="store_true", help="保護する窓（view.guard）が前面でも実行する")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for name in ("all", "restore", "status", "equalize"):
+    for name in ("all", "restore", "status"):
         sub.add_parser(name)
+    p = sub.add_parser("equalize")
+    p.add_argument("--balance", action="store_true",
+                   help="段の数を保ったまま、段ごとの人数もそろえる（差は 1 まで、余りは上の段から）")
     p = sub.add_parser("focus"); p.add_argument("role")
     p = sub.add_parser("pair"); p.add_argument("top"); p.add_argument("bottom")
     p = sub.add_parser("rows"); p.add_argument("spec")
@@ -339,13 +343,21 @@ def main(argv=None):
     pinned_rows = pin_rows(rows, pins)
     moved = pins and pinned_rows != rows
     rows = pinned_rows
+    balanced = False
+    if args.cmd == "equalize" and args.balance:
+        # pinned を先頭へ移したあとで切り直す（先に切ると、移した分だけ 1 段目が増えて偏りが残る）
+        balanced_rows = balance_rows(rows)
+        balanced = balanced_rows != rows
+        rows = balanced_rows
 
     if not args.dry_run and not args.force and guarded_in_front(conf["guard"]):
         die("保護する窓（view.guard）が前面にあるので何もしない（--force で実行）", 2)
     if spec_error:
         die(spec_error)
     if moved:  # 何もしないとき（保護する窓が前面）には出さない
-        print("常時表示（view.pinned）を 1 段目の先頭に置いた: " + "/".join(",".join(r) for r in rows))
+        print("常時表示（view.pinned）を 1 段目の先頭に置いた: " + "/".join(",".join(r) for r in pinned_rows))
+    if balanced:
+        print("段の人数をそろえた: " + "/".join(",".join(r) for r in rows))
 
     # 同時に 2 つ並べ替えると形が崩れるので 1 つずつ
     take_lock()
