@@ -49,7 +49,7 @@ class Base(unittest.TestCase):
 
 class Find(Base):
     def test_each_default(self):
-        for name in ("wdt", "opt", "pre", "desc", "next", "ss", "aq", "sub", "htpre"):
+        for name in ("wdt", "opt", "pre", "desc", "next", "ss", "aq", "sub", "htpre", "rec"):
             self.assertEqual(self.find(f"これはどう？ {name}"), [(name, None)], name)
 
     def test_case_insensitive_and_alone(self):
@@ -208,6 +208,36 @@ class Find(Base):
         self.write_cfg({"suffixes": {"htpre": None}})
         self.assertIsNone(self.hook("まとめて htpre"))
 
+    def test_rec(self):
+        # 既定で拾い、推奨を採用する文を足す。語の一部（record・rec2・xrec・rec-mode）では拾わない
+        for text in ("record", "rec2", "xrec", "a/rec", "rec-mode", "これはrec?"):
+            self.assertEqual(self.find(text), [], text)
+        self.assertEqual(self.find("それで rec"), [("rec", None)])
+        self.assertEqual(self.find("それでrec"), [("rec", None)])
+        ctx = self.hook("それで rec")["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("推奨（おすすめ）をすべて採用する", ctx)
+        self.assertIn("元に戻せない操作は採用に含めず", ctx)
+        # ほかの略号と並べると両方（書いた順）。番号は取らない
+        self.assertEqual(self.find("どれ？ opt rec"), [("opt", None), ("rec", None)])
+        self.assertEqual(self.find("rec sub"), [("rec", None), ("sub", None)])
+        self.assertEqual(self.find("desc 2 rec"), [("desc", "2"), ("rec", None)])
+        self.assertEqual(self.find("それで rec 2"), [])
+        self.assertEqual(self.hook("どれ？ opt rec")["systemMessage"], "略号 opt・rec を適用")
+
+    def test_rec_config_override_and_remove(self):
+        # 設定で同じ名前を書いた端末は、設定の文が勝つ。null で消せる
+        self.write_cfg({"suffixes": {"rec": "設定の rec の文。"}})
+        cfg, problems = self.cfg()
+        self.assertEqual(problems, [])
+        self.assertEqual(cfg["table"]["rec"], {"text": "設定の rec の文。"})
+        ctx = self.hook("それで rec")["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("設定の rec の文。", ctx)
+        self.assertNotIn("推奨（おすすめ）をすべて採用する", ctx)
+        self.write_cfg({"suffixes": {"rec": None}})
+        self.assertNotIn("rec", self.cfg()[0]["table"])
+        self.assertIsNone(self.hook("それで rec"))
+        self.assertIsNotNone(self.hook("それで opt"))          # ほかの既定は残る
+
     def test_english_sentence_middle_next(self):
         self.assertEqual(self.find("do the next step and commit"), [])
         self.assertEqual(self.find("next we should fix it"), [])
@@ -273,7 +303,7 @@ class Config(Base):
     def test_defaults_without_file(self):
         cfg, problems = self.cfg()
         self.assertEqual(problems, [])
-        self.assertEqual(set(cfg["table"]), {"wdt", "opt", "pre", "desc", "next", "ss", "aq", "sub", "htpre"})
+        self.assertEqual(set(cfg["table"]), {"wdt", "opt", "pre", "desc", "next", "ss", "aq", "sub", "htpre", "rec"})
         self.assertTrue(cfg["enabled"] and cfg["notice"])
         self.assertFalse(cfg["number_lists"])
 
@@ -331,6 +361,9 @@ class Config(Base):
         self.assertIn("No questions", self.hook("ok aq")["hookSpecificOutput"]["additionalContext"])
         self.assertIn("subagents", self.hook("ok sub")["hookSpecificOutput"]["additionalContext"])
         self.assertIn("HTML page", self.hook("ok htpre")["hookSpecificOutput"]["additionalContext"])
+        self.assertIn("Adopt every recommendation", self.hook("go rec")["hookSpecificOutput"]["additionalContext"])
+        self.assertEqual(set(self.cfg()[0]["table"]),
+                         {"wdt", "opt", "pre", "desc", "ss", "aq", "sub", "htpre", "rec"})
         self.assertIsNone(self.hook("what comes next"))       # en の既定に next は無い（英語の文の終わりと重なる）
         self.write_cfg({"language": "en", "suffixes": {"next": "List decisions."}})
         self.assertIsNotNone(self.hook("ok next"))

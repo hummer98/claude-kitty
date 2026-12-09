@@ -77,6 +77,8 @@ BUILTIN = {
         "htpre": "結果を人が読める HTML のページにまとめてファイルに保存し、開いて見せる（kitty 上なら claude-show <file>）。"
                  "置き場は作業中のリポジトリのコミットに紛れない所（作業ツリーの外など）。"
                  "見せるための HTML の保存は、wdt・desc の「変更しない」に数えない。",
+        "rec": "直前の返答で出した推奨（おすすめ）をすべて採用する。聞き返さずに進め、終わったら結果を知らせる。"
+               "推奨の無い項目、外へ出す操作（push・公開・アップロード）、元に戻せない操作は採用に含めず、確認する。",
     },
     "en": {
         "wdt": "The user is asking for an opinion only, not for work. Do not change files, commit, or ask other sessions or "
@@ -102,6 +104,10 @@ BUILTIN = {
         "htpre": "Put the result into a human-readable HTML page, save it to a file, and open it for the user (on kitty, "
                  "claude-show <file>). Save it where it will not slip into a commit of the repository you are working in "
                  "(e.g. outside the working tree). Saving this HTML does not count as a change under wdt or desc.",
+        # rec は英語の文の終わりの語になることがまれ（next と違う）なので、en の既定にも入れる
+        "rec": "Adopt every recommendation you made in your previous reply. Go ahead without asking back, and report "
+               "the results when done. Leave out items with no recommendation, operations that send anything outside "
+               "(push, publish, upload), and irreversible operations; ask the user about those.",
     },
 }
 LANGUAGES = tuple(BUILTIN)

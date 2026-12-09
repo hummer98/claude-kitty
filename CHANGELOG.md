@@ -8,6 +8,7 @@
 
 ### 追加
 
+- `claude-prompt-suffix`: 既定の略号に `rec`（直前の返答の推奨をすべて採用して、聞き返さずに進める。推奨の無い項目・外へ出す操作・元に戻せない操作は確認する）を足した（日本語と `language: "en"` の両方）。1 週間、設定の `suffixes` に足して試したところ、7 日で 31 回と全略号でいちばん使われたため。英語の文の終わりの語になることはまれなので、`next` と違って英語の既定にも入れた。設定の `suffixes` に `rec` を書いている端末は、今までどおり設定の文が使われる（`null` で消せる）（[docs/prompt-suffix.md](docs/prompt-suffix.md)）。
 - `claude-presence`: 設定 `model_policy.action`（`"deny"`・`"advise"`、既定 `"deny"` で今までどおり）。`"advise"` では、離席中の `away_model` でない実装の呼び出しを断らずに通し、PreToolUse の `hookSpecificOutput.additionalContext` で「離席中は `away_model` が推奨。足りない仕事ならこのままでよく、報告に何に・なぜを 1 行」と呼んだ Claude に知らせる。離席中の作業で haiku だけでは段取りが進まず、断ると作業そのものが止まって本末転倒になったため。同じ依頼に 300 秒以内は重ねて知らせない。知らせた回は `advisories.jsonl` に残し、`claude-presence` の表示（`--json` の `advisories`・`action`）と `claude-kitty doctor` に出す（[docs/config.md](docs/config.md#model_policyclaude-presence-離席中のサブエージェントのモデル)）。
 
 ### 修正
