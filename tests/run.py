@@ -4005,6 +4005,7 @@ SIDE_TESTS = {
     "mode_test": "Mode",
     "reboot_test": "Reboot",
     "pending_test": "Pending",
+    "copy_link_test": "CopyLink",
 }
 
 

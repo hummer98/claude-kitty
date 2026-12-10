@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+### 追加
+
+- `claude-copy-link` と `kitty/open-actions.conf`: 返答の `[見える文字](copy://パーセント符号化した中身)` を kitty で ctrl+shift+クリックすると、中身がクリップボードに入る（Wayland は `wl-copy`、X11 は `xclip`・`xsel`、macOS は `pbcopy`）。返答のコマンドや ID を、fullscreen の表示で選択せずに 1 回で写すため。手で置いた open-actions.conf の試しで Linux で動いたものを、リポジトリで管理して mac でも同じに使えるようにした。中身は stdin で渡してシェルを通さず、壊れた符号・NUL・kitty が切りうる長さ（1788 バイト超）は断る。`tools/install.sh --kitty` が `~/.config/kitty/open-actions.conf` にリンクを張る（自分のものがあれば上書きせず、写す 2 行を知らせる。[docs/copy-link.md](docs/copy-link.md)）。
+
 ## [0.9.11] - 2026-12-09
 
 ### 追加

@@ -15,7 +15,7 @@
 #                      waits = claude-waits（登録中の待ちをセッションに見せる。--hooks=waits と明示したときだけ。docs/waits.md）、
 #                      mode = claude-mode（ユーザーの活動のモード active / sleep。--hooks=mode と明示したときだけ。docs/mode.md）
 #   --kitty            kitty.conf の末尾に「include <リポジトリ>/kitty/claude-kitty.conf」を足し、
-#                      watcher と claude3.session のリンクを ~/.config/kitty に張る
+#                      watcher・claude3.session・open-actions.conf のリンクを ~/.config/kitty に張る
 #   --systemd          contrib/systemd のユニットを ~/.config/systemd/user に写して enable --now（Linux だけ）
 #   --launchd          contrib/launchd の LaunchAgent を ~/Library/LaunchAgents に写して launchctl bootstrap（macOS だけ）
 #   --statusline       ~/.claude/settings.json の statusLine に bin/claude-statusline を入れる（任意。--all には入らず、
@@ -268,9 +268,14 @@ step_kitty() {
 			mkdir -p "$KITTY_DIR" && replace_file "$(rp "$conf")" _append_include || fail "$conf を書き換えられない"
 		fi
 	fi
-	for f in claude_state_watcher.py claude3.session; do
+	for f in claude_state_watcher.py claude3.session open-actions.conf; do
 		if [ "$uninstall" = 1 ]; then unlink_one "$REPO/kitty/$f" "$KITTY_DIR/$f"; else link_one "$REPO/kitty/$f" "$KITTY_DIR/$f"; fi
 	done
+	# open-actions.conf は kitty が 1 つしか読まないので、自分のものがあれば上書きせず、写す行を知らせる
+	if [ "$uninstall" = 0 ] && { [ -L "$KITTY_DIR/open-actions.conf" ] || [ -e "$KITTY_DIR/open-actions.conf" ]; } &&
+		[ "$(rp "$KITTY_DIR/open-actions.conf")" != "$(rp "$REPO/kitty/open-actions.conf")" ]; then
+		note "! copy: のリンクを使うなら、$REPO/kitty/open-actions.conf の protocol copy と action の 2 行を、自分の $KITTY_DIR/open-actions.conf に写す（docs/copy-link.md）"
+	fi
 }
 
 # ---- systemd ----------------------------------------------------------------

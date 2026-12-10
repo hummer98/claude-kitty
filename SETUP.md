@@ -35,7 +35,7 @@ claude-kitty doctor                        # 足りないものと直し方
 |---|---|---|
 | `--links` | `bin/` の全コマンドを `~/.local/bin`（`$CLAUDE_KITTY_BIN_DIR`）にリンク。既にある別のファイルは上書きしない | このリポジトリを指すリンクだけ消す |
 | `--hooks[=state,lang,guard,relay,suffix,waits]` | `~/.claude/settings.json`（`$CLAUDE_CONFIG_DIR`）に hook を足す（中身は 5. と docs）。既定は `state,guard`。`lang`（claude-lang-check）は `--hooks=lang` と明示したときだけで、言語は設定の `lang.language` で決める。`relay`（claude-relay。7.）・`suffix`（claude-prompt-suffix。5. の終わり）・`waits`（claude-waits。[docs/waits.md](docs/waits.md)）も `--hooks=relay` などと明示したときだけ。既存のキーと hook は残し、同じツール・同じ引数の hook が既にあれば足さない（`claude-state` と `~/.local/bin/claude-state` は同じと数える）。書く前に `settings.json.bak-<日時>`、JSON が壊れていれば何もせず止める | 同じツールの hook を外す（手で入れたものも）。`--all --uninstall` は lang・relay・suffix・waits も外す |
-| `--kitty` | kitty.conf の末尾に `include $REPO/kitty/claude-kitty.conf`（macOS は `claude-kitty-macos.conf`）を足し（末尾なので、自分の `listen_on`・`enabled_layouts`・`allow_remote_control`・`filter_notification` は上書きされる。あれば先に「!」で見せる）、`claude_state_watcher.py` と `claude3.session` のリンクを張る。kitty.conf がこのリポジトリの `kitty/kitty.conf` へのリンクなら触らない | 足した行とリンクだけ外す |
+| `--kitty` | kitty.conf の末尾に `include $REPO/kitty/claude-kitty.conf`（macOS は `claude-kitty-macos.conf`）を足し（末尾なので、自分の `listen_on`・`enabled_layouts`・`allow_remote_control`・`filter_notification` は上書きされる。あれば先に「!」で見せる）、`claude_state_watcher.py`・`claude3.session`・`open-actions.conf`（copy: のリンク、[docs/copy-link.md](docs/copy-link.md)。自分のものがあれば上書きしない）のリンクを張る。kitty.conf がこのリポジトリの `kitty/kitty.conf` へのリンクなら触らない | 足した行とリンクだけ外す |
 | `--systemd` | `contrib/systemd/` のユニットを `~/.config/systemd/user/` に、パスを置き換えて写し、`daemon-reload` と `enable --now`（Linux だけ）。手で入れた中身の違うユニットは上書きしない | 自分が入れたユニットを止めて消す |
 | `--launchd` | `contrib/launchd/` の LaunchAgent を `~/Library/LaunchAgents/`（`$CLAUDE_KITTY_LAUNCH_AGENTS`）に、パス・PATH・HOME を置き換えて写し、`launchctl bootstrap gui/<uid>`（macOS だけ）。中身が変わったら `bootout` してから読み込み直す。手で入れた中身の違うものは上書きしない | 自分が入れたものを `launchctl bootout` して消す |
 | `--statusline` | 任意（`--all` には入らない）。`~/.claude/settings.json` の `statusLine` に `bin/claude-statusline` を入れる（5. の終わり、[docs/statusline.md](docs/statusline.md)）。`statusLine` が無いときだけで、別のものがあれば置き換えずに知らせる | claude-statusline の `statusLine` だけ外す（`--all --uninstall` でも） |
@@ -59,6 +59,9 @@ for f in claude-kitty claude-view claude-wait claude-browser claude-state claude
 ln -sfn "$REPO/kitty/kitty.conf"       ~/.config/kitty/kitty.conf
 ln -sfn "$REPO/kitty/claude3.session"  ~/.config/kitty/claude3.session
 ln -sfn "$REPO/kitty/claude_state_watcher.py" ~/.config/kitty/claude_state_watcher.py   # 状態の色の「完了（未読）」を戻す
+# copy: のリンクをクリップボードへ（自分の open-actions.conf があるなら、ln せずに中の 2 行を写す。docs/copy-link.md）
+ln -s "$REPO/bin/claude-copy-link" ~/.local/bin/claude-copy-link
+ln -s "$REPO/kitty/open-actions.conf" ~/.config/kitty/open-actions.conf
 ```
 
 - `~/.local/bin` が PATH に入っていること（`claude-wait` はセッションファイルの `bash -lic` から呼ばれるので、ログインシェルの PATH）。
