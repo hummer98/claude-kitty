@@ -1575,7 +1575,7 @@ class ParkedSession(Base):
             json.loads((self.sess_dir / "9.json").read_text())         # 前提: json が RecursionError を出す
         self.assertIsNone(gh.session_role(self.env, self.BG))
         self.assertIsNotNone(self.bash("svcctl --owner probe quit", session=self.BG))
-        with mock.patch.object(gh, "_parked_session_role", side_effect=MemoryError()):
+        with mock.patch("parked._parked_session_role", side_effect=MemoryError()):  # 引き方は lib/parked.py
             self.assertIsNone(gh.parked_session_role(self.env, self.BG))
 
     def test_other_role_session_side_by_side(self):

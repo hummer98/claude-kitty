@@ -9,6 +9,7 @@
   transcript_path の最後の usage から読む。
 - sub: N: 動いているサブエージェントの数（claude-state subagents と同じ）。
 - wait: N: 自分の役割（claude-state の記録の role）の claude-waits の active な待ちの数（0 なら省く。statusline.waits）。
+  記録に role が無ければ、背景ジョブに移ったセッションとして元の対話セッションの役割を使う（lib/parked.py）。
 - 週の使用量: rate_limits.seven_day の残り時間と %。設定 statusline.weekly_roles の役割だけ。
 
 行とは別に、rate_limits の 7 日・5 時間の % と戻る時刻を usage.json に書き出す（write_usage。設定 statusline.usage_file）。
@@ -218,6 +219,11 @@ def build(data, env, now, conf, state=None, config_error=False):
         from state import subagent_summary
         add(lambda: subagent_summary(rec, now, state.get("subagent_colors")))
     role = rec.get("role") if rec and isinstance(rec.get("role"), str) else None
+    if not role:
+        # 背景ジョブ（daemon）に移ったセッションは新しい session_id で、claude-state の記録が無い。claude-guard と
+        # 同じ規則で元の対話セッションの役割を引く（sessions を読むのは記録に role が無いときだけ。例外は None）
+        from parked import parked_session_role
+        role = parked_session_role(env, data.get("session_id")) or role
     if conf.get("waits", True) and role:
         from waits import status_line
         add(lambda: status_line(env, role))

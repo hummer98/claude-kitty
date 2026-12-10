@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+### 修正
+
+- `claude-statusline`: 背景ジョブ（daemon）に移ったセッションで、`wait: N` と週の使用量（`statusline.weekly_roles`）が出なくなっていた。新しい session_id には claude-state の記録が無く、名前も `dev-a (2)` になって役割が引けなかったため。記録に role が無いときだけ、0.9.11 の `claude-guard` と同じ規則（`sessions/<pid>.json` の `jobId` と `parkedJobId`、当たりが 1 つに決まらなければ使わない）で元の対話セッションの役割を引く。規則は `lib/parked.py` にまとめ、2 つのツールで共有する（[docs/statusline.md](docs/statusline.md)）。
+
 ## [0.9.12] - 2026-12-11
 
 ### 追加

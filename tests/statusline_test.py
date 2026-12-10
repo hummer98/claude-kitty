@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -288,6 +289,95 @@ class Cli(Env):
     def test_missing_transcript_in_cli(self):
         data = {"session_name": "x", "transcript_path": str(self.d / "none.jsonl")}
         self.assertEqual(self.cli(json.dumps(data).encode()), (0, "x"))
+
+
+class ParkedRole(Env):
+    """背景ジョブ（daemon）に移ったセッション: 新しい session_id で claude-state の記録が無く、名前は「lead (2)」。
+    sessions/<pid>.json の jobId（bg）と parkedJobId（interactive）の組で元の役割を引く（claude-guard と同じ規則）。"""
+    PARENT = "parent-1"
+    BG = "bg-1"
+
+    def setUp(self):
+        super().setUp()
+        self.env["XDG_STATE_HOME"] = str(self.d / "state")
+        self.cfg.write_text(json.dumps({"view": {"left": "lead"}, "relay": {"receivers": ["left"]}}))
+        self.sess_dir = self.d / "home" / ".claude" / "sessions"
+        self.sess_dir.mkdir(parents=True)
+        self.record(self.PARENT, state="idle", role="lead")
+        import waits as W
+        W.add(self.env, "k1", role="lead", why="返事を待つ", then="読む", when_cmd="true", expires="2d")
+
+    def sess(self, file_pid, **data):
+        (self.sess_dir / f"{file_pid}.json").write_text(json.dumps(data))
+
+    def interactive(self, pid=100, sid=PARENT, parked="job1"):
+        self.sess(pid, pid=pid, sessionId=sid, kind="interactive", name="lead", parkedJobId=parked)
+
+    def bg(self, pid=200, sid=BG, job="job1"):
+        self.sess(pid, pid=pid, sessionId=sid, kind="bg", name="lead (2)", jobId=job)
+
+    def line(self, sid=BG, name="lead (2)"):
+        data = {"session_id": sid, "session_name": name, "model": {"display_name": "Opus"},
+                "rate_limits": weekly(10, 4_000_000_000)}
+        rc, out = self.cli(json.dumps(data).encode())
+        self.assertEqual(rc, 0)
+        return out
+
+    def test_bg_session_gets_parent_role(self):
+        self.interactive()
+        self.bg()
+        parts = self.line().split(" | ")
+        self.assertEqual(parts[:3], ["lead (2)", "Opus", "wait: 1"])  # 表示する名前は変えない
+        self.assertTrue(parts[3].endswith(" 10%"), parts)
+        self.assertEqual(len(parts), 4)
+
+    def test_ambiguous_or_missing_match_shows_nothing_extra(self):
+        cases = {
+            "no bg record": lambda: self.interactive(),
+            "no parent": lambda: self.bg(),
+            "two parents": lambda: (self.interactive(), self.interactive(pid=101, sid="parent-2"), self.bg()),
+            "two jobs": lambda: (self.interactive(), self.bg(), self.bg(pid=201, job="job2")),
+            "job mismatch": lambda: (self.interactive(parked="other"), self.bg()),
+        }
+        for label, setup in cases.items():
+            with self.subTest(label):
+                for f in self.sess_dir.glob("*.json"):
+                    f.unlink()
+                setup()
+                self.assertEqual(self.line(), "lead (2) | Opus")
+
+    def test_broken_sessions_do_not_crash(self):
+        self.interactive()
+        self.bg()
+        (self.sess_dir / "300.json").write_text("{broken")
+        (self.sess_dir / "301.json").write_text("")
+        (self.sess_dir / "302.json").write_text("[1, 2]")
+        self.assertEqual(self.line().split(" | ")[2], "wait: 1")          # 壊れたファイルは飛ばして引ける
+        (self.sess_dir / "303.json").write_text("[" * 200000 + "]" * 200000)  # 深い入れ子（RecursionError）
+        self.assertEqual(self.line(), "lead (2) | Opus")                   # claude-guard と同じく分からない扱い、行は出る
+        (self.sess_dir / "303.json").unlink()
+        (self.sess_dir / "200.json").write_text(json.dumps({"kind": "bg", "sessionId": self.BG, "jobId": 5}))
+        self.assertEqual(self.line(), "lead (2) | Opus")
+        import shutil
+        shutil.rmtree(self.sess_dir)
+        self.sess_dir.write_text("not a dir")
+        self.assertEqual(self.line(), "lead (2) | Opus")
+
+    def test_ordinary_session_unchanged_and_sessions_not_read_when_role_known(self):
+        self.interactive()
+        self.bg()
+        self.record(self.BG, state="idle", role="other")  # 自分の記録の role が勝つ
+        st = {"record": {"state": "idle", "role": "other"}, "colors": {}, "subagent_colors": None}
+        c = conf(weekly_roles=["lead"])
+        data = {"session_id": self.BG, "session_name": "lead (2)", "rate_limits": weekly(10)}
+        import parked
+        with mock.patch.object(parked, "parked_session_role", side_effect=AssertionError("sessions を読んだ")):
+            self.assertEqual(SL.build(data, self.env, NOW, c, st), "lead (2)")
+        # 背景ジョブでないふつうのセッション（記録に role が無い・bg の記録も無い）は今までどおり
+        plain = {"session_id": "plain-1", "session_name": "dev-a", "rate_limits": weekly(10)}
+        self.assertEqual(SL.build(plain, self.env, NOW, c, None), "dev-a")
+        self.assertEqual(SL.build({"session_name": "lead", "rate_limits": weekly(10)}, self.env, NOW, c, None),
+                         "lead | 2d4h 10%")
 
 
 def limits(seven=None, seven_reset=None, five=None, five_reset=None):

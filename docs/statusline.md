@@ -17,6 +17,7 @@ dev-a | Opus | ctx 380k | sub: 2 | wait: 1 | 2d4h 41.2%
 
 - 名前の色と `sub: N` は claude-state の hook（[SETUP.md の 5.](../SETUP.md#5-状態の色claude-state)）が入っているときだけ。無ければ名前は色なし、`sub` は出ない。
 - 週の使用量は設定 `statusline.weekly_roles` の役割だけに出す（既定 `["left"]` = `view.left` の統括。アカウントで 1 つの数なので、全員に出すと同じものが並ぶだけのため。全員なら `["*"]`）。`rate_limits` は claude.ai の Pro / Max などの契約で、最初の応答のあとにだけ来る。無ければ省く。
+- 背景ジョブ（daemon）に移ったセッションは新しい session_id で claude-state の記録が無いので、記録に `role` が無いときだけ、[claude-guard](guard-hook.md) と同じ規則（`sessions/<pid>.json` の `jobId` と `parkedJobId`）で元の対話セッションの役割を引き、`wait: N` と週の使用量に使う（名前は `dev-a (2)` のまま。当たりが 1 つに決まらなければ出さない）。
 - しきい値と色は設定 `statusline`（[config.md](config.md#statuslineclaude-statusline-ステータス行)）。
 
 ## 会話の長さ
