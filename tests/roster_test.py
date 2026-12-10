@@ -1289,6 +1289,36 @@ json.dump({{"waiter_pid": pid, "wait_id": {SID_A!r}, "session_id": {SID_A!r}, "c
         for bad in ("close-window", "close-tab", "send-text", "send-key"):
             self.assertNotIn(bad, flat)
 
+    def test_restore_into_maximized_tab_only_adds(self):
+        # 統括のタブが最大化中（stack）: restore が起こした役は standby に開き、claude-view rows が統括のタブへ
+        # 移すだけ（並べ替え・最大化の解除はしない）。roster は終了コード 0 のまま
+        roster = {"version": 1, "saved_at": 1.0, "left": "lead",
+                  "tabs": [{"title": "main", "roles": ["lead", "a", "b"], "rows": [["a", "b"]]}],
+                  "sessions": {"lead": {"session_id": SID_L, "cwd": "/l"}, "a": {"session_id": SID_A, "cwd": "/a"},
+                               "b": {"session_id": SID_B, "cwd": "/b"}}}
+        (self.d / "data/roster.json").write_text(json.dumps(roster))
+        main = [dict(win(1, "lead", []), is_active=False), dict(win(2, "a", []), is_active=True)]
+        tabs = [{"id": 1, "title": "main", "layout": "stack", "windows": main,
+                 "groups": [{"id": w["id"], "windows": [w["id"]]} for w in main], "layout_state": {"class": "Stack"}},
+                {"id": 2, "title": "standby", "layout": "splits", "windows": [], "groups": [],
+                 "layout_state": {"class": "Splits", "pairs": {}}}]
+        (self.d / "ls.json").write_text(json.dumps([{"id": 1, "wm_class": "kitty-claude", "tabs": tabs}]))
+        added = self.d / "added.json"
+        added.write_text(json.dumps(win(7, "b", [])))
+        self.env["FAKE_LAUNCH_ADDS"] = str(added)
+        r = self.roster("restore")
+        self.assertIn("並べ直す: claude-view rows 'a,b'", r.stdout)
+        self.assertIn("最大化中（stack）なので並べ替えは省いた", r.stderr)
+        calls = [json.loads(x) for x in self.klog.read_text().splitlines()]
+        launch = next(c for c in calls if c[:1] == ["launch"])
+        self.assertIn("standby", " ".join(launch))  # 統括のタブでなく standby に開く
+        after = calls[calls.index(launch) + 1:]
+        self.assertIn(["detach-window", "--match", "id:7", "--target-tab", "id:1", "--stay-in-tab"], after)
+        self.assertIn(["action", "--match", "id:2", "nth_window", "-1"], after)  # 最大化して見えていた a を前に戻す
+        flat = json.dumps(after)
+        for bad in ("layout_action", "goto-layout", "focus-window", "close-window", "send-text"):
+            self.assertNotIn(bad, flat)
+
     def pinned_restore(self, ls_roles, main_tab=True):
         cfg = json.loads((self.d / "config.json").read_text())
         cfg["view"]["pinned"] = ["c"]

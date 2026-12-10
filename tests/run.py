@@ -4037,6 +4037,7 @@ SIDE_TESTS = {
     "presence_test": "Presence",
     "disk_watch_test": "Disk",
     "hot_test": "Hot",
+    "stack_test": "Stack",
     "active_test": "Active",
     "waitfor_test": "WaitFor",
     "statusline_test": "Statusline",

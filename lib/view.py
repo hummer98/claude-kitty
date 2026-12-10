@@ -18,19 +18,48 @@ def current_rows(tab, left, fraction):
 
     fraction(tab, window_id) → (x, y, w, h)。上端の y が同じペインを同じ段とみなす。
     """
-    cells = []
+    return read_rows(tab, left, fraction)[0]
+
+
+def read_rows(tab, left, fraction, edge=None):
+    """current_rows と同じ段組みと、統括の列に入っていて段に読めない role（読む順）の組を返す。
+
+    edge は統括の列の右の境目の x（geometry.left_column_edge）。それより左にいるペインは段に入れない。
+    最大化（stack）の間に足したペインは、splits に戻ると統括の列を割って入ることがあり、そのまま読むと
+    1 段目の先頭に見えて、並べ直しで段の形が崩れるため。edge が None なら今までどおり全員を段に読む。
+    """
+    cells, strays = [], []
     for w in tab.get("windows", []):
         role = (w.get("user_vars") or {}).get("role")
         if not role or role == left:
             continue
         x, y, _, _ = fraction(tab, w["id"])
-        cells.append((round(y, 2), x, role))
+        (strays if edge is not None and x < edge - 1e-6 else cells).append((round(y, 2), x, role))
     rows, last_y = [], None
     for y, x, role in sorted(cells):
         if y != last_y:
             rows.append([])
             last_y = y
         rows[-1].append(role)
+    return rows, [role for _, _, role in sorted(strays)]
+
+
+def place_strays(rows, strays, balance=False):
+    """統括の列に入っていた strays を段に戻す（read_rows）。
+
+    balance（equalize --balance）なら読む順の最後（最後の段の右端）に足す。あとの balance_rows が
+    段の数を保ったまま切り直すので、段の人数がそろう。そうでなければ add と同じく人数の少ない段の右端に
+    足す（引数なしの equalize は段の人数を変えない作りなので、増えるのはその段の 1 人ずつだけにする）。
+    """
+    rows = [list(r) for r in rows]
+    if balance:
+        if rows:
+            rows[-1].extend(strays)
+        elif strays:
+            rows = [list(strays)]
+        return rows
+    for role in strays:
+        rows = add_role(rows, role)
     return rows
 
 
@@ -162,6 +191,35 @@ def plan(left, rows, main_roles):
         for j in range(len(row) - 1):
             ops += [("focus", row[j]), ("bias", round(100 / (len(row) - j)))]
     return ops + [("focus", left)]
+
+
+def is_stack(tab):
+    """タブが stack レイアウト（ユーザーが toggle_layout stack で入力中のペインを最大化している）か。"""
+    return str(tab.get("layout") or "").partition(":")[0] == "stack"
+
+
+def stack_plan(left, rows, tab_roles, front=None, remove=None):
+    """統括のタブが最大化中（stack）のときの操作の列。足すのと明示の remove だけで、並べ替えはしない。
+
+    利用者の決定「最大化しているときはpaneの追加だけしてもらって、再レイアウトは自分でキーで打つ、でいいんですが」。
+    stack の間は splits の木が ls に出ず段を読めないので、段の入れ替え・rotate・bias は送らない。
+    - ("add", role): rows にいて統括のタブにいない役を、統括のタブへ移す（--stay-in-tab で、利用者のいるタブを変えない）。
+      kitty は移したペインをタブの入力先にする（stack ではそれが前に出る）ので、移すたびに
+      ("front", window id) で、最大化して見えていたペインへ戻す（front が None なら戻さない）。
+    - ("park", role): remove の役を standby へ下げる（統括のタブにいるときだけ）。
+    tab_roles はいま統括のタブにいる役（left を除く）。
+    """
+    ops = []
+    for row in rows:
+        for role in row:
+            if role == left or role in tab_roles:
+                continue
+            ops.append(("add", role))
+            if front is not None:
+                ops.append(("front", front))
+    if remove is not None and remove != left and remove in tab_roles:
+        ops.append(("park", remove))
+    return ops
 
 
 def overlay_ids(tab):

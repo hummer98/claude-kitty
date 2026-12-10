@@ -333,6 +333,19 @@ class HotCli(unittest.TestCase):
         self.assertTrue(any(c[0] == "detach-window" for c in ch[1:]))
         self.assertEqual(self.st()["layout"], "splits")
 
+    def test_hot_from_stack_is_unchanged(self):
+        # 最大化中（stack）に hot: 今までどおり tall で出し、もう一度で splits に戻す（splits の木はタブごとに
+        # 残っているので崩れない。kitty 0.51 の layout/interface.py の create_layout_object_for の cache）
+        self.set_state(layout="stack", active=4)
+        r = self.run_view("hot", "4")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("最大化中", r.stderr)
+        st = self.st()
+        self.assertEqual((st["layout"], st["order"][:2], st["active"]), ("tall", [1, 4], 4))
+        r = self.run_view("hot", "4")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.st()["layout"], "splits")
+
     def test_splits_commands_do_not_touch_layout(self):
         r = self.run_view("equalize")
         self.assertEqual(r.returncode, 0, r.stderr)
