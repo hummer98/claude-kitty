@@ -20,7 +20,8 @@ import re
 import shlex
 import time
 
-from view import current_rows, left_percent, overlay_ids, pin_rows
+from geometry import left_column_edge
+from view import left_percent, overlay_ids, pin_rows, place_strays, read_rows, split_two
 
 MARK = "● "  # claude-state が待受中のペインのいるタブの題に付ける印（lib/state.py の MARK と同じ）
 
@@ -264,13 +265,50 @@ def build_roster(osw_list, sessions, left, fraction, conf_models=None, settings_
                 # 入れなかったペイン（ignore など）は段組みからも外す（位置は元のタブの分割の木で計算する）
                 kept = dict(tab, windows=[w for w in tab.get("windows", [])
                                           if (w.get("user_vars") or {}).get("role") in roles])
-                t["rows"] = current_rows(kept, left, fraction)
+                t["rows"], unread = tab_rows(kept, left, fraction)
+                if unread:
+                    t["rows_unread"] = True  # carry_over が前に保存した段組みに戻す
             tabs.append(t)
     # 統括のいるタブを先頭に（復元のとき main タブとして最初に作る）
     tabs.sort(key=lambda t: 0 if "rows" in t else 1)
     dedupe_ids(entries)
     return {"version": VERSION, "saved_at": now, "left": left, "tabs": tabs, "sessions": entries,
             "skipped": skipped}
+
+
+UNREADABLE_LAYOUTS = ("stack", "tall")
+
+
+def tab_rows(tab, left, fraction):
+    """統括のタブの段組みと、木から読めなかったか（True なら仮の値）の組。
+
+    stack（最大化中）と tall（claude-view hot）の間は splits の分割の木が ls に出ず、位置からはでたらめな段に
+    なる。そのまま保存すると次の restore・reboot がその形を作るので、仮の値（タブの並びを 2 段に分けたもの。
+    claude-view all と同じ形）を返し、carry_over で前に保存した段組みに戻す。
+    splits では claude-view と同じく、最大化の間に足されて統括の列に入ったペインを段の先頭にせず、
+    引数なしの equalize と同じ場所（人数の少ない段の右端）に置く。
+    """
+    if str(tab.get("layout") or "").partition(":")[0] in UNREADABLE_LAYOUTS:
+        skip = overlay_ids(tab)
+        roles = [(w.get("user_vars") or {}).get("role") for w in tab.get("windows", []) if w.get("id") not in skip]
+        return split_two([r for r in roles if r and r != left]), True
+    left_id = next((w.get("id") for w in tab.get("windows", []) if (w.get("user_vars") or {}).get("role") == left), None)
+    rows, strays = read_rows(tab, left, fraction, left_column_edge(tab, left_id))
+    return place_strays(rows, strays), False
+
+
+def _keep_saved_rows(tabs, old, left):
+    """rows_unread の付いたタブ（tab_rows が仮の値を入れた）の段組みを、前の名簿の段組みに戻す（tabs を書き換える）。
+
+    前の名簿に段組みが無い（初めての保存、統括が変わった）ときは仮の値のまま（段組みが無いと restore が
+    統括のタブを並べ直さず、セッションファイルも統括のタブを割らないため、無いよりは近い形を残す）。
+    """
+    prev = None
+    if old and old.get("left") == left:
+        prev = next((t["rows"] for t in old.get("tabs", []) if isinstance(t.get("rows"), list)), None)
+    for t in tabs:
+        if t.pop("rows_unread", False) and prev is not None:
+            t["rows"] = [list(r) for r in prev]
 
 
 def dedupe_ids(entries):
@@ -305,7 +343,9 @@ def carry_over(new, old, now, keep_seconds, drop_absent=False):
       ただし、その ID をいまほかの役割が開いていれば残さない（同じ ID を 2 人に持たせない。会話はそちらにある）。
     """
     if not old or not isinstance(old.get("sessions"), dict):
-        return new
+        tabs = [dict(t) for t in new["tabs"]]
+        _keep_saved_rows(tabs, None, new.get("left"))
+        return dict(new, tabs=tabs)
     out = dict(new)
     sess = {k: dict(v) for k, v in new["sessions"].items()}
     _drop_fork_source_ids(sess, old["sessions"])
@@ -329,6 +369,7 @@ def carry_over(new, old, now, keep_seconds, drop_absent=False):
                 and (not prev.get("session_id") or prev.get("session_id") == e.get("session_id"))):
             e["forked_from"] = dict(prev["forked_from"])
     tabs = [dict(t, roles=list(t["roles"])) for t in new["tabs"]]
+    _keep_saved_rows(tabs, old, new.get("left"))
     # 寝ている役割はタブに載っていなくても拾う（手で直した名簿などで、タブから漏れても失わないように）
     listed = [(t_old.get("title"), role) for t_old in old.get("tabs", []) for role in t_old.get("roles", [])]
     seen = {r for _, r in listed}

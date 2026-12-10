@@ -29,7 +29,10 @@ claude-roster show [--from FILE]   # 名簿の中身
 集めるもの:
 
 - `kitten @ ls`: ペインの user var `role`・window id・タブ・分割の木。統括（`view.left`）のいるタブは、左の列を除いた右側を
-  段（上から）× 横（左から）で記録する（`claude-view rows` の形。`lib/view.py` の `current_rows`）。ほかのタブは並び順。
+  段（上から）× 横（左から）で記録する（`claude-view rows` の形。`lib/roster.py` の `tab_rows`）。ほかのタブは並び順。
+  統括のタブが最大化中（`stack`）か `hot`（`tall`）の間は分割の木が読めないので、段組みは前に保存した値のまま残す（前の名簿が無ければ、
+  タブの並びを 2 段に分けた仮の値）。解除のあとに統括の列に入っているペイン（最大化の間に足したもの）は、段の先頭にせず
+  `claude-view equalize` と同じく人数の少ない段の右端に記録する。
   role の無いペイン、overlay（`claude-show` の画像など）、名前に空白・`,`・`/`・引用符を含む role、設定の `roster.ignore` は入れない。
 - `~/.claude/sessions/<pid>.json`: ペインの前面のプロセスの pid と結び付けて、sessionId・cwd・name・kind・status を読む
   （`/clear` で ID が変わっても pid で追える）。JSON の無い claude（背景セッションの前面など）はコマンド行の `--resume` の ID で探す。
@@ -89,7 +92,8 @@ systemctl --user daemon-reload && systemctl --user enable --now claude-roster-sa
   統括のタブの 1 段目の先頭に開く。`--dry-run` はファイルを表示するだけ。
 - **kitty が動いていて一部だけ欠けているとき**: `kitten @ launch --keep-focus` で欠けた役割だけ足し（統括のタブの役割は standby タブへ、
   ほかは名簿のタブへ。`view.pinned` の役割は、並べ直しが走るとき（統括とそのタブがあるとき）だけ standby タブへ）、統括のタブの役割を足したときだけ `claude-view rows` で並べ直す。足したのが pinned だけなら、保存した段組みには戻さず `claude-view equalize`（いまの並びのまま、pinned を 1 段目の先頭に置く）。新しいペインの環境は kitty のもの
-  （呼んだ claude の `CLAUDE_*` は入らない）。
+  （呼んだ claude の `CLAUDE_*` は入らない）。統括のタブが最大化中（kitty の `stack`）なら、`claude-view` は並べ直さず、
+  standby に開いた役を統括のタブへ移すだけ（最大化して見えているペインはそのまま。解除してから `claude-view equalize --balance`）。
 - ペインはあるが claude がいない（シェルに戻った）役割は開かない（ペインを作らないので）。そのペインで `claude-wait <役割> <ID>` を打つ。
 - kitty が落ちた直後は、claude の後片付けが終わらず「いま動いている」と見えることがある。数秒後にもう一度 `restore` する。
 - 保存の前からペインが無かった役割（`absent_since`）は、`--include-absent` か役割を名指ししたときだけ開く。

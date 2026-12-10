@@ -8,13 +8,18 @@
   claude-view add ROLE [--row N]     いまの配置に ROLE を足す（既定は人数の少ない段、N は上から 0,1,…）
   claude-view remove ROLE            ROLE を standby タブへ下げる
   claude-view swap A B               A と B の位置を入れ替える（片方が standby なら、もう片方と交代）
-  claude-view equalize               いまの配置のまま等分割にそろえる
+  claude-view equalize [--balance]   いまの配置のまま等分割にそろえる。--balance は段の数を保ったまま段ごとの
+                                     人数もそろえる（読む順に並べて段の数で切り直す。6/4 → 5/5、余りは上の段から）
   claude-view rows "a,b/c"           任意の段組み（/ で段、, で横並び）
   claude-view status                 いまの配置
   claude-view hot WINDOW_ID|ROLE     そのペインを統括の右の 2 列目に縦 100% で出す（kitty の tall レイアウト）。
                                      もう一度（tall のまま、出したペインか統括に）すると元の splits の配置に戻す。
                                      kitty.conf の map から `launch --type=background … hot @active-kitty-window-id` で呼ぶ
 どの操作も最後は等分割（段ごとに幅を等しく、統括の左の列も 1 列分）にそろえる。
+統括のタブが最大化中（kitty の stack。super+shift+enter）のときは並べ替えず、最大化も解かない: その操作が統括のタブに
+出す役のうち、ほかのタブにいるものを統括のタブへ移すだけ（見えているペインと入力先は変えない）。remove ROLE は standby へ
+下げるだけ。stderr に 1 行出して終了コード 0。解除したあとの equalize --balance が、統括の列に入ったペインを段の最後に
+足して並べ直す（引数なしの equalize は人数の少ない段に足す）。
 設定の view.pinned の役割は統括と同じく常時表示: どの操作のあとも右側の 1 段目の先頭（複数ならその順）に置き、
 focus・remove などで standby に下げない（kitty にいなければ警告して続ける）。
   共通: --left ROLE（既定は設定の view.left か $CLAUDE_VIEW_LEFT、無ければ main）、--to SOCKET、--dry-run、
@@ -39,13 +44,13 @@ sys.path.insert(0, str(HERE / "lib"))
 import time  # noqa: E402
 
 from config import kitten_path, load_view_config  # noqa: E402
-from geometry import tab_pane_fraction  # noqa: E402
+from geometry import left_column_edge, tab_pane_fraction  # noqa: E402
 from guard import guarded_in_front as _guarded_in_front  # noqa: E402
 from kstate import Kitten, refresh_marks, state_dir, state_lock  # noqa: E402
 from rundir import live_kitty_sockets, runtime_dir  # noqa: E402
-from view import (active_pins, add_role, column_of, current_rows, find_window, focused_window,  # noqa: E402
-                  is_hot, overlay_ids, parse_rows, pin_rows, plan, remove_role, role_window, split_two,
-                  swap_roles, validate)
+from view import (active_pins, add_role, balance_rows, column_of, find_window, focused_window,  # noqa: E402
+                  is_hot, is_stack, overlay_ids, parse_rows, pin_rows, place_strays, plan, read_rows, remove_role,
+                  role_window, split_two, stack_plan, swap_roles, validate)
 
 KITTEN = kitten_path(os.environ)
 STANDBY = "standby"
@@ -165,6 +170,17 @@ def execute(sock, ops, main_tab_id, roles, dry):
                    "--tab-title", STANDBY, "--create-if-missing", "--stay-in-tab")
         elif kind == "bring":
             kitten(sock, "detach-window", "--match", f"id:{roles[op[1]]}", "--target-tab", f"id:{main_tab_id}")
+        elif kind == "add":
+            # 最大化中（stack）に足す: --stay-in-tab で、利用者のいるタブ（ほかのタブにいればそのタブ）を変えない
+            kitten(sock, "detach-window", "--match", f"id:{roles[op[1]]}", "--target-tab", f"id:{main_tab_id}",
+                   "--stay-in-tab")
+        elif kind == "front":
+            # 移したペインがタブの入力先になって前に出るので、直前の入力先（最大化して見えていたペイン）へ戻す。
+            # focus-window はタブと OS の窓まで切り替えるので使わない。nth_window は --match のペインのタブに効き、
+            # タブ・OS の窓の切り替えはしない（kitty 0.51 の rc/action.py・Tab.nth_window）。
+            # 移す操作と戻す操作の間（kitten @ 1 回分）は移したペインが前に出て、打った文字がそこに入りうる。
+            # kitty 0.51 の rc には入力先にせずに移す手段が無い（WindowList.add_window の make_active）ので、すぐ続けて送る
+            kitten(sock, "action", "--match", f"id:{op[1]}", "nth_window", "-1")
         elif kind == "focus":
             kitten(sock, "focus-window", "--match", f"id:{roles[op[1]]}")
         elif kind == "rotate":
@@ -265,8 +281,11 @@ def main(argv=None):
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--force", action="store_true", help="保護する窓（view.guard）が前面でも実行する")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for name in ("all", "restore", "status", "equalize"):
+    for name in ("all", "restore", "status"):
         sub.add_parser(name)
+    p = sub.add_parser("equalize")
+    p.add_argument("--balance", action="store_true",
+                   help="段の数を保ったまま、段ごとの人数もそろえる（差は 1 まで、余りは上の段から）")
     p = sub.add_parser("focus"); p.add_argument("role")
     p = sub.add_parser("pair"); p.add_argument("top"); p.add_argument("bottom")
     p = sub.add_parser("rows"); p.add_argument("spec")
@@ -292,7 +311,10 @@ def main(argv=None):
     smap = role_map(snapshot)
     if args.left not in smap:
         die(f"{args.left} が kitty に見つからない")
-    if smap[args.left][1].get("layout") == "tall":
+    stack = is_stack(smap[args.left][1])
+    if stack:
+        pass  # 最大化中（stack）は splits に戻さない（並べ替えずに、足すのと remove だけを下で行う）
+    elif smap[args.left][1].get("layout") == "tall":
         # hot で tall にしたままのタブ。並べ替えは splits の分割の木が前提なので、先に splits に戻す
         if args.dry_run:
             # tall の位置からは段を正しく読めない（2 列目と右の列の上が同じ段に見える）ので、ここで止める
@@ -307,7 +329,19 @@ def main(argv=None):
             smap = role_map(snapshot)
             if args.left not in smap:
                 die(f"{args.left} が kitty に見つからない")
-    now = current_rows(smap[args.left][1], args.left, tab_pane_fraction)
+    left_tab = smap[args.left][1]
+    strays = []
+    if stack:
+        # stack の間は splits の木が ls に出ず、位置から段を読めない（neighbors は並びの前後だけ）。
+        # 段は使わないので、統括のタブにいる役を 1 段に並べたものを「いま」とする（足すべき役を決めるためだけ）
+        tab_roles = [r for r, (_, t) in smap.items() if t is left_tab and r != args.left]
+        now = [tab_roles] if tab_roles else []
+    else:
+        now, strays = read_rows(left_tab, args.left, tab_pane_fraction,
+                                left_column_edge(left_tab, smap[args.left][0]))
+        # 最大化の間に足したペインは、解除すると統括の列を割って入る（kitty の Pair.balanced_add）。
+        # 段に読めないので、段の最後（--balance）か人数の少ない段に足して、統括を左の列の縦 100% に戻す
+        now = place_strays(now, strays, balance=args.cmd == "equalize" and args.balance)
     others = [r for r in smap if r != args.left and all(r not in row for row in now)]
     try:
         rows = {"all": lambda: split_two([r for row in now for r in row] + others),
@@ -339,13 +373,19 @@ def main(argv=None):
     pinned_rows = pin_rows(rows, pins)
     moved = pins and pinned_rows != rows
     rows = pinned_rows
+    balanced = False
+    if args.cmd == "equalize" and args.balance:
+        # pinned を先頭へ移したあとで切り直す（先に切ると、移した分だけ 1 段目が増えて偏りが残る）
+        balanced_rows = balance_rows(rows)
+        balanced = balanced_rows != rows
+        rows = balanced_rows
 
     if not args.dry_run and not args.force and guarded_in_front(conf["guard"]):
         die("保護する窓（view.guard）が前面にあるので何もしない（--force で実行）", 2)
     if spec_error:
         die(spec_error)
-    if moved:  # 何もしないとき（保護する窓が前面）には出さない
-        print("常時表示（view.pinned）を 1 段目の先頭に置いた: " + "/".join(",".join(r) for r in rows))
+    if stack:
+        return run_stack(sock, args, rows, pins)
 
     # 同時に 2 つ並べ替えると形が崩れるので 1 つずつ
     take_lock()
@@ -356,6 +396,19 @@ def main(argv=None):
     except ValueError as e:
         die(str(e))
     left_id, main_tab = rmap[args.left]
+    if is_stack(main_tab):
+        # ロックを待つ間に利用者が最大化した。木から読んだ並べ替え（focus-window・rotate・bias）を送ると
+        # 前のペインが入れ替わるので、足すだけにする
+        return run_stack(sock, args, rows, pins)
+    # 知らせは並べ替えると決まってから出す（ロックを待つ間に最大化されて足すだけになったときに、しなかったことを出さない）。
+    # 統括の列に入っていたペインは、段に足したときだけ（rows で名前が無い・remove の相手なら段に入らない）
+    back = [r for r in strays if any(r in row for row in rows)]
+    if back:
+        print("統括の列に入っていたペインを段に戻した: " + ", ".join(back))
+    if moved:  # 何もしないとき（保護する窓が前面）には出さない
+        print("常時表示（view.pinned）を 1 段目の先頭に置いた: " + "/".join(",".join(r) for r in pinned_rows))
+    if balanced:
+        print("段の人数をそろえた: " + "/".join(",".join(r) for r in rows))
     # overlay（claude-show の画像など）は重ねた先のペインと一緒に動くので数えない
     main_roles = [w.get("user_vars", {}).get("role") for w in main_tab["windows"] if w["id"] not in overlay_ids(main_tab)]
     if None in main_roles:
@@ -374,6 +427,43 @@ def main(argv=None):
         execute(sock, ops, main_tab["id"], roles, False)
         refresh_marks(kit, d, args.left)
     status(sock)
+
+
+STACK_NOTE = "最大化中（stack）なので並べ替えは省いた。解除してから ctrl+shift+l（equalize --balance）で並べ直す"
+
+
+def run_stack(sock, args, rows, pins):
+    """統括のタブが最大化中（stack）: rows にいて統括のタブにいない役を移すのと、明示の remove だけ（view.stack_plan）。
+
+    最大化は解かず、並べ替え・大きさの調整は送らない（利用者の決定「最大化しているときはpaneの追加だけしてもらって、
+    再レイアウトは自分でキーで打つ、でいいんですが」）。終了コードは 0（claude-roster の restore を失敗にしない）。
+    """
+    print(f"claude-view: {STACK_NOTE}", file=sys.stderr)
+    take_lock()
+    osw_list = ls(sock)
+    rmap = role_map(osw_list)
+    try:
+        validate(args.left, rows, rmap.keys())
+    except ValueError as e:
+        die(str(e))
+    left_id, main_tab = rmap[args.left]
+    tab_roles = [r for r, (_, t) in rmap.items() if t is main_tab and r != args.left]
+    front = next((w["id"] for w in main_tab.get("windows") or [] if w.get("is_active")), None)
+    remove = args.role if args.cmd == "remove" and args.role not in pins else None
+    ops = stack_plan(args.left, rows, tab_roles, front=front, remove=remove)
+    roles = {r: wid for r, (wid, _) in rmap.items()}
+    if args.dry_run or not ops:
+        execute(sock, ops, main_tab["id"], roles, True)
+        return 0
+    # standby を題で探す（park）前に「●」を外す。足したあとに付け直す（並べ替えるときと同じ）
+    d = state_dir()
+    kit = Kitten(KITTEN, sock)
+    with state_lock(d, timeout=5.0):
+        refresh_marks(kit, d, args.left, clear=True)
+        execute(sock, ops, main_tab["id"], roles, False)
+        refresh_marks(kit, d, args.left)
+    status(sock)
+    return 0
 
 
 def run_hot(args, conf):

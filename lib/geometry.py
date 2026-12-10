@@ -96,6 +96,33 @@ def tab_pane_fraction(tab, window_id):
     return pane_fraction(tab.get("windows", []), window_id)
 
 
+def _leaves(pairs):
+    if isinstance(pairs, int):
+        return {pairs}
+    if not isinstance(pairs, dict):
+        return set()
+    return _leaves(pairs.get("one")) | _leaves(pairs.get("two"))
+
+
+def left_column_edge(tab, left_window_id):
+    """splits の根が左右の分割で、統括（left_window_id）が左側にいるとき、その境目の x（割合）。ほかは None。
+
+    最大化（stack）の間に足したペインは、splits に戻ると kitty が木の釣り合う所に入れる（Pair.balanced_add）。
+    根が「統括 | 右側」なら統括の葉を割って左の列に入る（kitty 0.51 の layout/splits.py）。そのペインは
+    統括の列の中にいて段として読めないので、境目より左にいるものを段から外して扱う（claude-view equalize）。
+    """
+    state = tab.get("layout_state") or {}
+    root = state.get("pairs") if state.get("class") == "Splits" else None
+    if not isinstance(root, dict) or root.get("one") is None or root.get("two") is None:
+        return None
+    if not root.get("horizontal", True):
+        return None
+    group = next((g["id"] for g in tab.get("groups", []) if left_window_id in g.get("windows", [])), None)
+    if group is None or group not in _leaves(root.get("one")):
+        return None
+    return root.get("bias", 0.5)
+
+
 def right_area_fraction(tab, left_window_id=None):
     """タブの左の列（統括のペイン left_window_id）を除いた右側全体の割合 (x, 0, 1 - x, 1)。
 
