@@ -130,6 +130,54 @@ class Build(unittest.TestCase):
         self.assertIsNone(new["sessions"]["e"]["session_id"])
         R.check_roster(json.loads(json.dumps(new)))
 
+    def maximized_ls(self, layout="stack"):
+        """統括のタブが最大化中（stack）か hot（tall）: 分割の木が ls に無い。stack の間に standby の d を足した。"""
+        ls = fake_ls()
+        main = ls[0]["tabs"][1]
+        main["layout"] = layout
+        main["layout_state"] = {"class": layout.capitalize()}
+        d = ls[0]["tabs"][0]["windows"].pop(0)
+        main["windows"].insert(2, d)
+        main["groups"].insert(2, {"id": 5, "windows": [5]})
+        return ls
+
+    def test_maximized_save_keeps_saved_rows(self):
+        old = built()
+        for layout in ("stack", "tall"):
+            with self.subTest(layout=layout):
+                new = R.build_roster(self.maximized_ls(layout), fake_sessions(), "lead", tab_pane_fraction, now=200.0)
+                self.assertTrue(new["tabs"][0]["rows_unread"])
+                kept = R.carry_over(new, old, 200.0, 3600)
+                main = kept["tabs"][0]
+                self.assertEqual(main["rows"], [["a", "b"], ["c"]])  # 前に保存した段組みのまま
+                self.assertNotIn("rows_unread", main)
+                self.assertIn("d", main["roles"])  # 役の一覧は今までどおり更新する
+                R.check_roster(json.loads(json.dumps(kept)))
+
+    def test_maximized_save_without_previous_rows(self):
+        # 前の名簿が無い（初めての保存）: 仮の値（タブの並びを 2 段に分けたもの）を残す
+        new = R.build_roster(self.maximized_ls(), fake_sessions(), "lead", tab_pane_fraction, now=200.0)
+        kept = R.carry_over(new, None, 200.0, 3600)
+        self.assertEqual(kept["tabs"][0]["rows"], [["a", "d"], ["b", "c"]])
+        self.assertNotIn("rows_unread", kept["tabs"][0])
+        # 統括が変わった前の名簿の段組みは使わない
+        other = dict(built(), left="z")
+        kept = R.carry_over(new, other, 200.0, 3600)
+        self.assertEqual(kept["tabs"][0]["rows"], [["a", "d"], ["b", "c"]])
+
+    def test_save_after_unmaximize_does_not_put_stray_first(self):
+        # 解除のあと: kitty は足した d を統括の葉を割って左の列に入れる。段の先頭でなく、人数の少ない段の右端へ
+        ls = self.maximized_ls()
+        main = ls[0]["tabs"][1]
+        main["layout"] = "splits"
+        main["layout_state"] = dict(fake_ls()[0]["tabs"][1]["layout_state"])
+        main["layout_state"]["pairs"] = {"bias": 0.33, "one": {"one": 1, "two": 5},
+                                         "two": {"horizontal": False, "one": {"one": 2, "two": 3}, "two": 4}}
+        new = R.build_roster(ls, fake_sessions(), "lead", tab_pane_fraction, now=200.0)
+        self.assertEqual(new["tabs"][0]["rows"], [["a", "b"], ["c", "d"]])
+        self.assertNotIn("rows_unread", new["tabs"][0])
+        self.assertEqual(R.carry_over(new, built(), 200.0, 3600)["tabs"][0]["rows"], [["a", "b"], ["c", "d"]])
+
     def test_tab_mark_stripped(self):
         ls = fake_ls()
         ls[0]["tabs"][0]["title"] = "● standby"
@@ -1249,6 +1297,21 @@ json.dump({{"waiter_pid": pid, "wait_id": {SID_A!r}, "session_id": {SID_A!r}, "c
         self.roster("save", "--auto")
         self.assertEqual(self.saved()["tabs"][0]["rows"], [["a"]])
         self.roster("save", ok=(1,))
+
+    def test_auto_save_while_maximized_keeps_rows(self):
+        # 定期の save --auto が、統括のタブの最大化中（stack）に走る: 段組みは前の値のまま、役の一覧は更新する
+        self.write_ls([win(1, "lead", []), win(2, "a", []), win(3, "b", [])])
+        self.roster("save")
+        self.assertEqual(self.saved()["tabs"][0]["rows"], [["a"], ["b"]])
+        self.write_ls([win(1, "lead", []), win(3, "b", []), win(2, "a", []), win(4, "c", [])])
+        data = json.loads((self.d / "ls.json").read_text())
+        data[0]["tabs"][0].update(layout="stack", layout_state={"class": "Stack"})
+        (self.d / "ls.json").write_text(json.dumps(data))
+        self.roster("save", "--auto")
+        main = self.saved()["tabs"][0]
+        self.assertEqual(main["rows"], [["a"], ["b"]])
+        self.assertEqual(main["roles"], ["lead", "b", "a", "c"])
+        self.assertNotIn("rows_unread", main)
 
     def test_auto_save_keeps_closed_pane(self):
         self.write_ls([win(1, "lead", []), win(2, "a", []), win(3, "b", [])])

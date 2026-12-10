@@ -29,7 +29,10 @@ claude-roster show [--from FILE]   # 名簿の中身
 集めるもの:
 
 - `kitten @ ls`: ペインの user var `role`・window id・タブ・分割の木。統括（`view.left`）のいるタブは、左の列を除いた右側を
-  段（上から）× 横（左から）で記録する（`claude-view rows` の形。`lib/view.py` の `current_rows`）。ほかのタブは並び順。
+  段（上から）× 横（左から）で記録する（`claude-view rows` の形。`lib/roster.py` の `tab_rows`）。ほかのタブは並び順。
+  統括のタブが最大化中（`stack`）か `hot`（`tall`）の間は分割の木が読めないので、段組みは前に保存した値のまま残す（前の名簿が無ければ、
+  タブの並びを 2 段に分けた仮の値）。解除のあとに統括の列に入っているペイン（最大化の間に足したもの）は、段の先頭にせず
+  `claude-view equalize` と同じく人数の少ない段の右端に記録する。
   role の無いペイン、overlay（`claude-show` の画像など）、名前に空白・`,`・`/`・引用符を含む role、設定の `roster.ignore` は入れない。
 - `~/.claude/sessions/<pid>.json`: ペインの前面のプロセスの pid と結び付けて、sessionId・cwd・name・kind・status を読む
   （`/clear` で ID が変わっても pid で追える）。JSON の無い claude（背景セッションの前面など）はコマンド行の `--resume` の ID で探す。

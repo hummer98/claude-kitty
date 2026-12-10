@@ -469,6 +469,30 @@ class StackCli(unittest.TestCase):
         brought = [x for x in r.stdout.splitlines() if x.startswith("bring ")]
         self.assertEqual(sorted(brought), sorted(f"bring dev-{c}" for c in "abef"))  # 誰も standby に落ちない
 
+    def test_no_notices_when_maximized_while_waiting_for_lock(self):
+        # 1 回目の ls は解除のあとの splits（統括の列にペイン・pinned が先頭でない・段が偏る）で、ロックを取ったあとの
+        # ls では再び stack: 並べ替えないので、並べ替えの知らせ（段に戻した・先頭に置いた・そろえた）は出さない
+        self.unmaximize_after_add("dev-e")
+        st = self.st(); st["maximize_after_ls"] = True; self.state.write_text(json.dumps(st))
+        r = self.run_view("equalize", "--balance", pinned=["dev-d"])
+        self.assert_note_only(r)
+        self.assertEqual(r.stdout, "")
+        self.assert_no_layout_ops()
+
+    def test_stray_notice_only_when_added_back(self):
+        self.unmaximize_after_add("dev-e")
+        note = "統括の列に入っていたペインを段に戻した"
+        for args in (["rows", "dev-a,dev-b/dev-c"], ["remove", "dev-e"], ["focus", "dev-a"]):
+            with self.subTest(args=args):
+                r = self.run_view("--dry-run", *args)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertNotIn(note, r.stdout)
+        for args in (["add", "dev-f"], ["equalize"], ["remove", "dev-a"]):
+            with self.subTest(args=args):
+                r = self.run_view("--dry-run", *args)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn(f"{note}: dev-e", r.stdout)
+
     def test_balance_runs_for_real_after_unmaximize(self):
         self.unmaximize_after_add("dev-e")
         r = self.run_view("equalize", "--balance")

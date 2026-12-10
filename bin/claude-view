@@ -386,12 +386,6 @@ def main(argv=None):
         die(spec_error)
     if stack:
         return run_stack(sock, args, rows, pins)
-    if strays:
-        print("統括の列に入っていたペインを段に戻した: " + ", ".join(strays))
-    if moved:  # 何もしないとき（保護する窓が前面）には出さない
-        print("常時表示（view.pinned）を 1 段目の先頭に置いた: " + "/".join(",".join(r) for r in pinned_rows))
-    if balanced:
-        print("段の人数をそろえた: " + "/".join(",".join(r) for r in rows))
 
     # 同時に 2 つ並べ替えると形が崩れるので 1 つずつ
     take_lock()
@@ -406,6 +400,15 @@ def main(argv=None):
         # ロックを待つ間に利用者が最大化した。木から読んだ並べ替え（focus-window・rotate・bias）を送ると
         # 前のペインが入れ替わるので、足すだけにする
         return run_stack(sock, args, rows, pins)
+    # 知らせは並べ替えると決まってから出す（ロックを待つ間に最大化されて足すだけになったときに、しなかったことを出さない）。
+    # 統括の列に入っていたペインは、段に足したときだけ（rows で名前が無い・remove の相手なら段に入らない）
+    back = [r for r in strays if any(r in row for row in rows)]
+    if back:
+        print("統括の列に入っていたペインを段に戻した: " + ", ".join(back))
+    if moved:  # 何もしないとき（保護する窓が前面）には出さない
+        print("常時表示（view.pinned）を 1 段目の先頭に置いた: " + "/".join(",".join(r) for r in pinned_rows))
+    if balanced:
+        print("段の人数をそろえた: " + "/".join(",".join(r) for r in rows))
     # overlay（claude-show の画像など）は重ねた先のペインと一緒に動くので数えない
     main_roles = [w.get("user_vars", {}).get("role") for w in main_tab["windows"] if w["id"] not in overlay_ids(main_tab)]
     if None in main_roles:
