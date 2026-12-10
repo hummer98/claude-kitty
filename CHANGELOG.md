@@ -6,12 +6,19 @@
 
 ## [Unreleased]
 
+## [0.9.12] - 2026-12-11
+
 ### 追加
 
 - `claude-view equalize --balance`: 段の数を保ったまま、段ごとの人数もそろえる（右側の全員を読む順に並べて段の数で切り直す。差は 1 まで、余りは上の段から。6/4 → 5/5、7/2 → 5/4）。ペインを足したり下げたりするうちに上段 6・下段 4 のように偏り、キーの等分割では人数が直らなかったため。`all` と違い standby の人は出さない。`view.pinned` は 1 段目の先頭に置いてから切り直す。引数なしの `equalize` は今までどおり（`rows`・`add --row` でわざと偏らせた配置を崩さない）。リポジトリの `kitty/kitty.conf` の `ctrl+shift+l` を `equalize --balance` にした（手元の kitty.conf は自分で書き換える）。
 - `claude-view`: 統括のタブが最大化中（kitty の `stack`）なら並べ替えず、ほかのタブにいる役を統括のタブへ移すのと、明示の `remove` だけを行う（最大化して見えているペインと入力先は変えない。stderr に 1 行、終了コード 0）。stack の間は分割の木が読めず、でたらめな段で並べ替えて、解除すると配置が崩れていたため（利用者「最大化しているときはpaneの追加だけしてもらって、再レイアウトは自分でキーで打つ、でいいんですが」）。解除したあとの `equalize`（`--balance` も）は、kitty が統括の列を割って入れたペインを段に戻して、統括を左の列の縦 100% に戻す。
 - `claude-roster save`（定期の `--auto` も）: 統括のタブが最大化中（`stack`）か `hot`（`tall`）の間は、段組みを前に保存した値のまま残す（役の一覧は更新する）。分割の木が読めず、でたらめな段組みを保存して、次の restore・reboot がその形を作っていたため。解除のあとに統括の列に入っているペインは、段の先頭でなく `claude-view equalize` と同じ場所に記録する。
 - `claude-copy-link` と `kitty/open-actions.conf`: 返答の `[見える文字](copy://パーセント符号化した中身)` を kitty で ctrl+shift+クリックすると、中身がクリップボードに入る（Wayland は `wl-copy`、X11 は `xclip`・`xsel`、macOS は `pbcopy`）。返答のコマンドや ID を、fullscreen の表示で選択せずに 1 回で写すため。手で置いた open-actions.conf の試しで Linux で動いたものを、リポジトリで管理して mac でも同じに使えるようにした。中身は stdin で渡してシェルを通さず、壊れた符号・kitty が切りうる長さ（1788 バイト超）と、1 行でないもの（改行・C0 と C1 の制御文字・DEL・双方向の制御文字・行と段落の区切り。タブは通す）は断る。貼った先の端末で、改行は即実行に、ESC の列は bracketed paste を抜ける手口になり、双方向の制御文字は見える並びを偽れるため。`tools/install.sh --kitty` が `~/.config/kitty/open-actions.conf` にリンクを張る（自分のものがあれば上書きせず、写す 2 行を知らせる。[docs/copy-link.md](docs/copy-link.md)）。
+
+### 上げるときに手で行うこと
+
+- `tools/install.sh --links --kitty` を流す（`claude-copy-link` を `~/.local/bin` に、`open-actions.conf` を kitty の設定の場所にリンクする。自分の open-actions.conf があれば上書きせず、写す 2 行を知らせる）。kitty の起動し直しは要らない。
+- キーの等分割で段の人数もそろえるなら、手元の kitty.conf の `ctrl+shift+l` を `claude-view equalize --balance` に書き換えて、設定を読み直す。
 
 ## [0.9.11] - 2026-12-09
 
@@ -597,7 +604,8 @@
 - 設定ファイル `~/.config/claude-kitty/config.json`（`view.left`・`view.restore`・`view.guard`）。
 - テスト `python3 tests/run.py`（標準ライブラリだけ。kitty や Chrome は偽物）。
 
-[Unreleased]: https://github.com/hummer98/claude-kitty/compare/v0.9.11...HEAD
+[Unreleased]: https://github.com/hummer98/claude-kitty/compare/v0.9.12...HEAD
+[0.9.12]: https://github.com/hummer98/claude-kitty/compare/v0.9.11...v0.9.12
 [0.9.11]: https://github.com/hummer98/claude-kitty/compare/v0.9.10...v0.9.11
 [0.9.10]: https://github.com/hummer98/claude-kitty/compare/v0.9.9...v0.9.10
 [0.9.9]: https://github.com/hummer98/claude-kitty/compare/v0.9.8...v0.9.9
