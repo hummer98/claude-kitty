@@ -63,8 +63,27 @@ class Decode(unittest.TestCase):
         with self.assertRaises(C.Refused):    # 数えるのはバイト（日本語は 1 字 3 バイト）
             C.decode(head + "あ" * ((C.MAX_URL_BYTES - len(head)) // 3 + 1))
 
+    def test_control_characters_are_refused_by_kind(self):
+        # 中身は 1 行の文字列だけ。種類ごとに 1 件（理由の文に種類の名前が入り、中身は入らない）
+        cases = [("\n", "改行"), ("\r", "改行"), ("\x00", "NUL"), ("\x1b[201~", "C0 の制御文字"), ("\x07", "C0 の制御文字"),
+                 ("\x7f", "DEL"), ("\x9b", "C1 の制御文字"), ("\x85", "C1 の制御文字"), ("\u202e", "双方向の制御文字"),
+                 ("\u202a", "双方向の制御文字"), ("\u2066", "双方向の制御文字"), ("\u2069", "双方向の制御文字"),
+                 ("\u2028", "行・段落の区切り"), ("\u2029", "行・段落の区切り")]
+        from urllib.parse import quote
+        for ch, kind in cases:
+            with self.subTest(ch=ch):
+                with self.assertRaises(C.Refused) as cm:
+                    C.decode("copy://" + quote("ok" + ch + "ok", safe=""))
+                self.assertIn(kind, str(cm.exception))
+                with self.assertRaises(C.Refused):       # 符号化しない生の文字でも同じ
+                    C.decode("copy://ok" + ch)
+        # 境の外は通す: タブ、U+00A0（C1 の次）、U+202F（双方向の範囲の次）、U+2065、U+206A
+        for ch in ("\t", "\u00a0", "\u202f", "\u2065", "\u206a", "\u2027", "\u2030"):
+            with self.subTest(ok=ch):
+                self.assertEqual(C.decode("copy://" + quote("a" + ch, safe="")), "a" + ch)
+
     def test_dangerous_strings_come_back_verbatim(self):
-        for s in ["$(rm -rf ~)", "`id`", "a'b\"c", "-n --help", "x\ny\r\n", "; | & > <", "${URL}", "\t\\"]:
+        for s in ["$(rm -rf ~)", "`id`", "a'b\"c", "-n --help", "; | & > <", "${URL}", "\t\\", "a\tb", "é ü 日本 ‐"]:
             from urllib.parse import quote
             with self.subTest(s=s):
                 self.assertEqual(C.decode("copy://" + quote(s, safe="")), s)
@@ -147,7 +166,7 @@ class Command(unittest.TestCase):
 
     def test_wayland_copies_decoded_text_by_stdin(self):
         self.tools("wl-copy", "xclip")
-        s = "$(touch pwned) `id` 'q' \"d\"\n-n --x 日本 100%"
+        s = "$(touch pwned) `id` 'q' \"d\"\t-n --x 日本 100%"
         from urllib.parse import quote
         r = self.run_cmd("copy://" + quote(s, safe=""), WAYLAND_DISPLAY="wayland-0", DISPLAY=":0")
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -199,7 +218,8 @@ class Command(unittest.TestCase):
     def test_refusals_leave_clipboard_alone(self):
         self.tools("wl-copy")
         cases = [(), ("copy://a", "copy://b"), ("http://example.com",), ("copy://",), ("copy://%FF",),
-                 ("copy://a%00b",), ("copy://" + "a" * C.MAX_URL_BYTES,)]
+                 ("copy://a%00b",), ("copy://ls%0Arm",), ("copy://x%1B%5B201~",), ("copy://a%E2%80%AEb",),
+                 ("copy://" + "a" * C.MAX_URL_BYTES,)]
         for args in cases:
             with self.subTest(args=args):
                 r = self.run_cmd(*args, WAYLAND_DISPLAY="w")
@@ -208,6 +228,9 @@ class Command(unittest.TestCase):
                 self.assertIsNone(self.clipped("wl-copy"))
         self.assertEqual(self.errors().count("断った"), len(cases))
         self.assertNotIn("example.com", self.errors())
+        for kind in ("改行", "C0 の制御文字", "双方向の制御文字"):
+            self.assertIn(kind, self.errors())
+        self.assertNotIn("rm", self.errors())
 
     def test_version(self):
         r = self.run_cmd("--version")

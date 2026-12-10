@@ -54,13 +54,13 @@ REPO=~/claude-kitty
 git clone https://github.com/hummer98/claude-kitty "$REPO"
 mkdir -p ~/.local/bin ~/.config/kitty
 for f in claude-kitty claude-view claude-wait claude-browser claude-state claude-show \
-         claude-guard claude-lang-check claude-session-stats claude-roster; do ln -sfn "$REPO/bin/$f" ~/.local/bin/$f; done
+         claude-guard claude-lang-check claude-session-stats claude-roster claude-copy-link; do ln -sfn "$REPO/bin/$f" ~/.local/bin/$f; done
 # 既に ~/.config/kitty/kitty.conf があるなら、先に退避するか、中身を自分の kitty.conf に取り込む
 ln -sfn "$REPO/kitty/kitty.conf"       ~/.config/kitty/kitty.conf
 ln -sfn "$REPO/kitty/claude3.session"  ~/.config/kitty/claude3.session
 ln -sfn "$REPO/kitty/claude_state_watcher.py" ~/.config/kitty/claude_state_watcher.py   # 状態の色の「完了（未読）」を戻す
-# copy: のリンクをクリップボードへ（自分の open-actions.conf があるなら、ln せずに中の 2 行を写す。docs/copy-link.md）
-ln -s "$REPO/bin/claude-copy-link" ~/.local/bin/claude-copy-link
+# copy: のリンクをクリップボードへ（docs/copy-link.md）。-f を付けないのは、自分の open-actions.conf を上書きしないため
+# （あれば ln が失敗するので、中の 2 行を自分のものに写す）
 ln -s "$REPO/kitty/open-actions.conf" ~/.config/kitty/open-actions.conf
 ```
 

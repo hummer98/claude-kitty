@@ -5,7 +5,7 @@
 
 返答の `[見える文字](copy://中身)` を ctrl+shift+クリックすると、中身（符号を戻したもの）がクリップボードに入る。
 クリップボードは Linux の Wayland が wl-copy、X11 が xclip（無ければ xsel）、macOS が pbcopy。中身は stdin で渡し、
-実行もシェルへの受け渡しもしない。終了コード: 0 = 入れた、2 = 断った（引数・スキーム・空・壊れた符号・NUL・長すぎる）、
+実行もシェルへの受け渡しもしない。終了コード: 0 = 入れた、2 = 断った（引数・スキーム・空・壊れた符号・改行と制御文字（1 行だけ。タブは通す）・長すぎる）、
 3 = コピーのコマンドが無い、4 = コピーのコマンドが失敗した。どの失敗もクリップボードを変えず、
 $XDG_RUNTIME_DIR/claude-copy-link/errors.log に 1 行残す（kitty の background から呼ぶと stderr は見えないため）。
 決まりの細部は lib/copylink.py、使い方は docs/copy-link.md。

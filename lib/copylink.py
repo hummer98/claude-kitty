@@ -6,10 +6,12 @@ kitty の open-actions.conf（kitty/open-actions.conf）から `launch --type=ba
 - URL は `copy://…` か `copy:…`（スキームの大文字小文字は問わない）。スキームと先頭の `//` を 1 回だけ除き、
   パーセント符号化を UTF-8 として戻す。
 - 中身は実行しない・シェルに渡さない。コピーのコマンドには stdin で渡し、引数には入れない（先頭が `-` の文字列や
-  引用符・`$`・バッククォート・改行も、そのままの文字として入る）。
+  引用符・`$`・バッククォートも、そのままの文字として入る）。
+- 中身は 1 行の文字列だけ。改行と制御文字は断る（unsafe_char）。貼った先の端末で、改行は即実行に、ESC の列は
+  bracketed paste を抜ける手口になり、双方向の制御文字は見える並びを偽れるため。複数行はコードブロックと /copy で足りる。
 - 断るもの（クリップボードは変えない）: 引数が無い・多い、スキームが copy でない、中身が空、UTF-8 として戻せない
-  符号（`%FF`・途中で切れた `%E6%97` など。U+FFFD に置き換えて違う文字を入れるより、入れない方がよい）、NUL を含む、
-  長すぎる（MAX_URL_BYTES）。`%` の後ろが 16 進の 2 桁でないもの（`100%`・`%zz`）は符号ではないので、そのままの文字で入れる。
+  符号（`%FF`・途中で切れた `%E6%97` など。U+FFFD に置き換えて違う文字を入れるより、入れない方がよい）、
+  改行・制御文字を含む、長すぎる（MAX_URL_BYTES）。`%` の後ろが 16 進の 2 桁でないもの（`100%`・`%zz`）は符号ではないので、そのままの文字で入れる。
 - 終了コード: 0 = 入れた、2 = 断った、3 = コピーのコマンドが無い、4 = コピーのコマンドが失敗した。
   kitty の background から呼ばれると stderr はどこにも出ないので、失敗は <runtime_dir>/claude-copy-link/errors.log
   にも 1 行残す（中身は書かない。理由と長さだけ）。
@@ -29,6 +31,30 @@ TIMEOUT_SEC = 5
 LOG_MAX = 256 * 1024
 
 OK, REFUSED, NO_TOOL, TOOL_FAILED = 0, 2, 3, 4
+
+
+# 断る文字の種類（errors.log に残すのは種類の名前だけで、中身は書かない）。タブだけは C0 でも通す
+BIDI = set(range(0x202A, 0x202F)) | set(range(0x2066, 0x206A))
+
+
+def unsafe_char(ch):
+    """1 行の文字列に入れない文字なら、その種類の名前。入れてよければ None。"""
+    c = ord(ch)
+    if c in (0x0A, 0x0D):
+        return "改行"
+    if c == 0x00:
+        return "NUL"
+    if c < 0x20 and c != 0x09:
+        return "C0 の制御文字"
+    if c == 0x7F:
+        return "DEL"
+    if 0x80 <= c <= 0x9F:
+        return "C1 の制御文字"
+    if c in BIDI:
+        return "双方向の制御文字"
+    if c in (0x2028, 0x2029):
+        return "行・段落の区切り"
+    return None
 
 
 class Refused(ValueError):
@@ -53,8 +79,10 @@ def decode(url):
         raise Refused("パーセント符号化が UTF-8 として戻せない") from None
     if not text:
         raise Refused("中身が空")
-    if "\0" in text:
-        raise Refused("中身に NUL がある")
+    for ch in text:
+        kind = unsafe_char(ch)
+        if kind:
+            raise Refused(f"中身に{kind}がある（1 行の文字列だけを入れる）")
     return text
 
 
