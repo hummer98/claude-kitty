@@ -21,6 +21,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "lib"))
 import roster as R  # noqa: E402
+from view import WORK_TAB  # noqa: E402
 from geometry import tab_pane_fraction  # noqa: E402
 
 SID_L = "aaaaaaaa-0000-0000-0000-000000000001"
@@ -564,6 +565,62 @@ class Carry(unittest.TestCase):
 
     def test_no_old(self):
         self.assertEqual(R.carry_over(built(), None, 1, 1), built())
+
+    def mid_rearrange_ls(self, work_roles=("e",), keep_main=True):
+        """claude-view equalize --window の途中: standby の役の一部が作業用のタブ（view.WORK_TAB）にいる。"""
+        data = fake_ls()
+        tabs = data[0]["tabs"]
+        standby = next(t for t in tabs if t["title"] == "standby")
+        moved = [w for w in standby["windows"] if (w["user_vars"] or {}).get("role") in work_roles]
+        standby["windows"] = [w for w in standby["windows"] if w not in moved]
+        tabs.append({"id": 3, "title": "● " + WORK_TAB, "windows": moved, "groups": [],
+                     "layout_state": {"class": "Splits", "pairs": {"one": moved[0]["id"]}}})
+        if not keep_main:
+            tabs.remove(next(t for t in tabs if t["title"] == "main"))
+        return data
+
+    def test_work_tab_not_written_and_roles_keep_old_place(self):
+        old = built()
+        old_standby = next(t for t in old["tabs"] if t["title"] == "standby")
+        old_standby["roles"] = ["e", "d"]  # 前の名簿の順（いまの kitty の並びと違う）
+        cur = R.build_roster(self.mid_rearrange_ls(), fake_sessions(), "lead", tab_pane_fraction, now=200.0)
+        self.assertIn(WORK_TAB, [t["title"] for t in cur["tabs"]])  # 前提: 読んだままなら作業用のタブが載る
+        new = R.carry_over(cur, old, 200.0, 3600)
+        self.assertNotIn(WORK_TAB, [t["title"] for t in new["tabs"]])
+        self.assertEqual(next(t for t in new["tabs"] if t["title"] == "standby")["roles"], ["e", "d"])
+        self.assertEqual(new["sessions"]["e"]["tab"], "standby")
+        self.assertNotIn("absent_since", new["sessions"]["e"])
+        main = next(t for t in new["tabs"] if "rows" in t)
+        self.assertEqual(main["rows"], old["tabs"][0]["rows"])  # 統括のタブは触らない
+        R.check_roster(json.loads(json.dumps(new)))
+
+    def test_work_tab_role_from_lead_tab_keeps_saved_rows(self):
+        # 統括のタブにいた役が作業用のタブにいる瞬間（ふつうは起きないが）: 段組みは前の名簿の値のまま
+        old = built()
+        data = fake_ls()
+        main = next(t for t in data[0]["tabs"] if t["title"] == "main")
+        c = next(w for w in main["windows"] if (w["user_vars"] or {}).get("role") == "c")
+        main["windows"].remove(c)
+        main["layout_state"]["pairs"] = {"bias": 0.5, "one": 1, "two": {"one": 2, "two": 3}}
+        main["groups"] = [g for g in main["groups"] if g["id"] != 4]
+        data[0]["tabs"].append({"id": 3, "title": WORK_TAB, "windows": [c], "groups": [],
+                                "layout_state": {"class": "Splits", "pairs": {"one": 4}}})
+        cur = R.build_roster(data, fake_sessions(), "lead", tab_pane_fraction, now=200.0)
+        new = R.carry_over(cur, old, 200.0, 3600)
+        main_new = next(t for t in new["tabs"] if "rows" in t)
+        self.assertEqual(main_new["rows"], old["tabs"][0]["rows"])
+        self.assertIn("c", main_new["roles"])
+        self.assertNotIn("rows_unread", main_new)
+        self.assertNotIn(WORK_TAB, [t["title"] for t in new["tabs"]])
+
+    def test_work_tab_without_old_goes_to_standby(self):
+        cur = R.build_roster(self.mid_rearrange_ls(("d", "e")), fake_sessions(), "lead", tab_pane_fraction, now=1.0)
+        new = R.carry_over(cur, None, 1.0, 3600)
+        self.assertNotIn(WORK_TAB, [t["title"] for t in new["tabs"]])
+        self.assertEqual(sorted(next(t for t in new["tabs"] if t["title"] == "standby")["roles"]), ["d", "e"])
+        self.assertEqual(new["sessions"]["d"]["tab"], "standby")
+        self.assertIsNot(new["sessions"], cur["sessions"])  # 読んだ名簿は書き換えない
+        self.assertEqual(cur["sessions"]["d"]["tab"], WORK_TAB)
 
     def test_signature_ignores_volatile(self):
         a, b = built(), built()

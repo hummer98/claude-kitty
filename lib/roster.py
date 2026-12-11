@@ -21,7 +21,7 @@ import shlex
 import time
 
 from geometry import left_column_edge
-from view import left_percent, overlay_ids, pin_rows, place_strays, read_rows, split_two
+from view import WORK_TAB, left_percent, overlay_ids, pin_rows, place_strays, read_rows, split_two
 
 MARK = "● "  # claude-state が待受中のペインのいるタブの題に付ける印（lib/state.py の MARK と同じ）
 
@@ -311,6 +311,44 @@ def _keep_saved_rows(tabs, old, left):
             t["rows"] = [list(r) for r in prev]
 
 
+def _fold_work_tab(tabs, sess, old):
+    """claude-view equalize --window の作業用のタブ（view.WORK_TAB）を名簿に書かない（tabs・sess を書き換える）。
+
+    並べ直しの途中に保存が重なると、ペインが一時的に作業用のタブにいる。その題を名簿に書くと、次の restore が
+    そのタブを作ってしまうので、そこにいる役は前の名簿のタブ（無ければ standby）に置く。置いた先のタブは、
+    役の並びを前の名簿の順に戻し（いまは並べ直しの途中で順がでたらめ）、段組みがあれば前の値のまま残す
+    （rows_unread。stack・tall のときと同じ扱い）。
+    """
+    work = [t for t in tabs if t.get("title") == WORK_TAB]
+    if not work:
+        return
+    tabs[:] = [t for t in tabs if t.get("title") != WORK_TAB]
+    old_tabs = [t for t in (old or {}).get("tabs") or [] if isinstance(t, dict)]
+    where = {r: t.get("title") for t in old_tabs for r in t.get("roles") or [] if t.get("title") != WORK_TAB}
+    touched = set()
+    for t in work:
+        for role in t["roles"]:
+            title = where.get(role) or STANDBY
+            dest = next((x for x in tabs if x.get("title") == title), None)
+            if dest is None:
+                dest = {"title": title, "roles": []}
+                tabs.append(dest)
+            if role not in dest["roles"]:
+                dest["roles"].append(role)
+            if role in sess:
+                sess[role]["tab"] = title
+            touched.add(title)
+    for x in tabs:
+        if x.get("title") not in touched:
+            continue
+        prev = next((o for o in old_tabs if o.get("title") == x["title"]), None)
+        if prev is not None:
+            order = [r for r in prev.get("roles") or [] if r in x["roles"]]
+            x["roles"] = order + [r for r in x["roles"] if r not in order]
+        if "rows" in x:
+            x["rows_unread"] = True
+
+
 def dedupe_ids(entries):
     """同じセッション ID を 2 人が持たないようにする（claude-wait で別のペインへ移している途中など）。
 
@@ -343,9 +381,11 @@ def carry_over(new, old, now, keep_seconds, drop_absent=False):
       ただし、その ID をいまほかの役割が開いていれば残さない（同じ ID を 2 人に持たせない。会話はそちらにある）。
     """
     if not old or not isinstance(old.get("sessions"), dict):
-        tabs = [dict(t) for t in new["tabs"]]
+        tabs = [dict(t, roles=list(t["roles"])) for t in new["tabs"]]
+        sess = {k: dict(v) for k, v in new["sessions"].items()}
+        _fold_work_tab(tabs, sess, None)
         _keep_saved_rows(tabs, None, new.get("left"))
-        return dict(new, tabs=tabs)
+        return dict(new, tabs=tabs, sessions=sess)
     out = dict(new)
     sess = {k: dict(v) for k, v in new["sessions"].items()}
     _drop_fork_source_ids(sess, old["sessions"])
@@ -369,6 +409,7 @@ def carry_over(new, old, now, keep_seconds, drop_absent=False):
                 and (not prev.get("session_id") or prev.get("session_id") == e.get("session_id"))):
             e["forked_from"] = dict(prev["forked_from"])
     tabs = [dict(t, roles=list(t["roles"])) for t in new["tabs"]]
+    _fold_work_tab(tabs, sess, old)
     _keep_saved_rows(tabs, old, new.get("left"))
     # 寝ている役割はタブに載っていなくても拾う（手で直した名簿などで、タブから漏れても失わないように）
     listed = [(t_old.get("title"), role) for t_old in old.get("tabs", []) for role in t_old.get("roles", [])]

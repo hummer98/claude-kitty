@@ -16,7 +16,7 @@
                                      で呼ぶ（押したタブが並ぶ）。統括のいるタブなら上と同じ。統括のいないタブは、
                                      統括の列なしでタブ全体を段にする（左上のペインを残し、ほかを作業用のタブ
                                      claude-view-work へ一時的に移して組み直す。view.pinned は使わない）。
-                                     そのタブが stack・tall なら並べ直さず、理由を 1 行（errors.log にも）
+                                     そのタブが stack・tall なら並べ直さず、理由を 1 行（errors.log にも）出して終了コード 0
   claude-view rows "a,b/c"           任意の段組み（/ で段、, で横並び）
   claude-view status                 いまの配置
   claude-view hot WINDOW_ID|ROLE     そのペインを統括の右の 2 列目に縦 100% で出す（kitty の tall レイアウト）。
@@ -59,11 +59,10 @@ from state import strip_mark  # noqa: E402
 from view import (active_pins, add_role, balance_rows, base_window, column_of, find_window,  # noqa: E402
                   focused_window, is_hot, is_stack, overlay_ids, parse_rows, pin_rows, place_strays, plan, read_rows,
                   remove_role, role_window, split_two, stack_plan, swap_roles, tab_plan, tab_rows, validate)
+from view import WORK_TAB  # noqa: E402  作業用のタブの題（claude-roster と共有）
 
 KITTEN = kitten_path(os.environ)
 STANDBY = "standby"
-# 統括のいないタブを並べ直す間だけペインを置くタブの題（stash）
-WORK_TAB = "claude-view-work"
 # hot はキーから launch --type=background で呼ばれ、stderr がどこにも出ない。失敗を残す先（main が決める）
 ERROR_LOG = None
 LOG_MAX = 256 * 1024
@@ -390,8 +389,8 @@ def run_main(sock, args, conf, pressed=None):
         spec_error = str(e)
     # 常時表示（view.pinned）は、どの操作のあとでも 1 段目の先頭へ戻す
     pins, notes = active_pins(conf["pinned"], args.left, smap.keys())
-    for note in notes:
-        print(f"claude-view: 注意: {note}", file=sys.stderr)
+    for line in notes:
+        print(f"claude-view: 注意: {line}", file=sys.stderr)
     if args.cmd == "remove" and args.role in pins:
         print(f"claude-view: 注意: {args.role} は常時表示（view.pinned）なので下げない", file=sys.stderr)
     if args.cmd == "swap" and {args.a, args.b} & set(pins):
@@ -470,6 +469,7 @@ def run_stack(sock, args, rows, pins):
     再レイアウトは自分でキーで打つ、でいいんですが」）。終了コードは 0（claude-roster の restore を失敗にしない）。
     """
     print(f"claude-view: {STACK_NOTE}", file=sys.stderr)
+    log_error(STACK_NOTE)  # キーから（equalize --window）呼んだときだけ errors.log へ（ERROR_LOG はそのときだけ決まる）
     take_lock()
     osw_list = ls(sock)
     rmap = role_map(osw_list)
@@ -516,7 +516,7 @@ def tab_skip_reason(tab):
     return None
 
 
-def note(msg):
+def log_note(msg):
     """しなかった理由を 1 行（キーから呼ぶと stderr は見えないので errors.log にも）。終了コードは 0 のまま。"""
     print(f"claude-view: {msg}", file=sys.stderr)
     log_error(msg)
@@ -536,13 +536,13 @@ def run_equalize_window(args, conf):
     if tab is None:
         die(f"window {wid} が kitty に見つからない")
     if role_window(tab, args.left) is not None:
-        run_main(sock, args, conf, pressed=wid)
-        return 0
+        return run_main(sock, args, conf, pressed=wid) or 0
     return run_tab(sock, args, conf, wid)
 
 
 def run_tab(sock, args, conf, wid):
-    """統括のいないタブを、統括の列なしの段組みで並べ直す。統括のタブ・ほかのタブには何も送らない。
+    """統括のいないタブを、統括の列なしの段組みで並べ直す。統括のタブ・ほかのタブには並べ替えの操作を送らない
+    （題の「●」の付け直しは送る）。
 
     いまの段組み（上端の高さが同じペインを同じ段）のまま等分割にし、--balance なら段の数を保って人数もそろえる
     （balance_rows）。左上のペインをタブに残し、ほかを作業用のタブ（WORK_TAB）へ一時的に移して組み直す
@@ -554,9 +554,12 @@ def run_tab(sock, args, conf, wid):
     tab = tab_of_window(ls(sock), wid)
     if tab is None:
         die(f"window {wid} が kitty に見つからない")
+    if role_window(tab, args.left) is not None:
+        # ロックを待つ間に統括がこのタブへ来た: 統括のタブとして今までどおり並べ替える
+        return run_main(sock, args, conf, pressed=wid) or 0
     reason = tab_skip_reason(tab)
     if reason:
-        note(reason)
+        log_note(reason)
         return 0
     if strip_title(tab.get("title")) == WORK_TAB:
         die(f"作業用のタブ（{WORK_TAB}）は並べ直さない（前の並べ直しが途中で止まって残ったもの）")
@@ -602,7 +605,11 @@ def run_tab(sock, args, conf, wid):
                     kitten(sock, "detach-window", "--match", f"id:{x}", "--target-tab", f"id:{tab['id']}",
                            "--stay-in-tab", check=False)
             kitten(sock, "focus-window", "--match", f"id:{ops[-1][1]}", check=False)
-        refresh_marks(kit, d, args.left)
+            # 途中で失敗しても、外した「●」を付け直す（外したままだと待受中のタブが分からなくなる）
+            try:
+                refresh_marks(kit, d, args.left)
+            except Exception as e:  # 付け直しの失敗で、元の失敗（die の終了コード）を隠さない
+                log_error(f"タブの題の「●」を付け直せなかった: {type(e).__name__}: {e}")
     status(sock)
     return 0
 

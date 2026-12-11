@@ -8,7 +8,7 @@
 
 ### 修正
 
-- `claude-view equalize --window WINDOW_ID`: そのペインのいるタブを並べ直し、最後に入力先をそのペインへ戻す。リポジトリの `kitty/kitty.conf` の `ctrl+shift+l` を `equalize --balance --window @active-kitty-window-id` にした。`claude-view` は常に統括のいるタブだけを並べ替えるので、統括のいないタブ（standby など）でキーを押すと、見ているタブは変わらず、見えていない統括のタブだけが並び替わっていたため（利用者「ctrl+shift+lの再レイアウトすると、先頭のタブだけ切り替わって今操作中のタブは変わりません」）。統括のいないタブは統括の列なしでタブ全体を段にし（`--balance` なら段の数を保って人数もそろえる）、左上のペインを残してほかを作業用のタブ `claude-view-work` へ一時的に移して組み直す。そのタブが `stack`・`tall` なら並べ直さず、理由を 1 行（errors.log にも）。`--window` の無い呼び方（`claude-roster` などのコマンドラインから）は今までどおり。統括のタブで押したときも並べ方は同じで、最後に入力先を統括でなく押したペインへ戻す。
+- `claude-view equalize --window WINDOW_ID`: そのペインのいるタブを並べ直し、最後に入力先をそのペインへ戻す。リポジトリの `kitty/kitty.conf` の `ctrl+shift+l` を `equalize --balance --window @active-kitty-window-id` にした。`claude-view` は常に統括のいるタブだけを並べ替えるので、統括のいないタブ（standby など）でキーを押すと、見ているタブは変わらず、見えていない統括のタブだけが並び替わっていたため（利用者「ctrl+shift+lの再レイアウトすると、先頭のタブだけ切り替わって今操作中のタブは変わりません」）。統括のいないタブは統括の列なしでタブ全体を段にし（`--balance` なら段の数を保って人数もそろえる）、左上のペインを残してほかを作業用のタブ `claude-view-work` へ一時的に移して組み直す。そのタブが `stack`・`tall` なら並べ直さず、理由を 1 行（errors.log にも）。`--window` の無い呼び方（`claude-roster` などのコマンドラインから）は今までどおり。統括のタブで押したときも並べ方は同じで、最後に入力先を統括でなく押したペインへ戻す。`claude-roster save`（定期の `--auto` も）は、並べ直しの途中に重なっても作業用のタブを名簿に書かず、そこにいる役を前の名簿のタブと順に置く（段組みは前の値のまま）。
 - `claude-statusline`: 背景ジョブ（daemon）に移ったセッションで、`wait: N` と週の使用量（`statusline.weekly_roles`）が出なくなっていた。新しい session_id には claude-state の記録が無く、名前も `dev-a (2)` になって役割が引けなかったため。記録に role が無いときだけ、0.9.11 の `claude-guard` と同じ規則（`sessions/<pid>.json` の `jobId` と `parkedJobId`、当たりが 1 つに決まらなければ使わない）で元の対話セッションの役割を引く。規則は `lib/parked.py` にまとめ、2 つのツールで共有する（[docs/statusline.md](docs/statusline.md)）。
 
 ### 上げるときに手で行うこと

@@ -37,6 +37,13 @@ cmd = [x for i, x in enumerate(a) if x != "@" and x != "--to" and (i == 0 or a[i
 open(calls_path, "a").write(json.dumps(cmd) + "\n")
 if st.get("fail_on") and st["fail_on"] in cmd:
     sys.exit(1)
+if st.get("fail_nth") and cmd[:1] == [st["fail_nth"][0]]:
+    # その種類の操作の n 回目で kitty が失敗する（途中で失敗したときの戻しのテスト）
+    st["fail_nth"][1] -= 1
+    if st["fail_nth"][1] == 0:
+        st["fail_nth"] = None
+        json.dump(st, open(state_path, "w"))
+        sys.exit(1)
 
 def arg(name):
     return cmd[cmd.index(name) + 1] if name in cmd else None
@@ -102,6 +109,16 @@ if cmd[:1] == ["ls"]:
         tabs.append({"id": t["id"], "title": t["title"], "is_active": t["id"] == st["active_tab"],
                      "layout": t["layout"], "layout_state": ls_state, "groups": groups, "windows": wins})
     sys.stdout.write(json.dumps([{"id": 1, "is_active": True, "is_focused": True, "tabs": tabs}]))
+    if st.pop("lead_joins_after_ls", False):
+        # 1 回目の ls のあとで、統括（1）が利用者のタブ（2）の左の列へ移ってきた
+        main = next(t for t in st["tabs"] if t["id"] == 1)
+        main["tree"] = prune(main["tree"], 1)
+        main["active"] = leaves(main["tree"])[0]
+        user = next(t for t in st["tabs"] if t["id"] == 2)
+        user["tree"] = {"bias": 0.25, "one": 1, "two": user["tree"]}
+elif cmd[:1] == ["set-tab-title"]:
+    t = next(t for t in st["tabs"] if t["id"] == int(arg("--match").split(":")[1]))
+    t["title"] = cmd[-1]
 elif cmd[:1] == ["detach-window"]:
     wid = int(arg("--match").split(":")[1])
     target = arg("--target-tab")
@@ -220,11 +237,24 @@ class EqualizeTab(unittest.TestCase):
     def tab(self, tid):
         return next((t for t in self.st()["tabs"] if t["id"] == tid), None)
 
-    def run_view(self, *args, pinned=None):
+    def run_view(self, *args, pinned=None, **env):
         if pinned is not None:
             self.conf.write_text(json.dumps({"view": {"guard": [], "left": "lead", "pinned": pinned}}))
-        return subprocess.run([sys.executable, str(VIEW), "--to", "unix:/fake.sock", *args], env=self.env,
+        return subprocess.run([sys.executable, str(VIEW), "--to", "unix:/fake.sock", *args], env=dict(self.env, **env),
                               capture_output=True, text=True, timeout=60)
+
+    def errors(self):
+        log = self.d / "run" / "claude-view" / "errors.log"
+        return log.read_text() if log.exists() else ""
+
+    def add_tab(self, tab):
+        st = self.st()
+        st["tabs"].append(tab)
+        self.state.write_text(json.dumps(st))
+
+    def windows_of(self, tid):
+        t = self.tab(tid)
+        return sorted(g for row in rows_of(t["tree"]) for g, *_ in row) if t else []
 
     def changes(self):
         if not self.calls.exists():
@@ -440,6 +470,104 @@ class EqualizeTab(unittest.TestCase):
         self.assertEqual([t["title"] for t in st["tabs"]], ["main", "standby"])
         self.assertEqual(sorted(g for row in rows_of(self.tab(2)["tree"]) for g, *_ in row), [11, 12, 13, 14, 15, 16])
         self.assertEqual(st["focused"], 14)
+
+    def test_failure_while_stashing_or_bringing_brings_panes_back(self):
+        # 退避の 3 回目（stash）・持ってくる 2 回目（bring = id 指定の detach-window の 2 回目）で kitty が失敗する
+        for nth in (3, 7):
+            with self.subTest(nth=nth):
+                self.set_state(fail_nth=["detach-window", nth])
+                self.calls.unlink(missing_ok=True)
+                r = self.run_view("equalize", "--balance", "--window", "14")
+                self.assertEqual(r.returncode, 1, r.stderr)
+                st = self.st()
+                self.assertEqual([t["title"] for t in st["tabs"]], ["main", "standby"])
+                self.assertEqual(self.windows_of(2), [11, 12, 13, 14, 15, 16])
+                self.assertEqual((st["focused"], st["active_tab"]), (14, 2))
+                self.assert_main_untouched()
+
+    def test_pressed_in_leftover_work_tab_stops(self):
+        self.add_tab({"id": 3, "title": WORK, "layout": "splits", "tree": {"one": 17, "two": 18}, "active": 17})
+        r = self.run_view("equalize", "--balance", "--window", "17")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn(WORK, r.stderr)
+        self.assertIn(WORK, self.errors())
+        self.assertEqual(self.changes(), [])
+
+    def test_leftover_work_tab_is_used_and_left_as_is(self):
+        # 前の並べ直しが途中で止まって残った作業用のタブ（17 がいる）: そこへ退避して全員を戻し、17 は残す
+        self.add_tab({"id": 3, "title": WORK, "layout": "splits", "tree": 17, "active": 17})
+        r = self.run_view("equalize", "--balance", "--window", "14")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.windows_of(2), [11, 12, 13, 14, 15, 16])
+        self.assert_equal_rows(self.tab(2)["tree"], [2, 2, 1, 1])
+        self.assertEqual(self.tab(3)["tree"], 17)
+        self.assertEqual(len([t for t in self.st()["tabs"] if t["title"] == WORK]), 1)  # 2 つめを作らない
+        self.assertEqual(self.st()["focused"], 14)
+
+    def test_lead_joins_while_waiting_for_lock(self):
+        # 1 回目の ls では統括がいないタブだったが、ロックを取ったあとの ls では統括がいる: 統括のタブとして並べる
+        self.set_state(lead_joins_after_ls=True)
+        st = self.st(); st["tabs"][1]["title"] = "side"; self.state.write_text(json.dumps(st))
+        r = self.run_view("--dry-run", "equalize", "--balance", "--window", "14")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = r.stdout.splitlines()
+        self.assertFalse(any(x.startswith("stash") for x in out), out)
+        self.assertIn("focus lead", out)
+        self.assertEqual(out[0], "段の人数をそろえた: w-a,w-b/w-c,w-d/w-e/w-f")
+        self.assertTrue(out[1].startswith("park "), out)
+        self.assertEqual(out[-1], "focus-id 14")
+
+    def test_marks_restored_after_failure(self):
+        # 待受中のペイン（15）がいるタブの題の「●」は、並べ直しが途中で失敗しても付け直す
+        sd = self.d / "run" / "claude-state"
+        sd.mkdir(parents=True)
+        (sd / "11111111-2222-3333-4444-555555555555.json").write_text(json.dumps(
+            {"state": "waiting", "socket": "unix:/fake.sock", "window": 15}))
+        self.set_state(fail_on="bias")
+        st = self.st(); st["tabs"][1]["title"] = "● standby"; self.state.write_text(json.dumps(st))
+        r = self.run_view("equalize", "--balance", "--window", "14")
+        self.assertEqual(r.returncode, 1)
+        calls = [json.loads(x) for x in self.calls.read_text().splitlines()]
+        titles = [c[-1] for c in calls if c[0] == "set-tab-title"]
+        self.assertEqual(titles, ["standby", "● standby"])  # 外してから付け直した
+        self.assertEqual(self.tab(2)["title"], "● standby")
+
+    def test_guard_in_front_exit_2(self):
+        s = subprocess.Popen(["sleep", "34"])
+        self.addCleanup(s.wait)
+        self.addCleanup(s.kill)
+        d = self.d
+        tok = d / "token"
+        (d / "qdbus").write_text(f"#!/bin/sh\ncase \"$3\" in *loadScript) echo \"$5\" > {tok}; echo 1;; esac\n")
+        (d / "journalctl").write_text(f"#!/bin/sh\nt=$(cat {tok}); echo \"$t {s.pid}\"; echo \"$t END\"\n")
+        for n in ("qdbus", "journalctl"):
+            (d / n).chmod(0o755)
+        self.conf.write_text(json.dumps({"view": {"guard": ["^sleep 34$"], "left": "lead"}}))
+        r = self.run_view("equalize", "--balance", "--window", "14",
+                          PATH=f"{d}:/usr/bin:/bin", CLAUDE_KITTY_QDBUS=str(d / "qdbus"))
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("保護する窓", self.errors())
+        self.assertEqual(self.changes(), [])
+
+    def test_lead_tab_stack_or_tall_with_window(self):
+        # 統括のタブが stack: 並べ替えない（今までどおり）。キーから呼んだので「省いた」を errors.log にも残す
+        self.set_state(active_tab=1)
+        st = self.st(); st["tabs"][0]["layout"] = "stack"; self.state.write_text(json.dumps(st))
+        r = self.run_view("equalize", "--balance", "--window", "3")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("並べ替えは省いた", r.stderr)
+        self.assertIn("並べ替えは省いた", self.errors())
+        self.assertEqual(self.changes(), [])
+        # 引数なしの呼び方は errors.log に書かない（今までどおり）
+        (self.d / "run" / "claude-view" / "errors.log").unlink()
+        r = self.run_view("equalize", "--balance")
+        self.assertIn("並べ替えは省いた", r.stderr)
+        self.assertEqual(self.errors(), "")
+        # 統括のタブが tall: splits に戻してから並べ、最後に押したペインへ戻す（hot の戻しと同じ）
+        st = self.st(); st["tabs"][0]["layout"] = "tall"; self.state.write_text(json.dumps(st))
+        r = self.run_view("--dry-run", "equalize", "--balance", "--window", "3")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("goto-layout splits", r.stdout)
 
     def test_bad_window_arg(self):
         r = self.run_view("equalize", "--window", "abc")

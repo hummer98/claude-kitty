@@ -7,6 +7,10 @@ kitty の splits レイアウトでは:
 差分だけ動かすと形が前の状態に左右されるので、毎回いったん左以外を standby タブへ下げてから組み直す。
 """
 
+# 統括のいないタブを並べ直す間（claude-view equalize --window）だけペインを置くタブの題。claude-roster は
+# このタブを名簿に書かず、そこにいる役を前の名簿の位置に置く（並べ直しの途中の形を保存しない）
+WORK_TAB = "claude-view-work"
+
 def left_percent(rows):
     """等分割: 統括の列も 1 列分に数える（ユーザーの指示「等分割に。以後何もいわないときは守って」）。"""
     widest = max((len(r) for r in rows), default=0)
@@ -278,8 +282,9 @@ def overlay_ids(tab):
     - role を持つものがちょうど 1 つ: それが本体。
     - role を持つものが無い（role の無いペインに重ねたとき）・2 つ以上（どれが本体か決められない）:
       従来どおり先頭を本体にする（今まで動いていた形を変えない）。
-      role の無い本体の上で overlay が先頭に来ると取り違えるが、role の無いペインはどの呼び出し側も
-      並べ替え・名簿の対象にしないので影響しない。
+      role の無い本体の上で overlay が先頭に来ると取り違えるが、困らない: 統括のタブの並べ替えと名簿は role の
+      無いペインを対象にしない。統括のいないタブの並べ直し（tab_rows）は role の無いペインも並べるが、取り違えても
+      同じ group の 1 つを 1 枚として数え、group ごと移し（Tab.detach_window）、位置も group の位置で読むので崩れない。
     """
     groups = ((tab.get("layout_state") or {}).get("all_windows") or {}).get("window_groups") or []
     has_role = set()
