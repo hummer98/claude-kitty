@@ -613,6 +613,26 @@ class Carry(unittest.TestCase):
         self.assertNotIn("rows_unread", main_new)
         self.assertNotIn(WORK_TAB, [t["title"] for t in new["tabs"]])
 
+    def test_work_tab_roles_return_to_side_tab_by_old_title(self):
+        # standby でない脇のタブ「foo」にいた d・e が作業用のタブにいる: 名簿では foo に、前の名簿の順で戻す
+        old = built()
+        st_old = next(t for t in old["tabs"] if t["title"] == "standby")
+        old["tabs"].remove(st_old)
+        old["tabs"].append({"title": "foo", "roles": ["e", "d"]})
+        for r in ("d", "e"):
+            old["sessions"][r]["tab"] = "foo"
+        data = self.mid_rearrange_ls(("d", "e"))
+        standby = next(t for t in data[0]["tabs"] if t["title"] == "standby")
+        data[0]["tabs"].remove(standby)
+        cur = R.build_roster(data, fake_sessions(), "lead", tab_pane_fraction, now=200.0)
+        new = R.carry_over(cur, old, 200.0, 3600)
+        titles = [t["title"] for t in new["tabs"]]
+        self.assertNotIn(WORK_TAB, titles)
+        self.assertNotIn("standby", titles)
+        self.assertEqual(next(t for t in new["tabs"] if t["title"] == "foo")["roles"], ["e", "d"])
+        self.assertEqual((new["sessions"]["d"]["tab"], new["sessions"]["e"]["tab"]), ("foo", "foo"))
+        R.check_roster(json.loads(json.dumps(new)))
+
     def test_work_tab_without_old_goes_to_standby(self):
         cur = R.build_roster(self.mid_rearrange_ls(("d", "e")), fake_sessions(), "lead", tab_pane_fraction, now=1.0)
         new = R.carry_over(cur, None, 1.0, 3600)

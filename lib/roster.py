@@ -318,6 +318,7 @@ def _fold_work_tab(tabs, sess, old):
     そのタブを作ってしまうので、そこにいる役は前の名簿のタブ（無ければ standby）に置く。置いた先のタブは、
     役の並びを前の名簿の順に戻し（いまは並べ直しの途中で順がでたらめ）、段組みがあれば前の値のまま残す
     （rows_unread。stack・tall のときと同じ扱い）。
+    前の名簿に載っていない役（前の保存より後に来た役）は standby に置く。次の保存で実際のタブに直る。
     """
     work = [t for t in tabs if t.get("title") == WORK_TAB]
     if not work:
