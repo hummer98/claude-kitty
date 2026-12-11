@@ -209,6 +209,24 @@ class HotCli(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("統括（main）自身", r.stderr)
 
+    def test_leads_tab_tall_lead_itself_goes_back(self):
+        # leads のタブが tall（統括 main が左の列、4 が 2 列目）: 統括で押しても splits に戻す
+        (self.d / "config.json").write_text(json.dumps({"view": {"left": "boss", "leads": ["main"]}}))
+        self.set_state(layout="tall", order=[1, 4, 2, 3, 5], extra_tabs=[self.BOSS_TAB])
+        r = self.run_view("hot", "main")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.st()["layout"], "splits")
+        self.assertNotIn("id:9", json.dumps(self.changes()))
+
+    def test_explicit_left_ignores_leads(self):
+        # --left を明示したら view.leads を見ない（明示した役がいなければ今までどおり断る）
+        (self.d / "config.json").write_text(json.dumps({"view": {"left": "boss", "leads": ["main"]}}))
+        self.set_state(extra_tabs=[self.BOSS_TAB])
+        r = self.run_view("--left", "boss", "hot", "4")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("統括（boss）がいない", r.stderr)
+        self.assertEqual(self.changes(), [])
+
     def test_no_lead_in_tab_refused_with_leads_named(self):
         (self.d / "config.json").write_text(json.dumps({"view": {"left": "boss", "leads": ["other"]}}))
         self.set_state(extra_tabs=[self.BOSS_TAB])

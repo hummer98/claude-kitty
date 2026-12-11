@@ -116,6 +116,17 @@ if cmd[:1] == ["ls"]:
         main["active"] = leaves(main["tree"])[0]
         user = next(t for t in st["tabs"] if t["id"] == 2)
         user["tree"] = {"bias": 0.25, "one": 1, "two": user["tree"]}
+    st["ls_count"] = st.get("ls_count", 0) + 1
+    mv = st.get("move_after_ls")
+    if mv and st["ls_count"] == mv["n"]:
+        # n 回目の ls のあとで、ペイン wid がタブ to の左の列へ移った（ロックを待つ間に利用者が動かした）
+        src = tab_of(mv["wid"])
+        src["tree"] = prune(src["tree"], mv["wid"])
+        if src["active"] == mv["wid"]:
+            src["active"] = (leaves(src["tree"]) or [None])[0]
+        dest = next(t for t in st["tabs"] if t["id"] == mv["to"])
+        dest["tree"] = mv["wid"] if dest["tree"] is None else {"bias": 0.25, "one": mv["wid"], "two": dest["tree"]}
+        st["move_after_ls"] = None
 elif cmd[:1] == ["set-tab-title"]:
     t = next(t for t in st["tabs"] if t["id"] == int(arg("--match").split(":")[1]))
     t["title"] = cmd[-1]
@@ -626,7 +637,8 @@ class EqualizeLeads(TabHarness):
         self.assertEqual(self.tab(1)["tree"], MAIN_TREE)
         self.assertEqual(self.tab(3)["tree"], {"one": 11, "two": 12})
         self.assertEqual(self.tab(4)["tree"], DEV_TREE)
-        ours = {f"id:{w}" for w in (21, 22, 23, 24, 25)} | {f"window_id:{w}" for w in (21, 22, 23, 24, 25)}
+        mine = (21, 22, 23, 24, 25, 99)  # 99 は proj のタブの overlay（test_overlay_in_lead_tab）
+        ours = {f"id:{w}" for w in mine} | {f"window_id:{w}" for w in mine}
         for c in self.changes():
             if "--match" in c:
                 self.assertIn(c[c.index("--match") + 1], ours, c)
@@ -798,6 +810,113 @@ class EqualizeLeads(TabHarness):
         self.assert_equal_rows(tree["two"], [2, 2])
         self.assert_others_untouched()
         self.assertEqual(self.st()["focused"], 23)
+
+
+    # role の無いペインがあれば、何も送る前に止める（tall でも splits に戻さない）
+    def test_roleless_pane_in_lead_tab_stops_before_any_op(self):
+        for layout in ("splits", "tall"):
+            with self.subTest(layout=layout):
+                self.set_leads_state(proj_layout=layout)
+                st = self.st(); del st["roles"]["24"]; self.state.write_text(json.dumps(st))
+                self.calls.unlink(missing_ok=True)
+                (self.d / "run" / "claude-view" / "errors.log").unlink(missing_ok=True)
+                r = self.run_view("equalize", "--balance", "--window", "23")
+                self.assertEqual(r.returncode, 1, r.stderr)
+                self.assertIn("このタブ（proj）に role の無いペインがある", r.stderr)
+                self.assertIn("統括 proj-main", r.stderr)
+                self.assertIn("role の無いペイン", self.errors())
+                self.assertEqual(self.changes(), [])
+                self.assertEqual(self.tab(2)["layout"], layout)
+                self.assertEqual(self.tab(2)["tree"], PROJ_TREE)
+
+    # 途中で失敗しても、ペインを戻し、入力先を押したペインへ戻し、「●」を付け直す
+    def test_failure_restores_focus_and_marks(self):
+        sd = self.d / "run" / "claude-state"
+        sd.mkdir(parents=True)
+        (sd / "11111111-2222-3333-4444-555555555555.json").write_text(json.dumps(
+            {"state": "waiting", "socket": "unix:/fake.sock", "window": 12}))
+        self.set_leads_state(fail_on="bias")
+        st = self.st(); st["tabs"][2]["title"] = "● standby"; self.state.write_text(json.dumps(st))
+        r = self.run_view("equalize", "--balance", "--window", "23")
+        self.assertEqual(r.returncode, 1)
+        st = self.st()
+        self.assertEqual((st["focused"], st["active_tab"]), (23, 2))
+        self.assertEqual(self.windows_of(2), [21, 22, 23, 24, 25])
+        calls = [json.loads(x) for x in self.calls.read_text().splitlines()]
+        titles = [c[-1] for c in calls if c[0] == "set-tab-title"]
+        self.assertEqual(titles, ["standby", "● standby"])  # 外してから付け直した
+        self.assertEqual(self.tab(3)["title"], "● standby")
+
+    # ロックを待つ間の取り違え
+    def test_view_left_joins_while_waiting_stops(self):
+        self.set_leads_state(lead_joins_after_ls=True)  # 1 回目の ls のあと、view.left（1）が proj のタブへ来る
+        r = self.run_view("equalize", "--balance", "--window", "23")
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("lead（view.left）がこのタブへ来た", r.stderr)
+        self.assertIn("view.left", self.errors())
+        self.assertEqual(self.changes(), [])
+
+    def test_run_tab_recheck_switches_to_lead(self):
+        # 1 回目の ls では proj-main が standby にいて統括のいないタブ。ロックのあとの ls では proj のタブの左の列にいる
+        self.set_leads_state(move_after_ls={"n": 1, "wid": 21, "to": 2})
+        st = self.st()
+        st["tabs"][1]["tree"] = PROJ_TREE["two"]
+        st["tabs"][2]["tree"] = {"one": {"one": 11, "two": 12}, "two": 21}
+        self.state.write_text(json.dumps(st))
+        r = self.run_view("--dry-run", "equalize", "--balance", "--window", "23")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = r.stdout.splitlines()
+        self.assertIn("stash p-a", out)
+        self.assertIn("focus proj-main", out)
+        self.assertEqual(out[-1], "focus-id 23")
+
+    def test_lead_moved_away_while_waiting_stops(self):
+        # 2 回目の ls（run_main の読み取り）のあと、proj-main が standby へ移った: どのタブにも並べ替えを送らない
+        self.set_leads_state(move_after_ls={"n": 2, "wid": 21, "to": 3})
+        r = self.run_view("equalize", "--balance", "--window", "23")
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("別のタブへ移った", r.stderr)
+        self.assertIn("別のタブへ移った", self.errors())
+        self.assertEqual(self.changes(), [])
+        self.assertEqual(self.tab(1)["tree"], MAIN_TREE)
+        self.assertEqual(self.tab(4)["tree"], DEV_TREE)
+
+    # --left の明示は view.leads を見ない
+    def test_explicit_left_ignores_leads(self):
+        outs = []
+        for leads in (("proj-main", "dev-main"), ()):
+            self.write_conf(leads=leads)
+            r = self.run_view("--left", "nobody", "--dry-run", "equalize", "--balance", "--window", "23")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            outs.append(r.stdout.splitlines())
+        self.assertEqual(outs[0], outs[1])  # 統括なし（run_tab）のまま
+        self.assertNotIn("stash proj-main", outs[0])
+        self.assertIn("stash p-a", outs[0])
+
+    def test_explicit_left_same_as_lead_no_note(self):
+        self.write_conf(leads=("proj-main",))
+        r = self.run_view("--left", "proj-main", "--dry-run", "equalize", "--balance", "--window", "23")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("view.leads", r.stderr)
+        # 設定・環境変数の left は明示ではない: CLAUDE_VIEW_LEFT=proj-main なら leads の proj-main に注意が出る
+        r = self.run_view("--dry-run", "equalize", "--balance", "--window", "23", CLAUDE_VIEW_LEFT="proj-main")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("view.leads の proj-main", r.stderr)
+
+    # overlay のあるタブ
+    def test_overlay_in_lead_tab(self):
+        self.set_leads_state(active=23, overlays={"23": [99]})
+        st = self.st(); st["focused"] = 99; self.state.write_text(json.dumps(st))
+        r = self.run_view("--dry-run", "equalize", "--balance", "--window", "99")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.splitlines()[-1], "focus-id 99")
+        r = self.run_view("equalize", "--balance", "--window", "99")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        tree = self.right_rows()
+        self.assertEqual([[g for g, *_ in row] for row in rows_of(tree["two"])], [[22, 23], [24, 25]])
+        self.assertEqual(self.st()["focused"], 99)
+        self.assertEqual(self.st()["overlays"], {"23": [99]})
+        self.assert_others_untouched()
 
 
 class EqualizeTabPure(unittest.TestCase):

@@ -301,7 +301,7 @@ def main(argv=None):
     except ValueError as e:
         die(str(e))
     ap = argparse.ArgumentParser(prog="claude-view")
-    ap.add_argument("--left", default=conf["left"])
+    ap.add_argument("--left", default=None)
     ap.add_argument("--to")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--force", action="store_true", help="保護する窓（view.guard）が前面でも実行する")
@@ -322,6 +322,10 @@ def main(argv=None):
     p = sub.add_parser("swap"); p.add_argument("a"); p.add_argument("b")
     p = sub.add_parser("hot"); p.add_argument("target", metavar="WINDOW_ID|ROLE")
     args = ap.parse_args(argv)
+    # --left を明示したら view.leads を見ない（明示した役がそのタブの統括。設定・環境変数の left とは区別する）
+    args.left_explicit = args.left is not None
+    if args.left is None:
+        args.left = conf["left"]
     keyed = args.cmd == "hot" or (args.cmd == "equalize" and args.window is not None)
     if keyed:
         # キーから呼ぶ形。stderr がどこにも出ないので、失敗と「しなかった理由」を残す
@@ -437,9 +441,14 @@ def run_main(sock, args, conf, pressed=None, view_left=None):
     except ValueError as e:
         die(str(e))
     left_id, main_tab = rmap[args.left]
-    if view_left is not None and role_window(main_tab, view_left) is not None:
-        # ロックを待つ間に view.left がこのタブへ来た。統括が変わるので、組み直さずに止める（もう一度押せば view.left で並ぶ）
-        die(f"並べ直す前に {view_left}（view.left）がこのタブへ来たので中止（もう一度 equalize）")
+    if view_left is not None:
+        # ロックを待つ間に、統括（leads の役）か押したペインが別のタブへ移った: 押していないタブを並べ替えないよう止める
+        now_tab = tab_of_window(osw_list, pressed) if pressed is not None else main_tab
+        if now_tab is None or now_tab.get("id") != main_tab.get("id"):
+            die(f"並べ直す前に {args.left}（view.leads）か押したペインが別のタブへ移ったので中止（もう一度 equalize）")
+        if role_window(main_tab, view_left) is not None:
+            # ロックを待つ間に view.left がこのタブへ来た。統括が変わるので、組み直さずに止める（もう一度押せば view.left で並ぶ）
+            die(f"並べ直す前に {view_left}（view.left）がこのタブへ来たので中止（もう一度 equalize）")
     if is_stack(main_tab):
         # ロックを待つ間に利用者が最大化した。木から読んだ並べ替え（focus-window・rotate・bias）を送ると
         # 前のペインが入れ替わるので、足すだけにする
@@ -483,9 +492,17 @@ def run_main(sock, args, conf, pressed=None, view_left=None):
             try:
                 execute(sock, ops, main_tab["id"], roles, False)
             finally:
-                # 途中で失敗しても、作業用のタブに移したペインを元のタブへ戻す（run_tab と同じ）
+                # 途中で失敗しても、作業用のタブに移したペインを元のタブへ戻し、入力先を押したペイン（無ければ統括）へ戻し、
+                # 外した「●」を付け直す（run_tab と同じ扱い）
                 bring_back(sock, stashed, main_tab["id"])
-        refresh_marks(kit, d, marks_left)
+                kitten(sock, "focus-window", "--match", f"id:{pressed if pressed is not None else left_id}",
+                       check=False)
+                try:
+                    refresh_marks(kit, d, marks_left)
+                except Exception as e:  # 付け直しの失敗で、元の失敗（die の終了コード）を隠さない
+                    log_error(f"タブの題の「●」を付け直せなかった: {type(e).__name__}: {e}")
+        if view_left is None:
+            refresh_marks(kit, d, marks_left)
     status(sock)
 
 
@@ -579,23 +596,33 @@ def run_equalize_window(args, conf):
     tab = tab_of_window(ls(sock), wid)
     if tab is None:
         die(f"window {wid} が kitty に見つからない")
-    for line in lead_notes(conf["leads"], args.left):
+    for line in lead_notes(tab_leads(args, conf), args.left):
         print(f"claude-view: 注意: {line}", file=sys.stderr)
-    lead = tab_lead(tab, args.left, conf["leads"])
+    lead = tab_lead(tab, args.left, tab_leads(args, conf))
     if lead == args.left:
         return run_main(sock, args, conf, pressed=wid) or 0
     if lead is not None:
-        return run_lead(sock, args, conf, wid, lead)
+        return run_lead(sock, args, conf, wid, lead, tab)
     return run_tab(sock, args, conf, wid)
 
 
-def run_lead(sock, args, conf, wid, lead):
+def tab_leads(args, conf):
+    """そのタブの統括の候補にする view.leads。--left を明示したときは使わない（明示した役だけが統括）。"""
+    return [] if getattr(args, "left_explicit", False) else conf["leads"]
+
+
+def run_lead(sock, args, conf, wid, lead, tab):
     """view.leads の役（lead）が統括のタブを、統括のタブと同じ並べ方（run_main）で並べ直す。
 
     lead を左の列にする。view.pinned は使わない（pinned は view.left のタブの決まり。ほかのタブにいる pinned の役を
     このタブへ引っぱってこない）。並べる役は、いまこのタブにいる役だけ（equalize はいまの段組みを読むので、ほかのタブ
     のペインは動かない）。
     """
+    skip = overlay_ids(tab)
+    if any(not (w.get("user_vars") or {}).get("role") for w in tab.get("windows") or [] if w.get("id") not in skip):
+        # 何も送る前（tall から splits へ戻す前）に止める。run_main は役割の名前で並べるので role の無いペインを扱えない
+        die(f"このタブ（{strip_title(tab.get('title')) or tab.get('id')}）に role の無いペインがある"
+            f"（統括 {lead} を左の列に並べるには全員に role が要る）")
     largs = argparse.Namespace(**vars(args))
     largs.left = lead
     return run_main(sock, largs, dict(conf, pinned=[]), pressed=wid, view_left=args.left) or 0
@@ -615,13 +642,13 @@ def run_tab(sock, args, conf, wid):
     tab = tab_of_window(ls(sock), wid)
     if tab is None:
         die(f"window {wid} が kitty に見つからない")
-    lead = tab_lead(tab, args.left, conf["leads"])
+    lead = tab_lead(tab, args.left, tab_leads(args, conf))
     if lead == args.left:
         # ロックを待つ間に統括がこのタブへ来た: 統括のタブとして今までどおり並べ替える
         return run_main(sock, args, conf, pressed=wid) or 0
     if lead is not None:
         # ロックを待つ間に view.leads の役がこのタブへ来た: その役を統括にして並べる
-        return run_lead(sock, args, conf, wid, lead)
+        return run_lead(sock, args, conf, wid, lead, tab)
     reason = tab_skip_reason(tab)
     if reason:
         log_note(reason)
@@ -682,7 +709,7 @@ def run_hot(args, conf):
         die("保護する窓（view.guard）が前面にあるので何もしない（--force で実行）", 2)
     # ほかの claude-view と同時に並べ替えると形が崩れるので 1 つずつ
     take_lock()
-    return hot(sock, args.target, args.left, args.dry_run, conf["leads"])
+    return hot(sock, args.target, args.left, args.dry_run, tab_leads(args, conf))
 
 
 if __name__ == "__main__":
