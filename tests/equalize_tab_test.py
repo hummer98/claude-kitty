@@ -23,7 +23,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "lib"))
 from geometry import split_rects, tab_pane_fraction  # noqa: E402
-from view import plan, tab_plan, tab_rows  # noqa: E402
+from view import lead_notes, plan, tab_lead, tab_plan, tab_rows  # noqa: E402
 
 VIEW = ROOT / "bin" / "claude-view"
 WORK = "claude-view-work"
@@ -152,6 +152,9 @@ elif cmd[:1] == ["focus-window"]:
     st["active_tab"] = t["id"]
     t["active"] = base(wid)
     st["focused"] = wid
+elif cmd[:1] == ["goto-layout"]:
+    t = tab_of(int(arg("--match").split(":")[1]))
+    t["layout"] = cmd[-1]
 elif cmd[:3] == ["action", "layout_action", "rotate"]:
     t = front_tab()
     p = parent(t["tree"], t["active"])
@@ -201,7 +204,9 @@ def rows_of(tree):
     return rows
 
 
-class EqualizeTab(unittest.TestCase):
+class TabHarness(unittest.TestCase):
+    """偽の kitten と設定の用意（テストを持たない土台。EqualizeTab と EqualizeLeads で共有）。"""
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.d = Path(self.tmp.name)
@@ -279,6 +284,9 @@ class EqualizeTab(unittest.TestCase):
         self.assertNotIn("id:1", targets)
         self.assertNotIn("standby", json.dumps(self.changes()))  # standby タブへ下げる（park）操作も出ない
 
+
+
+class EqualizeTab(TabHarness):
     # --- (1)(2) 統括のいないタブだけを並べ直し、--balance で段の数を保って人数をそろえる ---
 
     def test_other_tab_balance_2_1_1_2(self):
@@ -578,6 +586,220 @@ class EqualizeTab(unittest.TestCase):
         self.assertEqual(self.changes(), [])
 
 
+# view.leads の役（タブごとの統括）がいるタブ。21 が proj-main（左の列）、右は 3/1 の 2 段で幅も高さも不ぞろい
+PROJ_TREE = {"bias": 0.2, "one": 21,
+             "two": {"horizontal": False, "bias": 0.7, "one": {"bias": 0.3, "one": 22, "two": {"one": 23, "two": 24}},
+                     "two": 25}}
+# 別の leads のタブ（dev-main = 31）
+DEV_TREE = {"bias": 0.5, "one": 31, "two": 32}
+LEAD_ROLES = dict(ROLES, **{"21": "proj-main", "22": "p-a", "23": "p-b", "24": "p-c", "25": "p-d",
+                           "31": "dev-main", "32": "d-a"})
+
+
+class EqualizeLeads(TabHarness):
+    """view.leads: view.left のいないタブで、そのタブにいる leads の役を統括（左の列）にして並べる。
+
+    利用者の要望「タブごとに統括を持てるようにしてほしい」。
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.write_conf()
+        self.set_leads_state()
+
+    def write_conf(self, leads=("proj-main", "dev-main"), pinned=None):
+        view = {"guard": [], "left": "lead", "leads": list(leads)}
+        if pinned is not None:
+            view["pinned"] = pinned
+        self.conf.write_text(json.dumps({"view": view}))
+
+    def set_leads_state(self, proj_layout="splits", active=23, **extra):
+        st = {"roles": dict(LEAD_ROLES), "overlays": {}, "active_tab": 2, "focused": active, "tabs": [
+            {"id": 1, "title": "main", "layout": "splits", "tree": MAIN_TREE, "active": 1},
+            {"id": 2, "title": "proj", "layout": proj_layout, "tree": PROJ_TREE, "active": active},
+            {"id": 3, "title": "standby", "layout": "splits", "tree": {"one": 11, "two": 12}, "active": 11},
+            {"id": 4, "title": "dev", "layout": "splits", "tree": DEV_TREE, "active": 31}]}
+        st.update(extra)
+        self.state.write_text(json.dumps(st))
+
+    def assert_others_untouched(self):
+        self.assertEqual(self.tab(1)["tree"], MAIN_TREE)
+        self.assertEqual(self.tab(3)["tree"], {"one": 11, "two": 12})
+        self.assertEqual(self.tab(4)["tree"], DEV_TREE)
+        ours = {f"id:{w}" for w in (21, 22, 23, 24, 25)} | {f"window_id:{w}" for w in (21, 22, 23, 24, 25)}
+        for c in self.changes():
+            if "--match" in c:
+                self.assertIn(c[c.index("--match") + 1], ours, c)
+            if "--target-tab" in c:
+                self.assertIn(c[c.index("--target-tab") + 1], ("id:2", "@title"), c)
+            if "--tab-title" in c:
+                self.assertEqual(c[c.index("--tab-title") + 1], WORK, c)  # standby へは下げない
+        self.assertEqual([t["title"] for t in self.st()["tabs"]], ["main", "proj", "standby", "dev"])
+
+    def right_rows(self):
+        tree = self.tab(2)["tree"]
+        self.assertEqual(tree["one"], 21)  # 統括（proj-main）が左の列の縦 100%
+        self.assertTrue(tree.get("horizontal", True))
+        return tree
+
+    # (1) leads の役のいるタブで equalize --balance --window
+    def test_lead_tab_balance(self):
+        r = self.run_view("equalize", "--balance", "--window", "23")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("段の人数をそろえた: p-a,p-b/p-c,p-d", r.stdout)
+        tree = self.right_rows()
+        self.assertAlmostEqual(tree["bias"], 0.33, delta=0.011)  # 統括の列も 1 列分（右は 2 列）
+        self.assertEqual([[g for g, *_ in row] for row in rows_of(tree["two"])], [[22, 23], [24, 25]])
+        self.assert_equal_rows(tree["two"], [2, 2])
+        self.assert_others_untouched()
+        st = self.st()
+        self.assertEqual((st["focused"], st["active_tab"]), (23, 2))  # 入力先は押したペインへ戻る
+        self.assertEqual(self.changes()[-1], ["focus-window", "--match", "id:23"])
+        self.assertEqual(set(st["fronts"]), {2})  # ほかのタブを前に出したままにしない
+
+    def test_lead_tab_plain_keeps_rows(self):
+        self.set_leads_state(active=25)
+        r = self.run_view("equalize", "--window", "25")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        tree = self.right_rows()
+        self.assertAlmostEqual(tree["bias"], 0.25, delta=0.011)
+        self.assertEqual([[g for g, *_ in row] for row in rows_of(tree["two"])], [[22, 23, 24], [25]])
+        self.assert_equal_rows(tree["two"], [3, 1])
+        self.assert_others_untouched()
+        self.assertEqual(self.st()["focused"], 25)
+
+    def test_lead_tab_dry_run_is_plan_with_stash(self):
+        r = self.run_view("--dry-run", "equalize", "--balance", "--window", "23")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        want = [" ".join(map(str, ("stash", op[1]) if op[0] == "park" else op))
+                for op in plan("proj-main", [["p-a", "p-b"], ["p-c", "p-d"]],
+                               ["proj-main", "p-a", "p-b", "p-c", "p-d"])]
+        self.assertEqual(r.stdout.splitlines(), ["段の人数をそろえた: p-a,p-b/p-c,p-d"] + want + ["focus-id 23"])
+        self.assertEqual(self.changes(), [])
+        # 押したのが統括（proj-main）なら plan の最後（統括へ戻す）のまま
+        r = self.run_view("--dry-run", "equalize", "--balance", "--window", "21")
+        self.assertEqual(r.stdout.splitlines()[1:], want)
+
+    def test_second_lead_tab(self):
+        st = self.st(); st["active_tab"] = 4; self.state.write_text(json.dumps(st))
+        r = self.run_view("equalize", "--balance", "--window", "32")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        tree = self.tab(4)["tree"]
+        self.assertEqual((tree["one"], tree["two"]), (31, 32))
+        self.assertAlmostEqual(tree["bias"], 0.5, delta=0.011)
+        self.assertEqual(self.tab(2)["tree"], PROJ_TREE)
+        self.assertEqual(self.tab(1)["tree"], MAIN_TREE)
+        self.assertEqual(self.st()["focused"], 32)
+
+    def test_failure_brings_panes_back(self):
+        self.set_leads_state(fail_on="bias")
+        r = self.run_view("equalize", "--balance", "--window", "23")
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(self.windows_of(2), [21, 22, 23, 24, 25])
+        self.assertEqual([t["title"] for t in self.st()["tabs"]], ["main", "proj", "standby", "dev"])
+
+    # (2) leads のタブでは pinned を使わない
+    def test_pinned_not_used_in_lead_tab(self):
+        for pinned in (["w-a"], ["dev-a"], ["p-c"], ["d-a"]):
+            with self.subTest(pinned=pinned):
+                self.set_leads_state()
+                self.calls.unlink(missing_ok=True)
+                self.write_conf(pinned=pinned)
+                r = self.run_view("equalize", "--balance", "--window", "23")
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertNotIn("常時表示", r.stdout + r.stderr)
+                tree = self.right_rows()
+                self.assertEqual([[g for g, *_ in row] for row in rows_of(tree["two"])], [[22, 23], [24, 25]])
+                self.assert_others_untouched()
+
+    # (3) view.left と leads の両方がいるタブでは view.left が統括
+    def test_left_beats_leads_in_same_tab(self):
+        self.write_conf(leads=("dev-b", "proj-main"))
+        st = self.st(); st["active_tab"] = 1; self.state.write_text(json.dumps(st))
+        want = [" ".join(map(str, op)) for op in plan("lead", [["dev-a", "dev-b"], ["dev-c"]],
+                                                        ["lead", "dev-a", "dev-b", "dev-c"])]
+        r = self.run_view("--dry-run", "equalize", "--balance", "--window", "3")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.splitlines(), want + ["focus-id 3"])
+
+    def test_first_lead_wins_when_two_in_tab(self):
+        # proj-main と dev-main が同じタブにいる: 並びの先（ここでは dev-main）を統括にし、proj-main は段に並べる
+        self.write_conf(leads=("dev-main", "proj-main"))
+        st = self.st()
+        st["tabs"][1]["tree"] = {"bias": 0.2, "one": 31, "two": {"horizontal": False, "one": 21, "two": 22}}
+        st["tabs"][1]["active"] = 22
+        st["tabs"][3]["tree"] = 32
+        st["tabs"][3]["active"] = 32
+        self.state.write_text(json.dumps(st))
+        r = self.run_view("--dry-run", "equalize", "--balance", "--window", "22")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = r.stdout.splitlines()
+        self.assertEqual(out[:2], ["stash proj-main", "stash p-a"])
+        self.assertIn("focus dev-main", out)
+
+    # (4) leads が空・--window なしは今までと同じ
+    def test_no_window_unchanged_with_leads(self):
+        want = [" ".join(map(str, op)) for op in plan("lead", [["dev-a", "dev-b"], ["dev-c"]],
+                                                        ["lead", "dev-a", "dev-b", "dev-c"])]
+        r = self.run_view("--dry-run", "equalize", "--balance")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.splitlines(), want)
+
+    def test_empty_leads_same_as_before(self):
+        outs = []
+        for view in ({"guard": [], "left": "lead"}, {"guard": [], "left": "lead", "leads": []}):
+            self.conf.write_text(json.dumps({"view": view}))
+            r = self.run_view("--dry-run", "equalize", "--balance", "--window", "23")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            outs.append(r.stdout.splitlines())
+        self.assertEqual(outs[0], outs[1])
+        # 統括の列なしで、左上のペイン（proj-main）を残してほかを作業用のタブへ移す（今までの run_tab）
+        self.assertFalse(any(x.startswith("park") for x in outs[0]), outs[0])
+        self.assertIn("stash p-a", outs[0])
+        self.assertNotIn("stash proj-main", outs[0])
+        self.assertEqual(outs[0][-1], "focus-id p-b")
+
+    def test_explicit_left_unchanged(self):
+        # --left で明示すれば、その役を view.left として扱う（今までの呼び方。standby へ下げる）
+        r = self.run_view("--left", "proj-main", "--dry-run", "equalize", "--balance", "--window", "23")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = r.stdout.splitlines()
+        self.assertTrue(any(x.startswith("park ") for x in out), out)
+        self.assertFalse(any(x.startswith("stash ") for x in out), out)
+        self.assertIn("focus proj-main", out)
+
+    def test_lead_same_as_left_noted(self):
+        self.write_conf(leads=("lead", "proj-main"))
+        r = self.run_view("--dry-run", "equalize", "--balance", "--window", "23")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("view.leads の lead", r.stderr)
+        self.assertIn("focus proj-main", r.stdout.splitlines())
+
+    # (7) leads のタブが stack・tall
+    def test_lead_tab_stack(self):
+        self.set_leads_state(proj_layout="stack")
+        r = self.run_view("equalize", "--balance", "--window", "23")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("並べ替えは省いた", r.stderr)
+        self.assertIn("並べ替えは省いた", self.errors())
+        self.assertEqual(self.changes(), [])
+
+    def test_lead_tab_tall(self):
+        self.set_leads_state(proj_layout="tall")
+        r = self.run_view("--dry-run", "equalize", "--balance", "--window", "23")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("goto-layout splits", r.stdout)
+        self.assertEqual(self.changes(), [])
+        r = self.run_view("equalize", "--balance", "--window", "23")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.changes()[0], ["goto-layout", "--match", "window_id:21", "splits"])
+        self.assertEqual(self.tab(2)["layout"], "splits")
+        tree = self.right_rows()
+        self.assert_equal_rows(tree["two"], [2, 2])
+        self.assert_others_untouched()
+        self.assertEqual(self.st()["focused"], 23)
+
+
 class EqualizeTabPure(unittest.TestCase):
     def test_tab_plan(self):
         self.assertEqual(tab_plan([]), [])
@@ -588,6 +810,18 @@ class EqualizeTabPure(unittest.TestCase):
             ("stash", 2), ("focus", 1), ("bring", 2), ("focus", 2), ("rotate",), ("focus", 1), ("bias", 50)])
         for op in tab_plan([[1, 2, 3], [4, 5]], back=9):
             self.assertIn(op[0], ("stash", "focus", "bring", "rotate", "bias", "focus-id"))
+
+    def test_tab_lead(self):
+        tab = {"windows": [{"id": 1, "user_vars": {"role": "a"}}, {"id": 2, "user_vars": {"role": "b"}},
+                           {"id": 3, "user_vars": {"role": "c"}}]}
+        self.assertEqual(tab_lead(tab, "a", ["b"]), "a")
+        self.assertEqual(tab_lead(tab, "x", ["c", "b"]), "c")
+        self.assertEqual(tab_lead(tab, "x", ["y", "b"]), "b")
+        self.assertIsNone(tab_lead(tab, "x", []))
+        self.assertIsNone(tab_lead(tab, "x", None))
+        self.assertIsNone(tab_lead({}, "x", ["b"]))
+        self.assertEqual(len(lead_notes(["x", "b", "x"], "x")), 1)
+        self.assertEqual(lead_notes([], "x"), [])
 
     def test_tab_rows(self):
         tab = {"layout": "splits", "layout_state": {"class": "Splits", "pairs": UNEVEN},

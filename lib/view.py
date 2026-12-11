@@ -348,6 +348,24 @@ def role_window(tab, role):
                  if w.get("id") not in skip and (w.get("user_vars") or {}).get("role") == role), None)
 
 
+def tab_lead(tab, left, leads):
+    """そのタブの統括の役割（いなければ None）。
+
+    left（view.left / --left）がいればそれ。いなければ leads（view.leads）のうち、そのタブにいる最初のもの。
+    1 つの kitty にプロジェクトごとのタブがあり、それぞれに統括がいる使い方のため（利用者の要望「タブごとに統括を
+    持てるようにしてほしい」）。leads の役がタブに 2 つ以上いても、統括は並びの先の 1 つだけ（ほかはふつうの役）。
+    """
+    if role_window(tab, left) is not None:
+        return left
+    return next((r for r in leads or () if r != left and role_window(tab, r) is not None), None)
+
+
+def lead_notes(leads, left):
+    """view.leads の中で left と同じ役（設定の誤り。left として扱うので leads としては外す）の注意の行。"""
+    return [f"view.leads の {r} は左の枠（--left / view.left）と同じなので、leads としては使わない（設定を見直す）"
+            for r in dict.fromkeys(leads or ()) if r == left]
+
+
 def column_of(tab, wid):
     """tall の列の順での wid の group の番号（無ければ None）。"""
     return next((i for i, ids in enumerate(tab_groups(tab)) if wid in ids), None)

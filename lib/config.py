@@ -6,7 +6,8 @@
 
   {"view": {"left": "main", "pinned": ["ops"], "restore": [["dev-a"], ["dev-b"]], "guard": ["^\\\\./fullscreen-app"]}}
 
-pinned は left と同じく常時表示にする役割（右側の 1 段目の先頭に固定）。restore は段のリストか "a,b/c" の形の文字列。guard は前面にあったら並べ替えない窓のプロセスの
+pinned は left と同じく常時表示にする役割（右側の 1 段目の先頭に固定）。leads は left のいないタブの統括にする役割の並び
+（claude-view equalize --window と hot が、そのタブにいる最初のものを左の列にする。既定は空）。restore は段のリストか "a,b/c" の形の文字列。guard は前面にあったら並べ替えない窓のプロセスの
 正規表現（pgrep -f に渡す）。既定は空で、そのときは前面の窓を調べない（KWin を呼ばない）。
 playtest_guard は claude-show が「人がテストプレイ中か」を見る claude-guard のガードの名前（既定 null = 見ない）。
 """
@@ -18,7 +19,7 @@ from pathlib import Path
 from view import parse_rows
 
 # 既定値は kitty/example.session に合わせる
-DEFAULT_VIEW = {"left": "main", "pinned": [], "restore": [["dev-a"], ["dev-b"]], "guard": []}
+DEFAULT_VIEW = {"left": "main", "pinned": [], "leads": [], "restore": [["dev-a"], ["dev-b"]], "guard": []}
 
 
 def config_path(env):
@@ -38,7 +39,7 @@ def _rows(value, where):
 
 
 def load_view_config(env, path=None):
-    """claude-view の設定 {"left", "pinned", "restore", "guard"} を返す。設定ファイルが壊れていれば ValueError。"""
+    """claude-view の設定 {"left", "pinned", "leads", "restore", "guard"} を返す。設定ファイルが壊れていれば ValueError。"""
     path = Path(path) if path else config_path(env)
     out = {k: (list(v) if isinstance(v, list) else v) for k, v in DEFAULT_VIEW.items()}
     try:
@@ -67,6 +68,14 @@ def load_view_config(env, path=None):
             if not isinstance(pins, list) or not all(isinstance(x, str) and x and not set(x) & set(",/ ") for x in pins):
                 raise ValueError(f"{path} の view.pinned が正しくない: {view['pinned']!r}")
             out["pinned"] = list(dict.fromkeys(pins))
+        if "leads" in view:
+            leads = view["leads"]
+            if isinstance(leads, str):
+                leads = [leads]
+            # pinned と同じ形（区切りを含む名前は --left・段組みに渡せない）。left と同じ役は claude-view が注意して外す
+            if not isinstance(leads, list) or not all(isinstance(x, str) and x and not set(x) & set(",/ ") for x in leads):
+                raise ValueError(f"{path} の view.leads が正しくない: {view['leads']!r}")
+            out["leads"] = list(dict.fromkeys(leads))
         if "restore" in view:
             out["restore"] = _rows(view["restore"], f"{path} の view.restore")
         if "guard" in view:

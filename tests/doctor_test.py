@@ -412,6 +412,7 @@ class ConfigExample(unittest.TestCase):
         from sessionstats import DEFAULTS, load_settings
         v = load_view_config(self.env, self.PATH)
         self.assertEqual((v["left"], v["restore"], v["guard"]), ("main", [["dev-a"], ["dev-b"]], []))
+        self.assertEqual(v["leads"], [])
         s = load_state_config(self.env, self.PATH)
         self.assertEqual(s["base"], "#232627")
         self.assertEqual(s["colors"]["waiting"], {"background": "#2e2a22", "name": 208})

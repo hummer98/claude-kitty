@@ -184,6 +184,39 @@ class HotCli(unittest.TestCase):
         self.assertIn("hot 4: ", self.errors())
         self.assertIn("いない", self.errors())
 
+    BOSS_TAB = {"id": 2, "is_active": False, "title": "boss", "layout": "splits",
+                "layout_state": {"class": "Splits", "pairs": {}, "all_windows": {"window_groups": [
+                    {"id": 9, "window_ids": [9]}]}},
+                "groups": [{"id": 9, "windows": [9]}],
+                "windows": [{"id": 9, "is_active": True, "columns": 50, "lines": 40, "neighbors": {},
+                             "user_vars": {"role": "boss"}}]}
+
+    def test_leads_tab_uses_its_lead(self):
+        # view.left（boss）は別のタブ。このタブの統括は view.leads の main（タブごとの統括）
+        (self.d / "config.json").write_text(json.dumps({"view": {"left": "boss", "leads": ["other", "main"]}}))
+        self.set_state(extra_tabs=[self.BOSS_TAB])
+        r = self.run_view("hot", "4")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        st = self.st()
+        self.assertEqual((st["layout"], st["order"][:2], st["active"]), ("tall", [1, 4], 4))
+        self.assertNotIn("id:9", json.dumps(self.changes()))  # view.left のタブには何も送らない
+        # もう一度（tall のまま、出したペインで）押すと splits に戻す
+        r = self.run_view("hot", "4")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.st()["layout"], "splits")
+        # 統括（leads の main）自身は出さない
+        r = self.run_view("hot", "main")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("統括（main）自身", r.stderr)
+
+    def test_no_lead_in_tab_refused_with_leads_named(self):
+        (self.d / "config.json").write_text(json.dumps({"view": {"left": "boss", "leads": ["other"]}}))
+        self.set_state(extra_tabs=[self.BOSS_TAB])
+        r = self.run_view("hot", "4")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("統括（boss, other）がいない", r.stderr)
+        self.assertEqual(self.changes(), [])
+
     def test_left_missing_in_tall_still_goes_back(self):
         roles = dict(self.ROLES); del roles["1"]
         self.set_state(layout="tall", roles=roles)

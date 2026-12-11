@@ -1125,14 +1125,14 @@ class Config(unittest.TestCase):
 
     def test_no_file_gives_generic_defaults(self):
         c = load_view_config({}, self.path)
-        self.assertEqual(c, {"left": "main", "pinned": [], "restore": [["dev-a"], ["dev-b"]], "guard": []})
+        self.assertEqual(c, {"left": "main", "pinned": [], "leads": [], "restore": [["dev-a"], ["dev-b"]], "guard": []})
         c["restore"].append(["x"])  # 返した値を変えても既定値は変わらない
         self.assertEqual(DEFAULT_VIEW["restore"], [["dev-a"], ["dev-b"]])
 
     def test_file_values(self):
         self.write({"view": {"left": "boss", "restore": [["a"], ["b", "c"]], "guard": ["^\\./fullscreen-app"]}})
         self.assertEqual(load_view_config({}, self.path),
-                         {"left": "boss", "pinned": [], "restore": [["a"], ["b", "c"]], "guard": ["^\\./fullscreen-app"]})
+                         {"left": "boss", "pinned": [], "leads": [], "restore": [["a"], ["b", "c"]], "guard": ["^\\./fullscreen-app"]})
 
     def test_restore_as_spec_string_and_guard_as_string(self):
         self.write({"view": {"restore": "a,b/c", "guard": "x"}})
@@ -1142,14 +1142,14 @@ class Config(unittest.TestCase):
     def test_env_beats_file(self):
         self.write({"view": {"left": "boss", "restore": [["a"]], "guard": ["g"]}})
         env = {"CLAUDE_VIEW_LEFT": "env-left", "CLAUDE_VIEW_RESTORE": "p/q", "CLAUDE_VIEW_GUARD": "none"}
-        self.assertEqual(load_view_config(env, self.path), {"left": "env-left", "pinned": [], "restore": [["p"], ["q"]], "guard": []})
+        self.assertEqual(load_view_config(env, self.path), {"left": "env-left", "pinned": [], "leads": [], "restore": [["p"], ["q"]], "guard": []})
         self.assertEqual(load_view_config({"CLAUDE_VIEW_GUARD": "^x"}, self.path)["guard"], ["^x"])
 
     def test_empty_env_does_not_drop_file_values(self):
         # 空のまま export された環境変数で、設定ファイルの guard（保護する窓の指定）が外れない
         self.write({"view": {"left": "boss", "restore": [["a"]], "guard": ["g"]}})
         env = {"CLAUDE_VIEW_LEFT": "", "CLAUDE_VIEW_RESTORE": "", "CLAUDE_VIEW_GUARD": ""}
-        self.assertEqual(load_view_config(env, self.path), {"left": "boss", "pinned": [], "restore": [["a"]], "guard": ["g"]})
+        self.assertEqual(load_view_config(env, self.path), {"left": "boss", "pinned": [], "leads": [], "restore": [["a"]], "guard": ["g"]})
 
     def test_empty_file_view_keeps_defaults(self):
         self.write({})
@@ -1161,7 +1161,9 @@ class Config(unittest.TestCase):
                     {"view": {"restore": [["a", 1]]}}, {"view": {"restore": None}},
                     {"view": {"guard": [""]}}, {"view": {"guard": 3}},
                     {"view": {"pinned": [""]}}, {"view": {"pinned": 3}}, {"view": {"pinned": ["a,b"]}},
-                    {"view": {"pinned": [None]}}):
+                    {"view": {"pinned": [None]}},
+                    {"view": {"leads": [""]}}, {"view": {"leads": 3}}, {"view": {"leads": ["a,b"]}},
+                    {"view": {"leads": [None]}}, {"view": {"leads": {"a": 1}}}, {"view": {"leads": ["a b"]}}):
             self.write(bad)
             with self.assertRaises(ValueError, msg=repr(bad)):
                 load_view_config({}, self.path)
@@ -1173,6 +1175,17 @@ class Config(unittest.TestCase):
         self.assertEqual(load_view_config({}, self.path)["pinned"], ["ops"])
         self.write({"view": {"pinned": []}})
         self.assertEqual(load_view_config({}, self.path)["pinned"], [])
+
+    def test_leads(self):
+        # タブごとの統括（view.leads）: pinned と同じ形。left と同じ役は claude-view が注意して外す（読むだけでは誤りにしない）
+        self.write({"view": {"leads": ["proj-main", "dev-main", "proj-main"]}})
+        self.assertEqual(load_view_config({}, self.path)["leads"], ["proj-main", "dev-main"])
+        self.write({"view": {"leads": "proj-main"}})
+        self.assertEqual(load_view_config({}, self.path)["leads"], ["proj-main"])
+        self.write({"view": {"leads": []}})
+        self.assertEqual(load_view_config({}, self.path)["leads"], [])
+        self.write({"view": {"left": "main"}})
+        self.assertEqual(load_view_config({}, self.path)["leads"], [])
 
     def test_bad_env_restore_refused(self):
         with self.assertRaises(ValueError):

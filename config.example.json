@@ -2,6 +2,7 @@
   "view": {
     "left": "main",
     "pinned": [],
+    "leads": [],
     "restore": [["dev-a"], ["dev-b"]],
     "guard": []
   },

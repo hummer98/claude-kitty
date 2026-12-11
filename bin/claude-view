@@ -16,10 +16,13 @@
                                      で呼ぶ（押したタブが並ぶ）。統括のいるタブなら上と同じ。統括のいないタブは、
                                      統括の列なしでタブ全体を段にする（左上のペインを残し、ほかを作業用のタブ
                                      claude-view-work へ一時的に移して組み直す。view.pinned は使わない）。
-                                     そのタブが stack・tall なら並べ直さず、理由を 1 行（errors.log にも）出して終了コード 0
+                                     そのタブが stack・tall なら並べ直さず、理由を 1 行（errors.log にも）出して終了コード 0。
+                                     view.left のいないタブに view.leads の役がいれば、その役（leads の順で先のもの）を
+                                     統括にして、統括のタブと同じ並べ方をする（view.pinned は使わず、そのタブの役だけ）
   claude-view rows "a,b/c"           任意の段組み（/ で段、, で横並び）
   claude-view status                 いまの配置
-  claude-view hot WINDOW_ID|ROLE     そのペインを統括の右の 2 列目に縦 100% で出す（kitty の tall レイアウト）。
+  claude-view hot WINDOW_ID|ROLE     そのペインを統括（そのタブの view.left、いなければ view.leads の役）の右の 2 列目に
+                                     縦 100% で出す（kitty の tall レイアウト）。
                                      もう一度（tall のまま、出したペインか統括に）すると元の splits の配置に戻す。
                                      kitty.conf の map から `launch --type=background … hot @active-kitty-window-id` で呼ぶ
 どの操作も最後は等分割（段ごとに幅を等しく、統括の左の列も 1 列分）にそろえる。
@@ -29,6 +32,7 @@
 足して並べ直す（引数なしの equalize は人数の少ない段に足す）。
 設定の view.pinned の役割は統括と同じく常時表示: どの操作のあとも右側の 1 段目の先頭（複数ならその順）に置き、
 focus・remove などで standby に下げない（kitty にいなければ警告して続ける）。
+設定の view.leads はタブごとの統括（equalize --window と hot だけが使う。ほかの操作で leads のタブを扱うなら --left）。
   共通: --left ROLE（既定は設定の view.left か $CLAUDE_VIEW_LEFT、無ければ main）、--to SOCKET、--dry-run、
         --force（保護する窓が前面でも実行）
 
@@ -57,8 +61,9 @@ from kstate import Kitten, refresh_marks, state_dir, state_lock  # noqa: E402
 from rundir import live_kitty_sockets, runtime_dir  # noqa: E402
 from state import strip_mark  # noqa: E402
 from view import (active_pins, add_role, balance_rows, base_window, column_of, find_window,  # noqa: E402
-                  focused_window, is_hot, is_stack, overlay_ids, parse_rows, pin_rows, place_strays, plan, read_rows,
-                  remove_role, role_window, split_two, stack_plan, swap_roles, tab_plan, tab_rows, validate)
+                  focused_window, is_hot, is_stack, lead_notes, overlay_ids, parse_rows, pin_rows, place_strays, plan,
+                  read_rows, remove_role, role_window, split_two, stack_plan, swap_roles, tab_lead, tab_plan, tab_rows,
+                  validate)
 from view import WORK_TAB  # noqa: E402  作業用のタブの題（claude-roster と共有）
 
 KITTEN = kitten_path(os.environ)
@@ -205,8 +210,10 @@ def execute(sock, ops, main_tab_id, roles, dry):
             kitten(sock, "action", "layout_action", "bias", str(op[1]))
 
 
-def hot(sock, target, left, dry):
+def hot(sock, target, left, dry, leads=()):
     """target を統括の右の 2 列目に縦 100% で出す（tall）。tall で出しているペインか統括なら splits に戻す。
+
+    統括はそのタブの統括（view.tab_lead: left がいればそれ、いなければ leads のうちそのタブにいる最初のもの）。
 
     tall の列の幅は 2 列とも同じ（bias=60 で 30%/30%/右 40%）。resize で寄せると数秒ガクガク動くので
     寄せない（利用者の判断「最初の一発で大きくなるほうがいい」）。kitty.conf の enabled_layouts の
@@ -217,7 +224,8 @@ def hot(sock, target, left, dry):
     if not found:
         die(f"{target} が kitty に見つからない")
     wid, tab = found
-    left_id = role_window(tab, left)
+    lead = tab_lead(tab, left, leads)
+    left_id = role_window(tab, lead) if lead is not None else None
     back = focused_window(osw_list) or wid
     ops = []
     if tab.get("layout") == "tall" and (left_id is None or wid == left_id or is_hot(tab, wid, left_id)):
@@ -226,9 +234,10 @@ def hot(sock, target, left, dry):
         ops = [("goto-layout", "--match", f"window_id:{wid}", "splits")]
     else:
         if left_id is None:
-            die(f"{target} のタブに統括（{left}）がいない（統括の右に出すので中止）")
+            who = ", ".join([left] + [r for r in leads if r != left])
+            die(f"{target} のタブに統括（{who}）がいない（統括の右に出すので中止）")
         if wid == left_id:
-            die(f"{target} は統括（{left}）自身（統括の右に出すものではないので中止）")
+            die(f"{target} は統括（{lead}）自身（統括の右に出すものではないので中止）")
         ops = [("goto-layout", "--match", f"window_id:{wid}", "tall"),
                # tall は列の幅の偏りを覚えている（前の resize が残り、注目の列が 70% になった）。毎回、設定の bias に戻す
                ("resize-window", "--match", f"id:{wid}", "--axis", "reset")]
@@ -331,8 +340,14 @@ def main(argv=None):
     return run_main(sock, args, conf)
 
 
-def run_main(sock, args, conf, pressed=None):
-    """統括のタブを並べ替える（今までの claude-view）。pressed は最後に入力先を戻すペイン（equalize --window）。"""
+def run_main(sock, args, conf, pressed=None, view_left=None):
+    """統括のタブを並べ替える（今までの claude-view）。pressed は最後に入力先を戻すペイン（equalize --window）。
+
+    view_left は、args.left を view.leads の役（そのタブの統括）に差し替えて呼んだときの本来の view.left（run_lead）。
+    そのときは、タブの題の「●」の付け直しを本来の view.left で決め（view.left のタブには付けない、のまま）、
+    下げる先を standby でなく作業用のタブ（WORK_TAB）にする（standby タブの形を崩さず、名簿にも途中の形を書かない）。
+    """
+    marks_left = view_left or args.left
     snapshot = ls(sock)
     smap = role_map(snapshot)
     if args.left not in smap:
@@ -411,7 +426,7 @@ def run_main(sock, args, conf, pressed=None):
     if spec_error:
         die(spec_error)
     if stack:
-        return run_stack(sock, args, rows, pins)
+        return run_stack(sock, args, rows, pins, marks_left)
 
     # 同時に 2 つ並べ替えると形が崩れるので 1 つずつ
     take_lock()
@@ -422,10 +437,13 @@ def run_main(sock, args, conf, pressed=None):
     except ValueError as e:
         die(str(e))
     left_id, main_tab = rmap[args.left]
+    if view_left is not None and role_window(main_tab, view_left) is not None:
+        # ロックを待つ間に view.left がこのタブへ来た。統括が変わるので、組み直さずに止める（もう一度押せば view.left で並ぶ）
+        die(f"並べ直す前に {view_left}（view.left）がこのタブへ来たので中止（もう一度 equalize）")
     if is_stack(main_tab):
         # ロックを待つ間に利用者が最大化した。木から読んだ並べ替え（focus-window・rotate・bias）を送ると
         # 前のペインが入れ替わるので、足すだけにする
-        return run_stack(sock, args, rows, pins)
+        return run_stack(sock, args, rows, pins, marks_left)
     # 知らせは並べ替えると決まってから出す（ロックを待つ間に最大化されて足すだけになったときに、しなかったことを出さない）。
     # 統括の列に入っていたペインは、段に足したときだけ（rows で名前が無い・remove の相手なら段に入らない）
     back = [r for r in strays if any(r in row for row in rows)]
@@ -441,6 +459,10 @@ def run_main(sock, args, conf, pressed=None):
         die("main タブに role の無いペインがある（並べ替えの対象外なので中止）")
     roles = {r: wid for r, (wid, _) in rmap.items()}
     ops = plan(args.left, rows, main_roles)
+    if view_left is not None:
+        # view.leads のタブ: standby へ下げずに作業用のタブへ一時的に移す（run_tab と同じ。standby タブにいるペインの
+        # 並びを崩さず、claude-roster は作業用のタブを名簿に書かない）
+        ops = [("stash", op[1]) if op[0] == "park" else op for op in ops]
     if (pressed is not None and any(w["id"] == pressed for w in main_tab["windows"])
             and base_window(main_tab, pressed) != left_id):
         # キーで押したペインへ入力先を戻す（plan は統括で終わる。押したのが統括ならそのまま）
@@ -453,16 +475,37 @@ def run_main(sock, args, conf, pressed=None):
     d = state_dir()
     kit = Kitten(KITTEN, sock)
     with state_lock(d, timeout=5.0):
-        refresh_marks(kit, d, args.left, clear=True)
-        execute(sock, ops, main_tab["id"], roles, False)
-        refresh_marks(kit, d, args.left)
+        refresh_marks(kit, d, marks_left, clear=True)
+        if view_left is None:
+            execute(sock, ops, main_tab["id"], roles, False)
+        else:
+            stashed = [roles[op[1]] for op in ops if op[0] == "stash"]
+            try:
+                execute(sock, ops, main_tab["id"], roles, False)
+            finally:
+                # 途中で失敗しても、作業用のタブに移したペインを元のタブへ戻す（run_tab と同じ）
+                bring_back(sock, stashed, main_tab["id"])
+        refresh_marks(kit, d, marks_left)
     status(sock)
+
+
+def bring_back(sock, wids, tab_id):
+    """作業用のタブ（WORK_TAB）に残っている wids のペインを tab_id のタブへ戻す（失敗しても続ける）。"""
+    try:
+        snap = json.loads(kitten(sock, "ls", check=False) or "[]")
+    except ValueError:
+        snap = []
+    for x in wids:
+        where = tab_of_window(snap if isinstance(snap, list) else [], x)
+        if where is not None and strip_title(where.get("title")) == WORK_TAB:
+            kitten(sock, "detach-window", "--match", f"id:{x}", "--target-tab", f"id:{tab_id}",
+                   "--stay-in-tab", check=False)
 
 
 STACK_NOTE = "最大化中（stack）なので並べ替えは省いた。解除してから ctrl+shift+l（equalize --balance）で並べ直す"
 
 
-def run_stack(sock, args, rows, pins):
+def run_stack(sock, args, rows, pins, marks_left=None):
     """統括のタブが最大化中（stack）: rows にいて統括のタブにいない役を移すのと、明示の remove だけ（view.stack_plan）。
 
     最大化は解かず、並べ替え・大きさの調整は送らない（利用者の決定「最大化しているときはpaneの追加だけしてもらって、
@@ -490,9 +533,9 @@ def run_stack(sock, args, rows, pins):
     d = state_dir()
     kit = Kitten(KITTEN, sock)
     with state_lock(d, timeout=5.0):
-        refresh_marks(kit, d, args.left, clear=True)
+        refresh_marks(kit, d, marks_left or args.left, clear=True)
         execute(sock, ops, main_tab["id"], roles, False)
-        refresh_marks(kit, d, args.left)
+        refresh_marks(kit, d, marks_left or args.left)
     status(sock)
     return 0
 
@@ -526,7 +569,8 @@ def run_equalize_window(args, conf):
     """equalize --window ID: ID のペインのいるタブを並べ直す（キーで押したタブ。利用者の報告
     「ctrl+shift+lの再レイアウトすると、先頭のタブだけ切り替わって今操作中のタブは変わりません」）。
 
-    そのタブに統括がいれば今までの equalize（最後に入力先を ID へ戻す）。いなければ run_tab。
+    そのタブに統括（view.left）がいれば今までの equalize（最後に入力先を ID へ戻す）。いなければ view.leads の役
+    （view.tab_lead）を統括にして同じ並べ方（run_lead）。どちらもいなければ run_tab。
     """
     if not str(args.window).isdigit():
         die(f"--window は window id の数字で渡す（{args.window!r}）")
@@ -535,9 +579,26 @@ def run_equalize_window(args, conf):
     tab = tab_of_window(ls(sock), wid)
     if tab is None:
         die(f"window {wid} が kitty に見つからない")
-    if role_window(tab, args.left) is not None:
+    for line in lead_notes(conf["leads"], args.left):
+        print(f"claude-view: 注意: {line}", file=sys.stderr)
+    lead = tab_lead(tab, args.left, conf["leads"])
+    if lead == args.left:
         return run_main(sock, args, conf, pressed=wid) or 0
+    if lead is not None:
+        return run_lead(sock, args, conf, wid, lead)
     return run_tab(sock, args, conf, wid)
+
+
+def run_lead(sock, args, conf, wid, lead):
+    """view.leads の役（lead）が統括のタブを、統括のタブと同じ並べ方（run_main）で並べ直す。
+
+    lead を左の列にする。view.pinned は使わない（pinned は view.left のタブの決まり。ほかのタブにいる pinned の役を
+    このタブへ引っぱってこない）。並べる役は、いまこのタブにいる役だけ（equalize はいまの段組みを読むので、ほかのタブ
+    のペインは動かない）。
+    """
+    largs = argparse.Namespace(**vars(args))
+    largs.left = lead
+    return run_main(sock, largs, dict(conf, pinned=[]), pressed=wid, view_left=args.left) or 0
 
 
 def run_tab(sock, args, conf, wid):
@@ -554,9 +615,13 @@ def run_tab(sock, args, conf, wid):
     tab = tab_of_window(ls(sock), wid)
     if tab is None:
         die(f"window {wid} が kitty に見つからない")
-    if role_window(tab, args.left) is not None:
+    lead = tab_lead(tab, args.left, conf["leads"])
+    if lead == args.left:
         # ロックを待つ間に統括がこのタブへ来た: 統括のタブとして今までどおり並べ替える
         return run_main(sock, args, conf, pressed=wid) or 0
+    if lead is not None:
+        # ロックを待つ間に view.leads の役がこのタブへ来た: その役を統括にして並べる
+        return run_lead(sock, args, conf, wid, lead)
     reason = tab_skip_reason(tab)
     if reason:
         log_note(reason)
@@ -595,15 +660,7 @@ def run_tab(sock, args, conf, wid):
             execute(sock, ops[:-1], tab["id"], ids, False)
         finally:
             # 途中で失敗しても、作業用のタブに移したペインを元のタブへ戻し、入力先を押したペインへ戻す
-            try:
-                snap = json.loads(kitten(sock, "ls", check=False) or "[]")
-            except ValueError:
-                snap = []
-            for x in moved:
-                where = tab_of_window(snap if isinstance(snap, list) else [], x)
-                if where is not None and strip_title(where.get("title")) == WORK_TAB:
-                    kitten(sock, "detach-window", "--match", f"id:{x}", "--target-tab", f"id:{tab['id']}",
-                           "--stay-in-tab", check=False)
+            bring_back(sock, moved, tab["id"])
             kitten(sock, "focus-window", "--match", f"id:{ops[-1][1]}", check=False)
             # 途中で失敗しても、外した「●」を付け直す（外したままだと待受中のタブが分からなくなる）
             try:
@@ -625,7 +682,7 @@ def run_hot(args, conf):
         die("保護する窓（view.guard）が前面にあるので何もしない（--force で実行）", 2)
     # ほかの claude-view と同時に並べ替えると形が崩れるので 1 つずつ
     take_lock()
-    return hot(sock, args.target, args.left, args.dry_run)
+    return hot(sock, args.target, args.left, args.dry_run, conf["leads"])
 
 
 if __name__ == "__main__":
