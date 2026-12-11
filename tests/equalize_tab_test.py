@@ -919,6 +919,30 @@ class EqualizeLeads(TabHarness):
         self.assert_others_untouched()
 
 
+    def test_lead_moved_while_waiting_stack_or_tall_sends_nothing(self):
+        # stack・tall の道でも、待つ間に統括（proj-main）が別のタブへ移ったら、何も送らない（layout も変えない）
+        for layout, to in (("stack", 4), ("stack", 3), ("tall", 3), ("tall", 4)):
+            with self.subTest(layout=layout, to=to):
+                self.set_leads_state(proj_layout=layout, move_after_ls={"n": 2, "wid": 21, "to": to})
+                self.calls.unlink(missing_ok=True)
+                r = self.run_view("equalize", "--balance", "--window", "23")
+                self.assertEqual(r.returncode, 1, r.stderr)
+                self.assertIn("別のタブへ移った", r.stderr)
+                self.assertEqual(self.changes(), [])
+                self.assertEqual([t["layout"] for t in self.st()["tabs"]], ["splits", layout, "splits", "splits"])
+                self.assertEqual(self.windows_of(2), [22, 23, 24, 25])
+                self.assertEqual(self.tab(1)["tree"], MAIN_TREE)
+
+    def test_leftover_work_tab_with_lead_stops(self):
+        st = self.st(); st["tabs"][1]["title"] = WORK; self.state.write_text(json.dumps(st))
+        r = self.run_view("equalize", "--balance", "--window", "23")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn(f"作業用のタブ（{WORK}）は並べ直さない", r.stderr)
+        self.assertIn(WORK, self.errors())
+        self.assertEqual(self.changes(), [])
+        self.assertEqual(self.tab(2)["tree"], PROJ_TREE)
+
+
 class EqualizeTabPure(unittest.TestCase):
     def test_tab_plan(self):
         self.assertEqual(tab_plan([]), [])

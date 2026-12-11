@@ -344,14 +344,31 @@ def main(argv=None):
     return run_main(sock, args, conf)
 
 
-def run_main(sock, args, conf, pressed=None, view_left=None):
+def check_lead_tab(osw_list, lead, pressed, tab_id):
+    """leads の道で、ロックを待つ間に統括（lead）か押したペインが別のタブへ移っていたら、何も送らずに止める。
+
+    統括のタブ・押したペインのタブ・最初に読んだタブ（tab_id）が同じであること。移った先のタブへ goto-layout や
+    detach-window が効いて、押していないタブを動かさないため。
+    """
+    where = role_map(osw_list).get(lead)
+    now = tab_of_window(osw_list, pressed) if pressed is not None else (where[1] if where else None)
+    if where is None or now is None or where[1].get("id") != now.get("id") or now.get("id") != tab_id:
+        die(f"並べ直す前に {lead}（view.leads）か押したペインが別のタブへ移ったので中止（もう一度 equalize）")
+
+
+def run_main(sock, args, conf, pressed=None, view_left=None, lead_tab_id=None):
     """統括のタブを並べ替える（今までの claude-view）。pressed は最後に入力先を戻すペイン（equalize --window）。
 
     view_left は、args.left を view.leads の役（そのタブの統括）に差し替えて呼んだときの本来の view.left（run_lead）。
     そのときは、タブの題の「●」の付け直しを本来の view.left で決め（view.left のタブには付けない、のまま）、
     下げる先を standby でなく作業用のタブ（WORK_TAB）にする（standby タブの形を崩さず、名簿にも途中の形を書かない）。
+    lead_tab_id は run_lead が最初に読んだタブの id（何か送る直前に check_lead_tab で確かめる）。
     """
     marks_left = view_left or args.left
+
+    def same_tab(osw_list):
+        if view_left is not None:
+            check_lead_tab(osw_list, args.left, pressed, lead_tab_id)
     snapshot = ls(sock)
     smap = role_map(snapshot)
     if args.left not in smap:
@@ -369,6 +386,11 @@ def run_main(sock, args, conf, pressed=None, view_left=None):
             if not args.force and guarded_in_front(conf["guard"]):
                 die("保護する窓（view.guard）が前面にあるので何もしない（--force で実行）", 2)
             take_lock()  # hot の並べ替えの途中で splits に切り替えないよう、戻す前から取る
+            if view_left is not None:
+                # 統括が別のタブへ移っていると、goto-layout がそのタブに効くので、送る前に確かめる
+                snapshot = ls(sock)
+                same_tab(snapshot)
+                smap = role_map(snapshot)
             kitten(sock, "goto-layout", "--match", f"window_id:{smap[args.left][0]}", "splits")
             snapshot = ls(sock)
             smap = role_map(snapshot)
@@ -430,7 +452,7 @@ def run_main(sock, args, conf, pressed=None, view_left=None):
     if spec_error:
         die(spec_error)
     if stack:
-        return run_stack(sock, args, rows, pins, marks_left)
+        return run_stack(sock, args, rows, pins, marks_left, same_tab)
 
     # 同時に 2 つ並べ替えると形が崩れるので 1 つずつ
     take_lock()
@@ -443,16 +465,14 @@ def run_main(sock, args, conf, pressed=None, view_left=None):
     left_id, main_tab = rmap[args.left]
     if view_left is not None:
         # ロックを待つ間に、統括（leads の役）か押したペインが別のタブへ移った: 押していないタブを並べ替えないよう止める
-        now_tab = tab_of_window(osw_list, pressed) if pressed is not None else main_tab
-        if now_tab is None or now_tab.get("id") != main_tab.get("id"):
-            die(f"並べ直す前に {args.left}（view.leads）か押したペインが別のタブへ移ったので中止（もう一度 equalize）")
+        same_tab(osw_list)
         if role_window(main_tab, view_left) is not None:
             # ロックを待つ間に view.left がこのタブへ来た。統括が変わるので、組み直さずに止める（もう一度押せば view.left で並ぶ）
             die(f"並べ直す前に {view_left}（view.left）がこのタブへ来たので中止（もう一度 equalize）")
     if is_stack(main_tab):
         # ロックを待つ間に利用者が最大化した。木から読んだ並べ替え（focus-window・rotate・bias）を送ると
         # 前のペインが入れ替わるので、足すだけにする
-        return run_stack(sock, args, rows, pins, marks_left)
+        return run_stack(sock, args, rows, pins, marks_left, same_tab)
     # 知らせは並べ替えると決まってから出す（ロックを待つ間に最大化されて足すだけになったときに、しなかったことを出さない）。
     # 統括の列に入っていたペインは、段に足したときだけ（rows で名前が無い・remove の相手なら段に入らない）
     back = [r for r in strays if any(r in row for row in rows)]
@@ -522,7 +542,7 @@ def bring_back(sock, wids, tab_id):
 STACK_NOTE = "最大化中（stack）なので並べ替えは省いた。解除してから ctrl+shift+l（equalize --balance）で並べ直す"
 
 
-def run_stack(sock, args, rows, pins, marks_left=None):
+def run_stack(sock, args, rows, pins, marks_left=None, check=None):
     """統括のタブが最大化中（stack）: rows にいて統括のタブにいない役を移すのと、明示の remove だけ（view.stack_plan）。
 
     最大化は解かず、並べ替え・大きさの調整は送らない（利用者の決定「最大化しているときはpaneの追加だけしてもらって、
@@ -532,6 +552,8 @@ def run_stack(sock, args, rows, pins, marks_left=None):
     log_error(STACK_NOTE)  # キーから（equalize --window）呼んだときだけ errors.log へ（ERROR_LOG はそのときだけ決まる）
     take_lock()
     osw_list = ls(sock)
+    if check is not None:
+        check(osw_list)  # leads の道: 統括のタブへ足す（detach-window）前に、統括が別のタブへ移っていないか
     rmap = role_map(osw_list)
     try:
         validate(args.left, rows, rmap.keys())
@@ -618,6 +640,8 @@ def run_lead(sock, args, conf, wid, lead, tab):
     このタブへ引っぱってこない）。並べる役は、いまこのタブにいる役だけ（equalize はいまの段組みを読むので、ほかのタブ
     のペインは動かない）。
     """
+    if strip_title(tab.get("title")) == WORK_TAB:
+        die(f"作業用のタブ（{WORK_TAB}）は並べ直さない（前の並べ直しが途中で止まって残ったもの）")
     skip = overlay_ids(tab)
     if any(not (w.get("user_vars") or {}).get("role") for w in tab.get("windows") or [] if w.get("id") not in skip):
         # 何も送る前（tall から splits へ戻す前）に止める。run_main は役割の名前で並べるので role の無いペインを扱えない
@@ -625,7 +649,7 @@ def run_lead(sock, args, conf, wid, lead, tab):
             f"（統括 {lead} を左の列に並べるには全員に role が要る）")
     largs = argparse.Namespace(**vars(args))
     largs.left = lead
-    return run_main(sock, largs, dict(conf, pinned=[]), pressed=wid, view_left=args.left) or 0
+    return run_main(sock, largs, dict(conf, pinned=[]), pressed=wid, view_left=args.left, lead_tab_id=tab.get("id")) or 0
 
 
 def run_tab(sock, args, conf, wid):
