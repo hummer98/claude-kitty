@@ -426,6 +426,26 @@ class Config(unittest.TestCase):
         text = P.PROMPT_FILE.read_text(encoding="utf-8")
         self.assertIn('{"pending": [', text)
         self.assertIn("判断待ち", text)
+        # 誤りの事例から足した決まり（docs/pending.md の「指示文を直すとき」）。言い換えるときはここも直す
+        for rule in ("報告・申し送り", "第三者", "説明のために引いただけ", "前の問い", "保留にした", "決めることはありません"):
+            self.assertIn(rule, text)
+
+    def test_judge_examples_fixture(self):
+        """指示文を直すときに流す例（tests/fixtures/pending_judge_cases.json）の形。判定器は呼ばない。"""
+        import re
+        data = json.loads((ROOT / "tests" / "fixtures" / "pending_judge_cases.json").read_text(encoding="utf-8"))
+        ids = [c["id"] for c in data["cases"]]
+        self.assertEqual(len(ids), len(set(ids)))
+        self.assertGreaterEqual(len(ids), 5)
+        for c in data["cases"]:
+            self.assertTrue(P.valid_pending_items(c["prev"]) or c["prev"] == [], c["id"])
+            t = c["turn"]
+            self.assertTrue(t["kind"] and t["input"] and t["reply"], c["id"])
+            msg = P.build_message(c["prev"], t)
+            self.assertIn(t["reply"].strip()[:20], msg)
+            self.assertIn("（なし）" if not c["prev"] else c["prev"][0], msg)
+            for rx in c["expect"]["must"] + ([c["expect"]["forbid"]] if c["expect"].get("forbid") else []):
+                re.compile(rx)
 
 
 class Queue(unittest.TestCase):
