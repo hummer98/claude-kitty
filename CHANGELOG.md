@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+## [0.9.14] - 2026-12-11
+
 ### 追加
 
 - `claude-view`: 設定の `view.leads`（役割のリスト、既定は空）でタブごとの統括を持てる。1 つの kitty にプロジェクトごとのタブがあり、それぞれに統括がいる使い方で、`view.left` は 1 つなので、`view.left` のいないタブでキー（`equalize --window`）を押すと「統括のいないタブ」扱いになり、そのタブの統括も等分割の段に縮んでいたため（利用者「タブごとに統括を持てるようにしてほしい」）。「そのタブの統括」は、そのタブに `view.left` がいればそれ、いなければ `view.leads` のうちそのタブにいる最初の役割。`equalize --window` はその役を左の列の縦 100% にして統括のタブと同じ並べ方をし（`--balance`・最大化中（`stack`）と `tall` の扱い・入力先を押したペインへ戻す、も同じ）、`hot` はその役の右の 2 列目に出す。`leads` のタブでは `view.pinned` を使わず、並べるのはそのタブにいる役だけ（ほかのタブのペインは動かさない。並べ直しの間は standby でなく作業用のタブへ移す）。`--window` の無い呼び方・`--left` の明示・`claude-roster` からの呼び方は変わらない。`view.left` は 1 つの文字列のままで、`relay.receivers` の `"left"`、`statusline.weekly_roles`、`claude-roster` が段組みを覚えるタブ（`view.left` のタブだけ）も変わらない。`--left` を明示したときは `leads` を見ない。`add`・`remove`・`rows` などで `leads` のタブを扱うなら `--left ROLE` を付ける（通常の並べ替えなので `view.pinned` が効き、下げる先は standby）。`leads` のタブに role の無いペインがあると、`equalize --window` は何も送らずに止める（[docs/config.md](docs/config.md)）。
@@ -619,7 +621,8 @@
 - 設定ファイル `~/.config/claude-kitty/config.json`（`view.left`・`view.restore`・`view.guard`）。
 - テスト `python3 tests/run.py`（標準ライブラリだけ。kitty や Chrome は偽物）。
 
-[Unreleased]: https://github.com/hummer98/claude-kitty/compare/v0.9.13...HEAD
+[Unreleased]: https://github.com/hummer98/claude-kitty/compare/v0.9.14...HEAD
+[0.9.14]: https://github.com/hummer98/claude-kitty/compare/v0.9.13...v0.9.14
 [0.9.13]: https://github.com/hummer98/claude-kitty/compare/v0.9.12...v0.9.13
 [0.9.12]: https://github.com/hummer98/claude-kitty/compare/v0.9.11...v0.9.12
 [0.9.11]: https://github.com/hummer98/claude-kitty/compare/v0.9.10...v0.9.11
