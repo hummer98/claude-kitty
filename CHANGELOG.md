@@ -8,7 +8,12 @@
 
 ### 修正
 
+- `claude-view equalize --window WINDOW_ID`: そのペインのいるタブを並べ直し、最後に入力先をそのペインへ戻す。リポジトリの `kitty/kitty.conf` の `ctrl+shift+l` を `equalize --balance --window @active-kitty-window-id` にした。`claude-view` は常に統括のいるタブだけを並べ替えるので、統括のいないタブ（standby など）でキーを押すと、見ているタブは変わらず、見えていない統括のタブだけが並び替わっていたため（利用者「ctrl+shift+lの再レイアウトすると、先頭のタブだけ切り替わって今操作中のタブは変わりません」）。統括のいないタブは統括の列なしでタブ全体を段にし（`--balance` なら段の数を保って人数もそろえる）、左上のペインを残してほかを作業用のタブ `claude-view-work` へ一時的に移して組み直す。そのタブが `stack`・`tall` なら並べ直さず、理由を 1 行（errors.log にも）。`--window` の無い呼び方（`claude-roster` などのコマンドラインから）は今までどおり。統括のタブで押したときも並べ方は同じで、最後に入力先を統括でなく押したペインへ戻す。
 - `claude-statusline`: 背景ジョブ（daemon）に移ったセッションで、`wait: N` と週の使用量（`statusline.weekly_roles`）が出なくなっていた。新しい session_id には claude-state の記録が無く、名前も `dev-a (2)` になって役割が引けなかったため。記録に role が無いときだけ、0.9.11 の `claude-guard` と同じ規則（`sessions/<pid>.json` の `jobId` と `parkedJobId`、当たりが 1 つに決まらなければ使わない）で元の対話セッションの役割を引く。規則は `lib/parked.py` にまとめ、2 つのツールで共有する（[docs/statusline.md](docs/statusline.md)）。
+
+### 上げるときに手で行うこと
+
+- キーで押したタブを並べ直すなら、手元の kitty.conf の `ctrl+shift+l` の行の末尾に `--window @active-kitty-window-id` を足して、設定を読み直す（`kitten @ load-config`）。リポジトリの `kitty/kitty.conf` をリンクしていれば、読み直すだけでよい。
 
 ## [0.9.12] - 2026-12-11
 

@@ -10,6 +10,13 @@
   claude-view swap A B               A と B の位置を入れ替える（片方が standby なら、もう片方と交代）
   claude-view equalize [--balance]   いまの配置のまま等分割にそろえる。--balance は段の数を保ったまま段ごとの
                                      人数もそろえる（読む順に並べて段の数で切り直す。6/4 → 5/5、余りは上の段から）
+  claude-view equalize [--balance] --window WINDOW_ID
+                                     WINDOW_ID のペインのいるタブを並べ直し、最後に入力先をそのペインへ戻す。
+                                     kitty.conf の map から `… equalize --balance --window @active-kitty-window-id`
+                                     で呼ぶ（押したタブが並ぶ）。統括のいるタブなら上と同じ。統括のいないタブは、
+                                     統括の列なしでタブ全体を段にする（左上のペインを残し、ほかを作業用のタブ
+                                     claude-view-work へ一時的に移して組み直す。view.pinned は使わない）。
+                                     そのタブが stack・tall なら並べ直さず、理由を 1 行（errors.log にも）
   claude-view rows "a,b/c"           任意の段組み（/ で段、, で横並び）
   claude-view status                 いまの配置
   claude-view hot WINDOW_ID|ROLE     そのペインを統括の右の 2 列目に縦 100% で出す（kitty の tall レイアウト）。
@@ -25,9 +32,9 @@ focus・remove などで standby に下げない（kitty にいなければ警�
   共通: --left ROLE（既定は設定の view.left か $CLAUDE_VIEW_LEFT、無ければ main）、--to SOCKET、--dry-run、
         --force（保護する窓が前面でも実行）
 
-左の枠（統括）は動かさず、最後に入力先を左へ戻す（hot だけは、呼ぶ前の入力先へ戻す。キーで呼べば押したペイン）。
+左の枠（統括）は動かさず、最後に入力先を左へ戻す（hot と equalize --window は、呼ぶ前の入力先へ戻す。キーで呼べば押したペイン）。
 ペインを閉じる操作と send-text は使わない。
-hot の失敗は stderr のほか $XDG_RUNTIME_DIR/claude-view/errors.log にも残す（キーから呼ぶと stderr はどこにも出ない）。
+hot と equalize --window の失敗は stderr のほか $XDG_RUNTIME_DIR/claude-view/errors.log にも残す（キーから呼ぶと stderr はどこにも出ない）。
 設定の view.guard（プロセスの正規表現）に当たる窓（全画面のアプリや発表中の画面など、キーやフォーカスを奪われたくない窓）が前面にあるときは何もせず、通知だけする。
 設定は lib/config.py（~/.config/claude-kitty/config.json と環境変数）。
 """
@@ -48,12 +55,15 @@ from geometry import left_column_edge, tab_pane_fraction  # noqa: E402
 from guard import guarded_in_front as _guarded_in_front  # noqa: E402
 from kstate import Kitten, refresh_marks, state_dir, state_lock  # noqa: E402
 from rundir import live_kitty_sockets, runtime_dir  # noqa: E402
-from view import (active_pins, add_role, balance_rows, column_of, find_window, focused_window,  # noqa: E402
-                  is_hot, is_stack, overlay_ids, parse_rows, pin_rows, place_strays, plan, read_rows, remove_role,
-                  role_window, split_two, stack_plan, swap_roles, validate)
+from state import strip_mark  # noqa: E402
+from view import (active_pins, add_role, balance_rows, base_window, column_of, find_window,  # noqa: E402
+                  focused_window, is_hot, is_stack, overlay_ids, parse_rows, pin_rows, place_strays, plan, read_rows,
+                  remove_role, role_window, split_two, stack_plan, swap_roles, tab_plan, tab_rows, validate)
 
 KITTEN = kitten_path(os.environ)
 STANDBY = "standby"
+# 統括のいないタブを並べ直す間だけペインを置くタブの題（stash）
+WORK_TAB = "claude-view-work"
 # hot はキーから launch --type=background で呼ばれ、stderr がどこにも出ない。失敗を残す先（main が決める）
 ERROR_LOG = None
 LOG_MAX = 256 * 1024
@@ -181,8 +191,15 @@ def execute(sock, ops, main_tab_id, roles, dry):
             # 移す操作と戻す操作の間（kitten @ 1 回分）は移したペインが前に出て、打った文字がそこに入りうる。
             # kitty 0.51 の rc には入力先にせずに移す手段が無い（WindowList.add_window の make_active）ので、すぐ続けて送る
             kitten(sock, "action", "--match", f"id:{op[1]}", "nth_window", "-1")
+        elif kind == "stash":
+            # 統括のいないタブを並べ直す間だけ、作業用のタブへ移す。standby タブそのものを並べ直すこともあるので、
+            # standby とは別の題にする（同じ題だと移らず、組み直しが崩れる）。全員を戻すと空になって kitty が消す
+            kitten(sock, "detach-window", "--match", f"id:{roles[op[1]]}", "--target-tab", "@title",
+                   "--tab-title", WORK_TAB, "--create-if-missing", "--stay-in-tab")
         elif kind == "focus":
             kitten(sock, "focus-window", "--match", f"id:{roles[op[1]]}")
+        elif kind == "focus-id":
+            kitten(sock, "focus-window", "--match", f"id:{op[1]}")
         elif kind == "rotate":
             kitten(sock, "action", "layout_action", "rotate")
         elif kind == "bias":
@@ -286,6 +303,9 @@ def main(argv=None):
     p = sub.add_parser("equalize")
     p.add_argument("--balance", action="store_true",
                    help="段の数を保ったまま、段ごとの人数もそろえる（差は 1 まで、余りは上の段から）")
+    p.add_argument("--window", metavar="WINDOW_ID",
+                   help="このペインのいるタブを並べ直し、最後に入力先をこのペインへ戻す"
+                        "（キーから @active-kitty-window-id で渡す）")
     p = sub.add_parser("focus"); p.add_argument("role")
     p = sub.add_parser("pair"); p.add_argument("top"); p.add_argument("bottom")
     p = sub.add_parser("rows"); p.add_argument("spec")
@@ -294,11 +314,13 @@ def main(argv=None):
     p = sub.add_parser("swap"); p.add_argument("a"); p.add_argument("b")
     p = sub.add_parser("hot"); p.add_argument("target", metavar="WINDOW_ID|ROLE")
     args = ap.parse_args(argv)
-    if args.cmd == "hot":
+    keyed = args.cmd == "hot" or (args.cmd == "equalize" and args.window is not None)
+    if keyed:
+        # キーから呼ぶ形。stderr がどこにも出ないので、失敗と「しなかった理由」を残す
         global ERROR_LOG
         ERROR_LOG = runtime_dir() / "claude-view" / "errors.log"
         try:
-            return run_hot(args, conf)
+            return run_hot(args, conf) if args.cmd == "hot" else run_equalize_window(args, conf)
         except SystemExit:
             raise
         except Exception as e:  # キーから呼ぶと traceback はどこにも出ないので、残してから落とす
@@ -307,6 +329,11 @@ def main(argv=None):
     sock = kitty_socket(args.to, args.left)
     if args.cmd == "status":
         return status(sock)
+    return run_main(sock, args, conf)
+
+
+def run_main(sock, args, conf, pressed=None):
+    """統括のタブを並べ替える（今までの claude-view）。pressed は最後に入力先を戻すペイン（equalize --window）。"""
     snapshot = ls(sock)
     smap = role_map(snapshot)
     if args.left not in smap:
@@ -415,6 +442,10 @@ def main(argv=None):
         die("main タブに role の無いペインがある（並べ替えの対象外なので中止）")
     roles = {r: wid for r, (wid, _) in rmap.items()}
     ops = plan(args.left, rows, main_roles)
+    if (pressed is not None and any(w["id"] == pressed for w in main_tab["windows"])
+            and base_window(main_tab, pressed) != left_id):
+        # キーで押したペインへ入力先を戻す（plan は統括で終わる。押したのが統括ならそのまま）
+        ops.append(("focus-id", pressed))
     if args.dry_run:
         execute(sock, ops, main_tab["id"], roles, True)
         return
@@ -464,6 +495,121 @@ def run_stack(sock, args, rows, pins):
         refresh_marks(kit, d, args.left)
     status(sock)
     return 0
+
+
+def tab_of_window(osw_list, wid):
+    """wid（overlay の id でもよい）のいるタブ。いなければ None。"""
+    for osw in osw_list:
+        for tab in osw.get("tabs") or []:
+            if any(w.get("id") == wid for w in tab.get("windows") or []):
+                return tab
+    return None
+
+
+def tab_skip_reason(tab):
+    """並べ直さない理由（splits でないタブ）。並べ直すなら None。"""
+    if is_stack(tab):
+        return "そのタブは最大化中（stack）なので並べ直さない。解除してからもう一度 ctrl+shift+l（equalize）"
+    layout = str(tab.get("layout") or "").partition(":")[0]
+    if layout != "splits":
+        return f"そのタブは {layout or '不明'} のレイアウトなので並べ直さない（splits のタブだけ。tall なら hot で戻してから）"
+    return None
+
+
+def note(msg):
+    """しなかった理由を 1 行（キーから呼ぶと stderr は見えないので errors.log にも）。終了コードは 0 のまま。"""
+    print(f"claude-view: {msg}", file=sys.stderr)
+    log_error(msg)
+
+
+def run_equalize_window(args, conf):
+    """equalize --window ID: ID のペインのいるタブを並べ直す（キーで押したタブ。利用者の報告
+    「ctrl+shift+lの再レイアウトすると、先頭のタブだけ切り替わって今操作中のタブは変わりません」）。
+
+    そのタブに統括がいれば今までの equalize（最後に入力先を ID へ戻す）。いなければ run_tab。
+    """
+    if not str(args.window).isdigit():
+        die(f"--window は window id の数字で渡す（{args.window!r}）")
+    wid = int(args.window)
+    sock = kitty_socket(args.to, args.left)
+    tab = tab_of_window(ls(sock), wid)
+    if tab is None:
+        die(f"window {wid} が kitty に見つからない")
+    if role_window(tab, args.left) is not None:
+        run_main(sock, args, conf, pressed=wid)
+        return 0
+    return run_tab(sock, args, conf, wid)
+
+
+def run_tab(sock, args, conf, wid):
+    """統括のいないタブを、統括の列なしの段組みで並べ直す。統括のタブ・ほかのタブには何も送らない。
+
+    いまの段組み（上端の高さが同じペインを同じ段）のまま等分割にし、--balance なら段の数を保って人数もそろえる
+    （balance_rows）。左上のペインをタブに残し、ほかを作業用のタブ（WORK_TAB）へ一時的に移して組み直す
+    （tab_plan）。最後に入力先を wid へ戻す。view.pinned はこのタブでは使わない（統括のタブの決まりなので）。
+    """
+    if not args.dry_run and not args.force and guarded_in_front(conf["guard"]):
+        die("保護する窓（view.guard）が前面にあるので何もしない（--force で実行）", 2)
+    take_lock()  # ほかの claude-view と同時に並べ替えると形が崩れるので 1 つずつ
+    tab = tab_of_window(ls(sock), wid)
+    if tab is None:
+        die(f"window {wid} が kitty に見つからない")
+    reason = tab_skip_reason(tab)
+    if reason:
+        note(reason)
+        return 0
+    if strip_title(tab.get("title")) == WORK_TAB:
+        die(f"作業用のタブ（{WORK_TAB}）は並べ直さない（前の並べ直しが途中で止まって残ったもの）")
+    try:
+        rows = tab_rows(tab, tab_pane_fraction)
+    except (KeyError, ValueError) as e:
+        die(f"タブの分割の木が読めない: {e}")
+    if args.balance:
+        balanced = balance_rows(rows)
+        changed = balanced != rows
+        rows = balanced
+    else:
+        changed = False
+    names = {w["id"]: (w.get("user_vars") or {}).get("role") or f"#{w['id']}" for w in tab.get("windows") or []}
+    label = lambda x: names.get(x, f"#{x}")  # noqa: E731
+    ops = tab_plan(rows, back=wid)
+    if not ops:
+        print("並べ直すペインが 1 つも無い（タブにペインが 1 つだけ）")
+        return 0
+    if changed:
+        print("段の人数をそろえた: " + "/".join(",".join(label(x) for x in r) for r in rows))
+    if args.dry_run:
+        for op in ops:
+            print(" ".join(label(x) if isinstance(x, int) and op[0] != "bias" else str(x) for x in op))
+        return 0
+    ids = {x: x for row in rows for x in row}
+    moved = [x for row in rows for x in row][1:]
+    d = state_dir()
+    kit = Kitten(KITTEN, sock)
+    with state_lock(d, timeout=5.0):
+        refresh_marks(kit, d, args.left, clear=True)
+        try:
+            execute(sock, ops[:-1], tab["id"], ids, False)
+        finally:
+            # 途中で失敗しても、作業用のタブに移したペインを元のタブへ戻し、入力先を押したペインへ戻す
+            try:
+                snap = json.loads(kitten(sock, "ls", check=False) or "[]")
+            except ValueError:
+                snap = []
+            for x in moved:
+                where = tab_of_window(snap if isinstance(snap, list) else [], x)
+                if where is not None and strip_title(where.get("title")) == WORK_TAB:
+                    kitten(sock, "detach-window", "--match", f"id:{x}", "--target-tab", f"id:{tab['id']}",
+                           "--stay-in-tab", check=False)
+            kitten(sock, "focus-window", "--match", f"id:{ops[-1][1]}", check=False)
+        refresh_marks(kit, d, args.left)
+    status(sock)
+    return 0
+
+
+def strip_title(title):
+    """claude-state が付ける「●」を外したタブの題。"""
+    return strip_mark(title or "")
 
 
 def run_hot(args, conf):

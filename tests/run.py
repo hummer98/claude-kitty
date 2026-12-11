@@ -4038,6 +4038,7 @@ SIDE_TESTS = {
     "disk_watch_test": "Disk",
     "hot_test": "Hot",
     "stack_test": "Stack",
+    "equalize_tab_test": "EqTab",
     "active_test": "Active",
     "waitfor_test": "WaitFor",
     "statusline_test": "Statusline",

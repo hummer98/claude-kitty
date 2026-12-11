@@ -1,0 +1,472 @@
+#!/usr/bin/env python3
+"""claude-view equalize --window（キーを押したペインのタブを並べ直す）のテスト。
+
+利用者の報告「ctrl+shift+lの再レイアウトすると、先頭のタブだけ切り替わって今操作中のタブは変わりません」。
+kitty は偽物（tests/run.py の決まり）。偽の kitten はタブごとの splits の分割の木・入力先・前のタブを持ち、
+kitty 0.51 のソースの動きをまねる:
+- detach-window: 移すのは window group ごと（overlay も一緒。Tab.detach_window）。移した先のタブでは、入力先の葉を
+  左右に割って右に入り（Splits.add_non_overlay_window、split_axis の既定 horizontal、after=True）、入力先になる。
+  移した先のタブが前に出て、--stay-in-tab なら呼ぶ前に前にあったタブへ戻る（rc/detach_window.py、
+  Boss._move_window_to）。空になったタブは消える（_cleanup_tab_after_window_removal）。--target-tab @title は題が
+  ちょうど同じタブ、無ければ --create-if-missing で末尾に作る。
+- action layout_action rotate / bias N: 前のタブの入力先の葉のすぐ外側の分割の向きを変える／入力先が N% になる。
+- focus-window: そのペインのタブを前に出し、入力先にする。
+"""
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "lib"))
+from geometry import split_rects, tab_pane_fraction  # noqa: E402
+from view import plan, tab_plan, tab_rows  # noqa: E402
+
+VIEW = ROOT / "bin" / "claude-view"
+WORK = "claude-view-work"
+
+FAKE = r'''#!PYTHON
+import json, sys
+state_path, calls_path = STATE, CALLS
+a = sys.argv[1:]
+st = json.load(open(state_path))
+cmd = [x for i, x in enumerate(a) if x != "@" and x != "--to" and (i == 0 or a[i - 1] != "--to")]
+open(calls_path, "a").write(json.dumps(cmd) + "\n")
+if st.get("fail_on") and st["fail_on"] in cmd:
+    sys.exit(1)
+
+def arg(name):
+    return cmd[cmd.index(name) + 1] if name in cmd else None
+
+def leaves(t):
+    if t is None:
+        return []
+    if isinstance(t, int):
+        return [t]
+    return leaves(t.get("one")) + leaves(t.get("two"))
+
+def prune(t, wid):
+    if t is None or t == wid:
+        return None
+    if isinstance(t, int):
+        return t
+    one, two = prune(t.get("one"), wid), prune(t.get("two"), wid)
+    if one is None or two is None:
+        return one if two is None else two
+    return dict(t, one=one, two=two)
+
+def replace(t, old, new):
+    if t == old:
+        return new
+    if isinstance(t, dict):
+        return dict(t, one=replace(t.get("one"), old, new), two=replace(t.get("two"), old, new))
+    return t
+
+def parent(t, wid):
+    if isinstance(t, dict):
+        if t.get("one") == wid or t.get("two") == wid:
+            return t
+        return parent(t.get("one"), wid) or parent(t.get("two"), wid)
+    return None
+
+def base(wid):
+    for b, ovs in st["overlays"].items():
+        if wid in ovs:
+            return int(b)
+    return wid
+
+def tab_of(wid):
+    return next((t for t in st["tabs"] if base(wid) in leaves(t["tree"])), None)
+
+def front_tab():
+    return next(t for t in st["tabs"] if t["id"] == st["active_tab"])
+
+if cmd[:1] == ["ls"]:
+    tabs = []
+    for t in st["tabs"]:
+        ids = leaves(t["tree"])
+        groups = [{"id": g, "windows": [g] + st["overlays"].get(str(g), [])} for g in ids]
+        ls_state = {"class": t["layout"].capitalize(),
+                    "all_windows": {"window_groups": [{"id": g["id"], "window_ids": g["windows"]} for g in groups]}}
+        if t["layout"] == "splits":
+            ls_state["pairs"] = t["tree"] if isinstance(t["tree"], dict) else {"one": t["tree"]}
+        wins = []
+        for g in groups:
+            for w in g["windows"]:
+                role = st["roles"].get(str(w))
+                wins.append({"id": w, "is_active": w == t["active"], "columns": 50, "lines": 40, "neighbors": {},
+                             "user_vars": {"role": role} if role else {}})
+        tabs.append({"id": t["id"], "title": t["title"], "is_active": t["id"] == st["active_tab"],
+                     "layout": t["layout"], "layout_state": ls_state, "groups": groups, "windows": wins})
+    sys.stdout.write(json.dumps([{"id": 1, "is_active": True, "is_focused": True, "tabs": tabs}]))
+elif cmd[:1] == ["detach-window"]:
+    wid = int(arg("--match").split(":")[1])
+    target = arg("--target-tab")
+    if target == "@title":
+        dest = next((t for t in st["tabs"] if t["title"] == arg("--tab-title")), None)
+        if dest is None and "--create-if-missing" in cmd:
+            dest = {"id": max(t["id"] for t in st["tabs"]) + 1, "title": arg("--tab-title"), "layout": "splits",
+                    "tree": None, "active": None}
+            st["tabs"].append(dest)
+    else:
+        dest = next(t for t in st["tabs"] if t["id"] == int(target.split(":")[1]))
+    src = tab_of(wid)
+    before = st["active_tab"]
+    if src is not dest:
+        src["tree"] = prune(src["tree"], wid)
+        if src["active"] == wid:
+            src["active"] = (leaves(src["tree"]) or [None])[0]
+        if dest["tree"] is None:
+            dest["tree"] = wid
+        else:
+            dest["tree"] = replace(dest["tree"], dest["active"], {"one": dest["active"], "two": wid})
+        dest["active"] = wid
+        st["active_tab"] = dest["id"]
+        if "--stay-in-tab" in cmd:
+            st["active_tab"] = before
+        if src["tree"] is None:
+            st["tabs"].remove(src)
+elif cmd[:1] == ["focus-window"]:
+    wid = int(arg("--match").split(":")[1])
+    t = tab_of(wid)
+    st["active_tab"] = t["id"]
+    t["active"] = base(wid)
+    st["focused"] = wid
+elif cmd[:3] == ["action", "layout_action", "rotate"]:
+    t = front_tab()
+    p = parent(t["tree"], t["active"])
+    if p is not None:
+        p["horizontal"] = not p.get("horizontal", True)
+elif cmd[:3] == ["action", "layout_action", "bias"]:
+    t = front_tab()
+    p = parent(t["tree"], t["active"])
+    if p is not None:
+        b = int(cmd[3]) / 100
+        p["bias"] = b if p["one"] == t["active"] else 1 - b
+st.setdefault("fronts", []).append(st["active_tab"])
+if cmd[:1] == ["focus-window"] or cmd[:1] == ["detach-window"]:
+    t = front_tab()
+    if st.get("focused") is None or base(st["focused"]) != t["active"]:
+        st["focused"] = t["active"]
+json.dump(st, open(state_path, "w"))
+'''
+
+ROLES = {"1": "lead", "2": "dev-a", "3": "dev-b", "4": "dev-c",
+         "11": "w-a", "12": "w-b", "13": "w-c", "14": "w-d", "15": "w-e", "16": "w-f"}
+# 統括のタブ: 左 lead、右は上段 dev-a,dev-b、下段 dev-c
+MAIN_TREE = {"bias": 0.33, "one": 1, "two": {"horizontal": False, "one": {"one": 2, "two": 3}, "two": 4}}
+# 統括のいないタブ（題 standby）: 2/1/1/2 の 4 段で、大きさが不ぞろい
+UNEVEN = {"horizontal": False, "bias": 0.4,
+          "one": {"bias": 0.3, "one": 11, "two": 12},
+          "two": {"horizontal": False, "bias": 0.2, "one": 13,
+                  "two": {"horizontal": False, "bias": 0.6, "one": 14, "two": {"bias": 0.7, "one": 15, "two": 16}}}}
+# 4/2 の 2 段（報告の例）
+TWO_ROWS = {"horizontal": False, "bias": 0.62,
+            "one": {"bias": 0.1, "one": 11, "two": {"bias": 0.4, "one": 12, "two": {"one": 13, "two": 14}}},
+            "two": {"bias": 0.8, "one": 15, "two": 16}}
+
+
+def rows_of(tree):
+    """木から、上端の y が同じ葉を同じ段にした [[(葉, x, w, h), …], …]。"""
+    rects = split_rects(tree if isinstance(tree, dict) else {"one": tree})
+    if isinstance(tree, int):
+        rects = {tree: (0.0, 0.0, 1.0, 1.0)}
+    cells = sorted((round(y, 2), x, g, w, h) for g, (x, y, w, h) in rects.items())
+    rows, last = [], None
+    for y, x, g, w, h in cells:
+        if y != last:
+            rows.append([])
+            last = y
+        rows[-1].append((g, x, w, h))
+    return rows
+
+
+class EqualizeTab(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.d = Path(self.tmp.name)
+        self.state = self.d / "state.json"
+        self.calls = self.d / "calls"
+        k = self.d / "kitten"
+        k.write_text(FAKE.replace("PYTHON", sys.executable).replace("STATE", repr(str(self.state)))
+                     .replace("CALLS", repr(str(self.calls))))
+        k.chmod(0o755)
+        self.conf = self.d / "config.json"
+        self.conf.write_text(json.dumps({"view": {"guard": [], "left": "lead"}}))
+        (self.d / "run").mkdir()
+        self.env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(self.d), "LANG": "C.UTF-8",
+                    "CLAUDE_KITTY_KITTEN": str(k), "CLAUDE_KITTY_CONFIG": str(self.conf),
+                    "XDG_RUNTIME_DIR": str(self.d / "run")}
+        self.set_state()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def set_state(self, tree=UNEVEN, layout="splits", active=14, overlays=None, roles=None, main_tree=MAIN_TREE,
+                  active_tab=2, **extra):
+        st = {"roles": dict(ROLES if roles is None else roles), "overlays": overlays or {},
+              "active_tab": active_tab, "focused": active, "tabs": [
+                  {"id": 1, "title": "main", "layout": "splits", "tree": main_tree, "active": 1},
+                  {"id": 2, "title": "standby", "layout": layout, "tree": tree, "active": active}]}
+        st.update(extra)
+        self.state.write_text(json.dumps(st))
+
+    def st(self):
+        return json.loads(self.state.read_text())
+
+    def tab(self, tid):
+        return next((t for t in self.st()["tabs"] if t["id"] == tid), None)
+
+    def run_view(self, *args, pinned=None):
+        if pinned is not None:
+            self.conf.write_text(json.dumps({"view": {"guard": [], "left": "lead", "pinned": pinned}}))
+        return subprocess.run([sys.executable, str(VIEW), "--to", "unix:/fake.sock", *args], env=self.env,
+                              capture_output=True, text=True, timeout=60)
+
+    def changes(self):
+        if not self.calls.exists():
+            return []
+        return [c for c in (json.loads(x) for x in self.calls.read_text().splitlines())
+                if c[0] not in ("ls", "set-tab-title")]
+
+    def assert_equal_rows(self, tree, sizes):
+        rows = rows_of(tree)
+        self.assertEqual([len(r) for r in rows], sizes)
+        for row in rows:
+            self.assertAlmostEqual(row[0][3], 1 / len(rows), delta=0.011)   # 段の高さは等分
+            for _, _, w, h in row:
+                self.assertAlmostEqual(w, 1 / len(row), delta=0.011)        # 段の中の幅は等分
+                self.assertAlmostEqual(h, row[0][3], delta=1e-9)
+
+    def assert_main_untouched(self):
+        self.assertEqual(self.tab(1)["tree"], MAIN_TREE)
+        matched = {c[c.index("--match") + 1] for c in self.changes() if "--match" in c}
+        self.assertFalse(matched & {f"id:{w}" for w in (1, 2, 3, 4)}, matched)
+        targets = {c[c.index("--target-tab") + 1] for c in self.changes() if "--target-tab" in c}
+        self.assertNotIn("id:1", targets)
+        self.assertNotIn("standby", json.dumps(self.changes()))  # standby タブへ下げる（park）操作も出ない
+
+    # --- (1)(2) 統括のいないタブだけを並べ直し、--balance で段の数を保って人数をそろえる ---
+
+    def test_other_tab_balance_2_1_1_2(self):
+        r = self.run_view("equalize", "--balance", "--window", "14")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("段の人数をそろえた: w-a,w-b/w-c,w-d/w-e/w-f", r.stdout)
+        tree = self.tab(2)["tree"]
+        self.assertEqual(sorted(tree and [g for row in rows_of(tree) for g, *_ in row]), [11, 12, 13, 14, 15, 16])
+        self.assertEqual([[g for g, *_ in row] for row in rows_of(tree)], [[11, 12], [13, 14], [15], [16]])
+        self.assert_equal_rows(tree, [2, 2, 1, 1])
+        self.assert_main_untouched()
+        self.assertIsNone(next((t for t in self.st()["tabs"] if t["title"] == WORK), None))  # 作業用のタブは消えた
+        self.assertEqual([t["title"] for t in self.st()["tabs"]], ["main", "standby"])
+
+    def test_other_tab_plain_keeps_rows(self):
+        r = self.run_view("equalize", "--window", "14")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("段の人数をそろえた", r.stdout)
+        self.assert_equal_rows(self.tab(2)["tree"], [2, 1, 1, 2])
+        self.assert_main_untouched()
+
+    def test_two_rows_4_2_to_3_3(self):
+        self.set_state(tree=TWO_ROWS, active=12)
+        r = self.run_view("equalize", "--balance", "--window", "12")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        tree = self.tab(2)["tree"]
+        self.assertEqual([[g for g, *_ in row] for row in rows_of(tree)], [[11, 12, 13], [14, 15, 16]])
+        self.assert_equal_rows(tree, [3, 3])
+        self.assert_main_untouched()
+
+    def test_dry_run_ops_for_two_rows(self):
+        self.set_state(tree=TWO_ROWS, active=12)
+        r = self.run_view("--dry-run", "equalize", "--balance", "--window", "12")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.splitlines(), [
+            "段の人数をそろえた: w-a,w-b,w-c/w-d,w-e,w-f",
+            "stash w-b", "stash w-c", "stash w-d", "stash w-e", "stash w-f",
+            "focus w-a", "bring w-d", "focus w-d", "rotate",
+            "focus w-a", "bias 50",
+            "focus w-a", "bring w-b", "focus w-b", "bring w-c",
+            "focus w-a", "bias 33", "focus w-b", "bias 50",
+            "focus w-d", "bring w-e", "focus w-e", "bring w-f",
+            "focus w-d", "bias 33", "focus w-e", "bias 50",
+            "focus-id w-b"])
+        self.assertEqual(self.changes(), [])
+
+    def test_stash_goes_to_work_tab_not_standby(self):
+        # standby タブ自身を並べ直すので、standby へは下げない（下げると移らず、組み直しが崩れる）
+        r = self.run_view("equalize", "--balance", "--window", "14")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        stashes = [c for c in self.changes() if c[0] == "detach-window" and "@title" in c]
+        self.assertEqual(len(stashes), 5)
+        for c in stashes:
+            self.assertEqual(c[c.index("--tab-title") + 1], WORK)
+            self.assertIn("--stay-in-tab", c)
+        for c in self.changes():
+            if c[0] == "detach-window" and "@title" not in c:
+                self.assertEqual(c[c.index("--target-tab") + 1], "id:2")
+
+    # --- (3) 入力先は押したペインに戻り、利用者のいるタブは変わらない ---
+
+    def test_focus_returns_to_pressed_pane(self):
+        for pressed in (11, 14, 16):
+            with self.subTest(pressed=pressed):
+                self.set_state(active=pressed)
+                self.calls.unlink(missing_ok=True)
+                r = self.run_view("equalize", "--balance", "--window", str(pressed))
+                self.assertEqual(r.returncode, 0, r.stderr)
+                st = self.st()
+                self.assertEqual(st["focused"], pressed)
+                self.assertEqual(st["active_tab"], 2)
+                self.assertEqual(self.tab(2)["active"], pressed)
+                self.assertEqual(self.changes()[-1], ["focus-window", "--match", f"id:{pressed}"])
+                # どの操作のあとも、前に出ているのは利用者のタブ（統括のタブ・作業用のタブを前に出したままにしない）
+                self.assertEqual(set(st["fronts"]), {2})
+
+    def test_no_close_or_send_text(self):
+        r = self.run_view("equalize", "--balance", "--window", "14")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        flat = json.dumps(self.changes())
+        for bad in ("close-window", "close-tab", "close-os-window", "send-text", "send-key", "goto-layout"):
+            self.assertNotIn(bad, flat)
+
+    # --- (4) 引数なし・統括のタブで押したときは今までどおり ---
+
+    def test_no_window_is_unchanged(self):
+        self.set_state(active_tab=1)
+        r = self.run_view("--dry-run", "equalize", "--balance")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        want = [" ".join(map(str, op)) for op in plan("lead", [["dev-a", "dev-b"], ["dev-c"]],
+                                                        ["lead", "dev-a", "dev-b", "dev-c"])]
+        self.assertEqual(r.stdout.splitlines(), want)
+        # 押したタブの指定が無いと、利用者がほかのタブにいても統括のタブを並べ替える（今までの動き）
+        self.set_state(active_tab=2)
+        r = self.run_view("--dry-run", "equalize", "--balance")
+        self.assertEqual(r.stdout.splitlines(), want)
+
+    def test_plan_unchanged_by_refactor(self):
+        # build_rows に切り出す前の plan の出力（0.9.12 の lib/view.py）
+        self.assertEqual(plan("L", [["a", "b"], ["c"]], ["L", "a", "b", "c"]), [
+            ("park", "a"), ("park", "b"), ("park", "c"), ("focus", "L"), ("bring", "a"), ("focus", "L"),
+            ("bias", 33), ("focus", "a"), ("bring", "c"), ("focus", "c"), ("rotate",), ("focus", "a"), ("bias", 50),
+            ("focus", "a"), ("bring", "b"), ("focus", "a"), ("bias", 50), ("focus", "L")])
+        self.assertEqual(plan("L", [], ["L", "x"]), [("park", "x"), ("focus", "L")])
+
+    def test_window_in_lead_tab_same_plus_focus_back(self):
+        self.set_state(active_tab=1)
+        want = [" ".join(map(str, op)) for op in plan("lead", [["dev-a", "dev-b"], ["dev-c"]],
+                                                        ["lead", "dev-a", "dev-b", "dev-c"])]
+        r = self.run_view("--dry-run", "equalize", "--balance", "--window", "3")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.splitlines(), want + ["focus-id 3"])
+        # 押したのが統括なら、plan の最後（統括へ戻す）のまま
+        r = self.run_view("--dry-run", "equalize", "--balance", "--window", "1")
+        self.assertEqual(r.stdout.splitlines(), want)
+
+    def test_window_in_lead_tab_runs_and_returns_focus(self):
+        self.set_state(active_tab=1)
+        r = self.run_view("equalize", "--balance", "--window", "3")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        st = self.st()
+        self.assertEqual((st["focused"], st["active_tab"]), (3, 1))
+        self.assertEqual(self.tab(2)["tree"], UNEVEN)  # ほかのタブはそのまま
+
+    # --- (5) stack・tall のタブでは何も送らない ---
+
+    def test_stack_and_tall_send_nothing(self):
+        for layout in ("stack", "tall"):
+            with self.subTest(layout=layout):
+                self.set_state(layout=layout)
+                self.calls.unlink(missing_ok=True)
+                log = self.d / "run" / "claude-view" / "errors.log"
+                log.unlink(missing_ok=True)
+                r = self.run_view("equalize", "--balance", "--window", "14")
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(len(r.stderr.splitlines()), 1, r.stderr)
+                self.assertIn(layout, r.stderr)
+                self.assertIn("並べ直さない", log.read_text())
+                self.assertEqual(self.changes(), [])
+
+    # --- (6) 端: ペインが 1 つだけ、overlay、role の無いペイン ---
+
+    def test_single_pane(self):
+        self.set_state(tree=15, active=15)
+        r = self.run_view("equalize", "--balance", "--window", "15")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.changes(), [])
+        self.assertEqual(self.tab(2)["tree"], 15)
+
+    def test_overlay_not_counted_and_focus_returns_to_overlay(self):
+        # w-b（12）に claude-show の画像（99）を重ねている。押したのはその画像
+        tree = {"horizontal": False, "bias": 0.7, "one": {"bias": 0.2, "one": 11, "two": 12}, "two": 13}
+        self.set_state(tree=tree, active=12, overlays={"12": [99]}, focused=99)
+        st = self.st(); st["focused"] = 99; self.state.write_text(json.dumps(st))
+        r = self.run_view("--dry-run", "equalize", "--balance", "--window", "99")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("#99", "".join(r.stdout.splitlines()[:-1]))   # 段に数えない
+        self.assertEqual(r.stdout.splitlines()[-1], "focus-id #99")
+        r = self.run_view("equalize", "--balance", "--window", "99")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        tree = self.tab(2)["tree"]
+        self.assertEqual([[g for g, *_ in row] for row in rows_of(tree)], [[11, 12], [13]])
+        self.assert_equal_rows(tree, [2, 1])
+        self.assertEqual(self.st()["focused"], 99)
+        self.assertEqual(self.st()["overlays"], {"12": [99]})
+
+    def test_roleless_pane_is_arranged(self):
+        # role の無いペイン（ただのシェルなど）もタブから出さずに並べ直す（id で呼ぶので役割が要らない）
+        roles = dict(ROLES)
+        del roles["13"]
+        self.set_state(roles=roles)
+        r = self.run_view("equalize", "--balance", "--window", "14")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("段の人数をそろえた: w-a,w-b/#13,w-d/w-e/w-f", r.stdout)
+        self.assert_equal_rows(self.tab(2)["tree"], [2, 2, 1, 1])
+
+    def test_pinned_not_applied_to_other_tab(self):
+        r = self.run_view("--dry-run", "equalize", "--balance", "--window", "14", pinned=["w-e"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("段の人数をそろえた: w-a,w-b/w-c,w-d/w-e/w-f", r.stdout)
+
+    def test_failure_brings_panes_back(self):
+        # 途中（bias）で kitty が失敗しても、作業用のタブに移したペインを元のタブへ戻し、入力先を押したペインへ戻す
+        self.set_state(fail_on="bias")
+        r = self.run_view("equalize", "--balance", "--window", "14")
+        self.assertEqual(r.returncode, 1)
+        self.assertTrue((self.d / "run" / "claude-view" / "errors.log").exists())
+        st = self.st()
+        self.assertEqual([t["title"] for t in st["tabs"]], ["main", "standby"])
+        self.assertEqual(sorted(g for row in rows_of(self.tab(2)["tree"]) for g, *_ in row), [11, 12, 13, 14, 15, 16])
+        self.assertEqual(st["focused"], 14)
+
+    def test_bad_window_arg(self):
+        r = self.run_view("equalize", "--window", "abc")
+        self.assertEqual(r.returncode, 1)
+        r = self.run_view("equalize", "--window", "777")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("777", r.stderr)
+        self.assertEqual(self.changes(), [])
+
+
+class EqualizeTabPure(unittest.TestCase):
+    def test_tab_plan(self):
+        self.assertEqual(tab_plan([]), [])
+        self.assertEqual(tab_plan([[5]], back=5), [])
+        self.assertEqual(tab_plan([[1, 2]], back=2), [
+            ("stash", 2), ("focus", 1), ("bring", 2), ("focus", 1), ("bias", 50), ("focus-id", 2)])
+        self.assertEqual(tab_plan([[1], [2]]), [
+            ("stash", 2), ("focus", 1), ("bring", 2), ("focus", 2), ("rotate",), ("focus", 1), ("bias", 50)])
+        for op in tab_plan([[1, 2, 3], [4, 5]], back=9):
+            self.assertIn(op[0], ("stash", "focus", "bring", "rotate", "bias", "focus-id"))
+
+    def test_tab_rows(self):
+        tab = {"layout": "splits", "layout_state": {"class": "Splits", "pairs": UNEVEN},
+               "groups": [{"id": i, "windows": [i]} for i in (11, 12, 13, 14, 15, 16)],
+               "windows": [{"id": i} for i in (11, 12, 13, 14, 15, 16)]}
+        self.assertEqual(tab_rows(tab, tab_pane_fraction), [[11, 12], [13], [14], [15, 16]])
+
+
+if __name__ == "__main__":
+    unittest.main()

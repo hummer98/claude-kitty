@@ -178,6 +178,13 @@ def plan(left, rows, main_roles):
         return ops + [("focus", left)]
     # 1. 左と右の境目
     ops += [("focus", left), ("bring", rows[0][0]), ("focus", left), ("bias", left_percent(rows))]
+    return ops + build_rows(rows) + [("focus", left)]
+
+
+def build_rows(rows):
+    """rows[0][0] だけがその場所（統括の右、またはタブにひとり）にいる状態から、残りを持ってきて段を組み、
+    段の高さと段の中の幅を等分にする操作の列（plan と tab_plan で共通）。"""
+    ops = []
     # 2. 段を縦に積む（各段の先頭だけ）
     for i in range(1, len(rows)):
         ops += [("focus", rows[i - 1][0]), ("bring", rows[i][0]), ("focus", rows[i][0]), ("rotate",)]
@@ -190,7 +197,45 @@ def plan(left, rows, main_roles):
             ops += [("focus", row[j - 1]), ("bring", row[j])]
         for j in range(len(row) - 1):
             ops += [("focus", row[j]), ("bias", round(100 / (len(row) - j)))]
-    return ops + [("focus", left)]
+    return ops
+
+
+def tab_rows(tab, fraction):
+    """統括のいないタブのペインを段（上から）× 横（左から）の window id のリストにする（read_rows の id 版）。
+
+    role の無いペインも数える（並べ直すだけで、どのペインもタブから出さないので、役割で呼ぶ必要が無い）。
+    overlay（claude-show の画像など）は重ねた先と一緒に動くので数えない。上端の y が同じペインを同じ段とみなす。
+    """
+    skip = overlay_ids(tab)
+    cells = []
+    for w in tab.get("windows") or []:
+        if w.get("id") in skip:
+            continue
+        x, y, _, _ = fraction(tab, w["id"])
+        cells.append((round(y, 2), x, w["id"]))
+    rows, last_y = [], None
+    for y, _x, wid in sorted(cells):
+        if y != last_y:
+            rows.append([])
+            last_y = y
+        rows[-1].append(wid)
+    return rows
+
+
+def tab_plan(rows, back=None):
+    """統括のいないタブ（キーを押したペインのタブ）を rows の形に組み直す操作の列。
+
+    統括の列が無いので、rows[0][0]（左上のペイン）をタブに残し、ほかを ("stash", x) で作業用のタブへ一時的に
+    移してから build_rows で組み直す（残すペインが無いとタブが消えるため 1 つは残す）。最後に ("focus-id", back)
+    で入力先を押したペインへ戻す。ペインが 1 つ以下なら並べ直すものが無いので空。
+    """
+    flat = [r for row in rows for r in row]
+    if len(flat) < 2:
+        return []
+    ops = [("stash", r) for r in flat[1:]] + build_rows(rows)
+    if back is not None:
+        ops.append(("focus-id", back))
+    return ops
 
 
 def is_stack(tab):
