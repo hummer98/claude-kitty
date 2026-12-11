@@ -444,8 +444,26 @@ class Config(unittest.TestCase):
             msg = P.build_message(c["prev"], t)
             self.assertIn(t["reply"].strip()[:20], msg)
             self.assertIn("（なし）" if not c["prev"] else c["prev"][0], msg)
-            for rx in c["expect"]["must"] + ([c["expect"]["forbid"]] if c["expect"].get("forbid") else []):
+            e = c["expect"]
+            self.assertLessEqual(set(e), {"must", "forbid", "only_must"}, c["id"])
+            self.assertIsInstance(e.get("only_must", False), bool, c["id"])
+            for rx in e["must"] + ([e["forbid"]] if e.get("forbid") else []):
                 re.compile(rx)
+            # 正しい答えが空の一覧の例は、何か 1 行でも出たら誤りにする（forbid "."）
+            if not e["must"]:
+                self.assertEqual(e.get("forbid"), ".", c["id"])
+
+    def test_judge_examples_check(self):
+        """tools/pending_cases.py の合否（判定器は呼ばない）。"""
+        sys.path.insert(0, str(ROOT / "tools"))
+        from pending_cases import check
+        self.assertEqual(check({"must": [], "forbid": "."}, [])[0], True)
+        self.assertEqual(check({"must": [], "forbid": "."}, ["何か"])[0], False)
+        self.assertEqual(check({"must": ["A"]}, ["A の件", "B の件"])[0], True)  # only_must が無ければほかの行は許す
+        self.assertEqual(check({"must": ["A"], "only_must": True}, ["A の件", "B の件"])[0], False)
+        self.assertEqual(check({"must": ["A"], "only_must": True}, ["A の件"])[0], True)
+        self.assertEqual(check({"must": ["A"], "only_must": True}, [])[0], False)  # 欠け
+        self.assertEqual(check({"must": ["A"], "forbid": "Q-5"}, ["A の件", "Q-5 の件"])[0], False)
 
 
 class Queue(unittest.TestCase):
