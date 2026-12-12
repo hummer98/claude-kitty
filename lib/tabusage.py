@@ -17,13 +17,14 @@
   - order: 初めて見た順（設定に名前の無いアカウントの「A」「B」… はこの順。入れ替わらないように残す）。
   - メールアドレス・氏名は書かない（見分けは accountUuid だけ）。
   - 切り替えのあと、まだ応答していない止まったセッションは、前のアカウントの値を送り続ける。守りを 3 つ重ねる:
-    (a) 入ってきた窓が、ほかのアカウントの記録にある窓と同じ（戻る時刻の差が SAME_WINDOW_SEC 未満）なら採らない
-        （別々のアカウントの窓が 1 時間以内で重なることは、まず無い。重なっても値を採らないだけ）
+    (a) 入ってきた窓が、ほかのアカウントの記録にある、まだ戻っていない窓と同じ（戻る時刻の差が SAME_WINDOW_SEC 未満）で、
+        % も同じなら採らない（窓だけでは見分けられない: A の 5 時間の窓が尽きて 30 分後に B に移ると、窓が重なる）
     (b) 会話の記録（transcript_path）の更新時刻が switched_at より前のセッションの値は採らない（記録が無い・stat
         できなければ採る）
     (c) 同じアカウントの中の合わせ方（merge_account）: 戻る時刻を過ぎた値は採らない／同じ窓は % の大きい方／違う窓なら
         入ってきた方（(b) をすり抜けた値 = 入力の直後で応答の前、が入っても、次の本当の値で置き換わる）
   - 限界: 切り替えの直後、最初の応答までは、新しい側は「-」か前の値のまま。止まっているセッションしか無いと更新されない。
+    新しい側の % が、ほかのアカウントの記録の同じ窓と同じ値（たとえば両方 100%）になると、% が変わるか窓が戻るまで採らない。
 
 表示（render。kitty/tab_bar.py が描く）:
   - アカウントごとに「ラベル 残り時間 %」（statusline.usage_text と同じ形）。窓は設定 statusline.tabbar_window（既定 7 日）。
@@ -44,6 +45,7 @@ from statusline import (SAME_WINDOW_SEC, USAGE_KEEP_SEC, USAGE_WINDOWS, _epoch, 
 
 VERSION = 3
 ACCOUNTS_NAME = "usage-accounts.json"
+SAME_PCT = 0.05       # (a) で「% が同じ」とみる差（写しなら同じ値。小数 1 桁の表示で別の値は別とみる）
 SEP = "  "
 RESET_MARK = "reset"   # 戻る時刻を過ぎた（正確な値は次の応答まで分からないので、0% とは書かない）
 NONE_MARK = "-"        # まだ値を見ていない
@@ -136,9 +138,13 @@ def merge_account(old, rec, now):
     return out or None
 
 
-def drop_others_windows(rec, doc, uuid):
-    """rec から、ほかのアカウントの記録にある窓と同じ窓（戻る時刻の差が SAME_WINDOW_SEC 未満）を除く（% は見ない）。
-    何も残らなければ None。戻る時刻の分からない窓は比べられないので残す。"""
+def drop_others_windows(rec, doc, uuid, now):
+    """rec から、ほかのアカウントの値の写しとみえる窓を除く。何も残らなければ None。
+
+    除くのは、次の 3 つがそろう窓だけ: ほかのアカウントの記録に同じ窓がある（戻る時刻の差が SAME_WINDOW_SEC 未満）／
+    その窓の戻る時刻をまだ過ぎていない／% も同じ（差 SAME_PCT 未満。どちらかの % が読めなければ同じとみる）。
+    % まで見るのは、A の 5 時間の窓が尽きて 30 分後に B に移ったときのように、別々のアカウントの窓が 1 時間以内で
+    重なることが実際にあるため（% が違えば B 自身の値）。戻る時刻の分からない窓は比べられないので残す。"""
     if not rec:
         return rec
     out = dict(rec)
@@ -148,11 +154,15 @@ def drop_others_windows(rec, doc, uuid):
         r = _epoch(out.get(f"{key}_resets_at"))
         if not isinstance(r, (int, float)):
             continue
+        p = _pct(out.get(key))
         for u, e in doc["accounts"].items():
-            if u == uuid or _pct(e.get(key)) is None:
+            if u == uuid or key not in e:
                 continue
             er = _epoch(e.get(f"{key}_resets_at"))
-            if isinstance(er, (int, float)) and abs(r - er) < SAME_WINDOW_SEC:
+            if not (isinstance(er, (int, float)) and abs(r - er) < SAME_WINDOW_SEC and er >= now):
+                continue
+            ep = _pct(e.get(key))
+            if p is None or ep is None or abs(p - ep) < SAME_PCT:
                 out.pop(key)
                 out.pop(f"{key}_resets_at", None)
                 break
@@ -173,7 +183,7 @@ def update_accounts(old, current, rec, now, transcript_mtime=None):
         doc["order"].append(current)
     entry = doc["accounts"].get(current, {})
     stale = transcript_mtime is not None and transcript_mtime < doc["switched_at"]
-    rec = None if stale else drop_others_windows(rec, doc, current)
+    rec = None if stale else drop_others_windows(rec, doc, current, now)
     if rec:
         before = _values(entry)
         merged = merge_account(before, rec, now)

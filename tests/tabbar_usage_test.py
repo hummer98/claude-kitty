@@ -26,6 +26,7 @@ NOW = 1_800_000_000
 UA = "0a0a0a0a-1111-4111-8111-000000000001"  # 作りもの
 UB = "0b0b0b0b-2222-4222-8222-000000000002"
 ORG = "0c0c0c0c-3333-4333-8333-000000000003"  # 組織の ID（アカウントの ID と別。記録に写らないことを見る）
+FIVE = 5 * 3600
 LEFT = 2 * 86400 + 4 * 3600 + 59  # 「2d4h」
 
 
@@ -190,19 +191,54 @@ class Record(Env):
         self.assertEqual(got["accounts"][UA], {"seven_day": 30, "seven_day_resets_at": NOW + LEFT, "written_at": NOW})
 
     def test_stale_session_with_known_other_window_is_dropped(self):
-        """(a) 切り替えのあと、止まっていたセッションが A の窓の値を送る: A の記録に同じ窓があれば採らない（% は見ない）。"""
+        """(a) 切り替えのあと、止まっていたセッションが A の値を送る: A の記録に、まだ戻っていない同じ窓・同じ % があれば採らない。"""
         self.login(UA)
         self.write(limits(30, NOW + LEFT, 12, NOW + 3600, transcript=self.transcript("a0", UA)), now=NOW)
         self.login(UB)
         self.write({"session_name": "x"}, now=NOW + 10)
         fresh = self.transcript("s", at=NOW + 100)  # 更新時刻では弾けない（入力の直後など）
-        self.write(limits(31, NOW + LEFT + 600, 13, NOW + 3700, transcript=fresh), now=NOW + 110)
+        self.write(limits(30, NOW + LEFT + 600, 12.04, NOW + 3700, transcript=fresh), now=NOW + 110)
         self.assertEqual(self.read()["accounts"][UB], {})
         self.assertEqual(self.read()["accounts"][UA]["seven_day"], 30)
         # B 自身の窓（A と 1 時間以上ずれる）は採る。戻る時刻の分からない窓は比べられないので採る
         self.write(limits(5, NOW + 6 * 86400, transcript=fresh), now=NOW + 120)
         self.assertEqual(self.read()["accounts"][UB]["seven_day"], 5)
-        self.assertEqual(TU.drop_others_windows({"five_hour": 9}, self.read(), UB), {"five_hour": 9})
+        self.assertEqual(TU.drop_others_windows({"five_hour": 9}, self.read(), UB, NOW + 120), {"five_hour": 9})
+
+    def test_overlapping_window_of_other_account_is_taken_when_percent_differs(self):
+        """(a) 再現の形: A の 5 時間の窓を使い切り（100%）、30 分後に B に移る → 窓が 1 時間以内で重なるが、B の 7% は採る。"""
+        self.login(UA)
+        self.write(limits(60, NOW + LEFT, 100, NOW + FIVE, transcript=self.transcript("a0", UA)), now=NOW)
+        self.login(UB)
+        self.write({"session_name": "x"}, now=NOW + 1800)
+        fresh = self.transcript("b", at=NOW + 1850)
+        self.write(limits(20, NOW + 6 * 86400, 7, NOW + 1800 + FIVE, transcript=fresh), now=NOW + 1860)
+        self.assertEqual(self.read()["accounts"][UB]["five_hour"], 7)
+        # A の窓が戻る前も後も、B の値は続けて入る
+        for at, pct in ((NOW + 3000, 9), (NOW + 3 * 3600, 30), (NOW + FIVE + 60, 31)):
+            with self.subTest(at=at):
+                self.write(limits(20, NOW + 6 * 86400, pct, NOW + 1800 + FIVE, transcript=fresh), now=at)
+                self.assertEqual(self.read()["accounts"][UB]["five_hour"], pct)
+        self.assertEqual(self.read()["accounts"][UA]["five_hour"], 100)
+
+    def test_same_percent_in_same_window_is_dropped_until_it_changes(self):
+        """(a) の限界: B が A の記録と同じ % になると、% が変わるまで採らない。A の窓が戻ったあとは比べない。"""
+        d = doc(UB, (UA, None, None))
+        d["accounts"][UA] = {"five_hour": 100, "five_hour_resets_at": NOW + FIVE}
+        rec = {"five_hour": 100, "five_hour_resets_at": NOW + 1800 + FIVE}  # 差 30 分 = 同じ窓
+        self.assertIsNone(TU.drop_others_windows(rec, d, UB, NOW + 3000))
+        self.assertEqual(TU.drop_others_windows(dict(rec, five_hour=99.9), d, UB, NOW + 3000)["five_hour"], 99.9)
+        # A の窓の戻る時刻ちょうどまでは比べ、過ぎたら比べない
+        self.assertIsNone(TU.drop_others_windows(rec, d, UB, NOW + FIVE))
+        self.assertEqual(TU.drop_others_windows(rec, d, UB, NOW + FIVE + 1), rec)
+        # % が読めなければ、今までどおり捨てる側（入ってきた側・記録の側のどちらでも）
+        self.assertIsNone(TU.drop_others_windows(dict(rec, five_hour=None), d, UB, NOW + 3000))
+        d["accounts"][UA]["five_hour"] = None
+        self.assertIsNone(TU.drop_others_windows(dict(rec, five_hour=3), d, UB, NOW + 3000))
+        # 自分の記録とは比べない
+        d["accounts"][UB] = {"five_hour": 100, "five_hour_resets_at": NOW + FIVE}
+        del d["accounts"][UA]
+        self.assertEqual(TU.drop_others_windows(rec, d, UB, NOW + 3000), rec)
 
     def test_stale_session_before_switch_is_dropped(self):
         """(b) A の記録が無くても、会話の記録の更新が切り替えに気づいた時刻より前のセッションの値は採らない。"""
@@ -214,6 +250,12 @@ class Record(Env):
         old = self.transcript("old", UA, at=NOW + 50)
         self.write(limits(70, NOW + 6 * 86400, transcript=old), now=NOW + 200)
         self.assertEqual(self.read()["accounts"][UB], {})
+        # 境目: 切り替えに気づいた時刻ちょうどに更新された記録は採る（1 秒前は採らない）
+        d = self.read()
+        self.assertEqual(TU.update_accounts(d, UB, {"seven_day": 6, "seven_day_resets_at": NOW + 86400}, NOW + 200,
+                                            transcript_mtime=NOW + 99)["accounts"][UB], {})
+        self.assertEqual(TU.update_accounts(d, UB, {"seven_day": 6, "seven_day_resets_at": NOW + 86400}, NOW + 200,
+                                            transcript_mtime=NOW + 100)["accounts"][UB]["seven_day"], 6)
         # 記録の無い・stat できないセッションの値は採る
         self.write(limits(8, NOW + 5 * 86400, transcript=self.d / "gone.jsonl"), now=NOW + 300)
         self.assertEqual(self.read()["accounts"][UB]["seven_day"], 8)
@@ -283,11 +325,15 @@ class Record(Env):
         for old in ("{broken", "[1]", json.dumps({"version": 0, "accounts": {}}),
                     json.dumps({"version": 3, "current": UA, "switched_at": NOW, "order": "x", "accounts": {}}),
                     json.dumps({"version": 3, "current": UA, "order": [UA], "accounts": {}}),  # switched_at が無い
+                    json.dumps({"version": 3, "current": UA, "switched_at": True, "order": [UA], "accounts": {}}),
+                    json.dumps({"version": 3, "current": UA, "switched_at": "1", "order": [UA], "accounts": {}}),
                     json.dumps({"version": 1, "current": UA, "order": [UA], "accounts": {}})):
             with self.subTest(old=old):
                 self.path.write_text(old)
                 self.assertEqual(self.write(limits(30, NOW + LEFT)), self.path)
                 self.assertEqual(self.read()["order"], [UA])
+                sw = self.read()["switched_at"]
+                self.assertTrue(isinstance(sw, int) and not isinstance(sw, bool), sw)
 
     def test_disabled_and_custom_place(self):
         self.login(UA)
