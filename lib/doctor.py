@@ -908,6 +908,73 @@ def check_bg_shells(ctx, rep):
         rep.ok("背景のシェル", f"{bgshell.LONG_SECONDS // 3600} 時間を超えて続くものは無い（セッション {len(sessions)} 件）")
 
 
+# ---- Claude Code の背景セッション（agent view） ------------------------------------------------
+
+AGENT_VIEW_ENV = "CLAUDE_CODE_DISABLE_AGENT_VIEW"
+
+
+def env_truthy(v):
+    return isinstance(v, str) and v.strip().lower() in ("1", "true", "yes", "on")
+
+
+def check_agent_view(ctx, rep):
+    """Claude Code の背景セッション（agent view）が切ってあるかと、いま背景で動いている会話（読むだけ）。
+
+    背景に移った会話（入力欄が空のときの ← や /bg）は Claude Code の常駐のサービスの中で動き、hook に
+    KITTY_WINDOW_ID が渡らない。claude-state はその知らせを kitty の外として捨てるので、その会話だけペインの色・
+    待受中・ステータス行の sub: N・claude-show が働かない。機能が有効なのは Claude Code の初期設定で壊れては
+    いないので、NG にせず注意（推奨）にする。"""
+    import active
+    import merge_hooks as M
+    name = "背景セッション（agent view）"
+    try:
+        data = M.load(ctx.settings)
+    except M.Broken:
+        data = None  # settings.json の行で NG にする
+    off_by_env = env_truthy(ctx.env.get(AGENT_VIEW_ENV))
+    off_by_settings = isinstance(data, dict) and data.get("disableAgentView") is True
+    why = ("背景に移した会話（入力欄が空のときの ← や /bg）は kitty のペインを離れ、その会話だけペインの色・待受中・"
+           "ステータス行の sub: N・claude-show が働かない")
+    fix = (f'claude-kitty と一緒に使うなら {ctx.settings} に "disableAgentView": true（または環境変数 {AGENT_VIEW_ENV}=1）')
+    if off_by_settings or off_by_env:
+        how = "、".join(([f"{ctx.settings.name} の disableAgentView"] if off_by_settings else [])
+                       + ([f"環境変数 {AGENT_VIEW_ENV}"] if off_by_env else []))
+        rep.ok(name, f"切ってある（{how}）")
+    elif data is None:
+        rep.skip(name, "settings.json が読めないので確認できない")
+    elif isinstance(data, dict) and data.get("leftArrowOpensAgents") is False:
+        rep.warn(name, f"← は切ってある（leftArrowOpensAgents: false）が、/bg は残る。{why}", fix)
+    else:
+        rep.warn(name, f"有効（Claude Code の初期設定）。{why}", fix + '。← だけ止めるなら "leftArrowOpensAgents": false')
+
+    dirs = []
+    for d in (ctx.env.get("CLAUDE_CONFIG_DIR"), str(ctx.home / ".claude")):
+        if d and d not in dirs:
+            dirs.append(d)
+    seen, live = set(), []
+    for s in active.live_sessions([Path(d) / "sessions" for d in dirs], unique=False):
+        key = (s.get("pid"), s.get("sessionId"), s.get("kind"))
+        if key not in seen:  # 同じ置き場を別の書き方で 2 度読んだとき
+            seen.add(key)
+            live.append(s)
+    front = {}
+    for s in live:
+        if s.get("kind") == "interactive" and isinstance(s.get("name"), str):
+            front.setdefault(s["name"], set()).add(s["sessionId"])
+    for s in live:
+        if s.get("kind") != "bg":
+            continue
+        sid = s["sessionId"]
+        who = s.get("name") if isinstance(s.get("name"), str) and s.get("name") else sid[:8]
+        detail = f"sessionId {sid[:8]}（pid {s['pid']}）が背景で動いている（kitty のペインの外）"
+        ids = front.get(s.get("name")) or set()
+        if ids and sid not in ids:
+            detail += (f"。同じ name の前面の記録は {', '.join(sorted(i[:8] for i in ids))} で、kitty の側（claude-wait・"
+                       "claude-roster）が覚えている ID と違う（起動し直すと古い会話に戻る）")
+        rep.warn(f"背景セッション: {who}", detail,
+                 f"ペインに戻すなら claude stop <ID> → そのペインで claude --resume <ID>（<ID> は sessions/{s['pid']}.json の sessionId）")
+
+
 # ---- 後から数える記録（lib/eventlog.py） ------------------------------------------------
 
 def check_records(ctx, rep):
@@ -940,7 +1007,7 @@ def check_records(ctx, rep):
 
 
 CHECKS = [check_kitty, check_kitty_conf, check_runtimes, check_links, check_hooks, check_statusline, check_systemd, check_config, check_desktop,
-          check_relay, check_model_policy, check_waits, check_disk, check_bg_shells, check_records]
+          check_relay, check_model_policy, check_waits, check_disk, check_bg_shells, check_agent_view, check_records]
 MARK = {"ok": "OK  ", "ng": "NG  ", "warn": "注意", "skip": "--  "}
 
 

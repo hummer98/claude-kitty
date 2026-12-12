@@ -178,9 +178,12 @@ def transcript_files(sid, projects_dirs):
     return out
 
 
-def live_sessions(sessions_dirs, start_time=None, matches=None):
+def live_sessions(sessions_dirs, start_time=None, matches=None, unique=True):
     """<置き場>/sessions/*.json のうち、プロセスが生きているもの（claude-roster の live_sessions と同じ決まり:
-    procStart で pid の再利用を除く。Linux 以外で起動時刻が読めなくても生きていれば残す）。"""
+    procStart で pid の再利用を除く。Linux 以外で起動時刻が読めなくても生きていれば残す）。
+
+    unique が False なら同じ sessionId の記録も全部返す（背景に移した会話（kind "bg"）は、前面の記録と
+    同じ sessionId のことがあり、1 件に畳むとどちらかが消える）。"""
     start_time = start_time or _start_time
     matches = matches or proc.proc_start_matches
     out, seen = [], set()
@@ -200,7 +203,7 @@ def live_sessions(sessions_dirs, start_time=None, matches=None):
             st = start_time(pid) if isinstance(pid, int) else None
             if st is None or not matches(data.get("procStart"), st):
                 continue
-            if data["sessionId"] in seen:
+            if unique and data["sessionId"] in seen:
                 continue
             seen.add(data["sessionId"])
             data["pid"] = pid

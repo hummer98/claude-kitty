@@ -38,6 +38,7 @@ class FakeWorld:
                 (self.bin / p.name).symlink_to(p)
         (self.home / ".claude").mkdir()
         _l, data = M.install({"model": "x"}, str(ROOT), list(M.PARTS))
+        data["disableAgentView"] = True  # 「全部入った」= 背景セッションも勧めどおり切ってある
         (self.home / ".claude/settings.json").write_text(json.dumps(data))
         self.kdir = self.home / ".config/kitty"
         self.kdir.mkdir(parents=True)
@@ -563,6 +564,151 @@ class BgShells(unittest.TestCase):
             f.unlink()
         item = {i["name"]: i for i in D.run_checks(self.ctx({})).items}["背景のシェル"]
         self.assertEqual(item["status"], "skip")
+
+
+class AgentView(unittest.TestCase):
+    """doctor の「背景セッション（agent view）」: 切ってあるかと、いま背景で動いている会話。"""
+
+    NAME = "背景セッション（agent view）"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.w = FakeWorld(self.tmp.name)
+        self.sd = self.w.home / ".claude/sessions"
+        self.sd.mkdir()
+        self.settings = self.w.home / ".claude/settings.json"
+        data = json.loads(self.settings.read_text())
+        del data["disableAgentView"]
+        self.settings.write_text(json.dumps(data))
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def set(self, **kv):
+        data = json.loads(self.settings.read_text())
+        data.update(kv)
+        self.settings.write_text(json.dumps(data))
+
+    def session(self, fname, kind, sid, name, alive=True):
+        import proc
+        me = os.getpid()
+        st = proc.start_time(me)
+        (self.sd / f"{fname}.json").write_text(json.dumps({
+            "pid": me, "sessionId": sid, "name": name, "kind": kind,
+            "procStart": st if alive else f"{st}0"}))  # 違う procStart = pid が別のプロセスに使い回された
+
+    def rows(self, **env):
+        rep = D.run_checks(self.w.ctx(**env))
+        return rep, [i for i in rep.items if i["name"].startswith("背景セッション")]
+
+    def test_default_is_recommendation_not_problem(self):
+        rep, rows = self.rows()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual((rows[0]["name"], rows[0]["status"]), (self.NAME, "warn"))
+        self.assertIn("有効（Claude Code の初期設定）", rows[0]["detail"])
+        self.assertIn("ペインの色", rows[0]["detail"])
+        self.assertIn('"disableAgentView": true', rows[0]["fix"])
+        self.assertIn("CLAUDE_CODE_DISABLE_AGENT_VIEW=1", rows[0]["fix"])
+        self.assertEqual(rep.problems, 0)
+        out = io.StringIO()
+        self.assertEqual(D.main([], ctx=self.w.ctx(), out=out), 0)
+        self.assertIn(f"注意 {self.NAME}: 有効", out.getvalue())
+        self.assertIn("問題 0 件、注意 1 件", out.getvalue())
+
+    def test_disabled_in_settings(self):
+        self.set(disableAgentView=True)
+        _rep, rows = self.rows()
+        self.assertEqual([(r["status"], r["detail"]) for r in rows], [("ok", "切ってある（settings.json の disableAgentView）")])
+
+    def test_disabled_by_env(self):
+        _rep, rows = self.rows(CLAUDE_CODE_DISABLE_AGENT_VIEW="1")
+        self.assertEqual([(r["status"], r["detail"]) for r in rows],
+                         [("ok", "切ってある（環境変数 CLAUDE_CODE_DISABLE_AGENT_VIEW）")])
+        _rep, rows = self.rows(CLAUDE_CODE_DISABLE_AGENT_VIEW="0")
+        self.assertEqual(rows[0]["status"], "warn")
+
+    def test_settings_in_claude_config_dir(self):
+        cfg = self.w.root / "cfg"
+        cfg.mkdir()
+        (cfg / "settings.json").write_text(json.dumps({"disableAgentView": True}))
+        _rep, rows = self.rows(CLAUDE_CONFIG_DIR=str(cfg))
+        self.assertEqual(rows[0]["status"], "ok")
+
+    def test_left_arrow_only(self):
+        self.set(leftArrowOpensAgents=False)
+        rep, rows = self.rows()
+        self.assertEqual(rows[0]["status"], "warn")
+        self.assertIn("← は切ってある（leftArrowOpensAgents: false）が、/bg は残る", rows[0]["detail"])
+        self.assertIn('"disableAgentView": true', rows[0]["fix"])
+        self.assertEqual(rep.problems, 0)
+
+    def test_live_bg_with_different_id_from_front(self):
+        self.set(disableAgentView=True)
+        self.session("100", "interactive", "aaaaaaaa-1111", "dev-a")
+        self.session("200", "bg", "bbbbbbbb-2222", "dev-a")
+        self.session("300", "interactive", "cccccccc-3333", "dev-b")
+        rep, rows = self.rows()
+        self.assertEqual(rows[0]["status"], "ok")
+        self.assertEqual(len(rows), 2)
+        bg = rows[1]
+        self.assertEqual((bg["name"], bg["status"]), ("背景セッション: dev-a", "warn"))
+        self.assertIn(f"sessionId bbbbbbbb（pid {os.getpid()}）が背景で動いている", bg["detail"])
+        self.assertIn("同じ name の前面の記録は aaaaaaaa", bg["detail"])
+        self.assertIn("覚えている ID と違う", bg["detail"])
+        self.assertNotIn("bbbbbbbb-2222", bg["detail"] + bg["fix"])
+        self.assertIn("claude stop <ID>", bg["fix"])
+        self.assertIn("claude --resume <ID>", bg["fix"])
+        self.assertEqual(rep.problems, 0)
+
+    def test_live_bg_with_same_id_as_front(self):
+        # 前面と同じ sessionId でも、背景の記録を落とさない（ID の食い違いの行は足さない）
+        self.session("100", "interactive", "aaaaaaaa-1111", "dev-a")
+        self.session("200", "bg", "aaaaaaaa-1111", "dev-a")
+        _rep, rows = self.rows()
+        bg = [r for r in rows if r["name"] == "背景セッション: dev-a"]
+        self.assertEqual(len(bg), 1)
+        self.assertNotIn("違う", bg[0]["detail"])
+
+    def test_bg_without_name(self):
+        self.session("200", "bg", "bbbbbbbb-2222", None)
+        _rep, rows = self.rows()
+        self.assertEqual([r["name"] for r in rows], [self.NAME, "背景セッション: bbbbbbbb"])
+
+    def test_dead_bg_is_not_counted(self):
+        self.session("200", "bg", "bbbbbbbb-2222", "dev-a", alive=False)
+        _rep, rows = self.rows()
+        self.assertEqual([r["name"] for r in rows], [self.NAME])
+
+    def test_broken_and_empty_session_files(self):
+        (self.sd / "1.json").write_text("{not json")
+        (self.sd / "2.json").write_text("")
+        (self.sd / "3.json").write_text("[]")
+        (self.sd / "4.json").write_bytes(b"\xff\xfe")
+        self.session("200", "bg", "bbbbbbbb-2222", "dev-a")
+        rep, rows = self.rows()
+        self.assertEqual([r["name"] for r in rows], [self.NAME, "背景セッション: dev-a"])
+        self.assertFalse([i for i in rep.items if i["name"] == "agent_view"])  # 落ちていない
+
+    def test_no_sessions_folder(self):
+        self.sd.rmdir()
+        rep, rows = self.rows()
+        self.assertEqual([r["name"] for r in rows], [self.NAME])
+        self.assertFalse([i for i in rep.items if i["name"] == "agent_view"])
+
+    def test_broken_settings_json(self):
+        self.settings.write_text("{oops")
+        rep, rows = self.rows()
+        self.assertEqual(rows[0]["status"], "skip")
+        _rep, rows = self.rows(CLAUDE_CODE_DISABLE_AGENT_VIEW="true")
+        self.assertEqual(rows[0]["status"], "ok")
+
+    def test_read_only(self):
+        before = self.settings.read_text()
+        self.session("200", "bg", "bbbbbbbb-2222", "dev-a")
+        files = sorted(p.name for p in self.sd.iterdir())
+        self.rows()
+        self.assertEqual(self.settings.read_text(), before)
+        self.assertEqual(sorted(p.name for p in self.sd.iterdir()), files)
 
 
 if __name__ == "__main__":
