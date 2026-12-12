@@ -6,6 +6,16 @@
 
 ## [Unreleased]
 
+## [0.9.16] - 2026-12-12
+
+### 変更
+
+- `claude-prompt-suffix`: `next` の既定の文から「残りの件の題を 1 行ずつ並べる」を外した。1 行目に「残り N 件のうち 1 件目」と何を決めるかを書き、その 1 件だけを聞く。問いのたびに残りの題が頭に並ぶと、いまの問いを読むのに目が滑ったため。ほか（選択肢とおすすめ、答えを受けたら次の 1 件を聞く、全部済んだらまとめる）は変わらない（[docs/prompt-suffix.md](docs/prompt-suffix.md#既定の略号)）。
+
+### 上げるときに手で行うこと
+
+- 設定の `prompt_suffix.suffixes` に `next` を書いている端末は、今までどおり設定の文が使われる（既定の文にするなら、その行を消す）。`language: "en"` で `next` を足している端末は、[docs/prompt-suffix.md](docs/prompt-suffix.md#設定) の例の文に書き換えると同じ形になる。残りの題も並べる前の形に戻すなら、`suffixes` の `"next"` に前の文（`git show v0.9.15:lib/promptsuffix.py` の `next`）を書く。
+
 ## [0.9.15] - 2026-12-11
 
 ### 修正
@@ -631,7 +641,8 @@
 - 設定ファイル `~/.config/claude-kitty/config.json`（`view.left`・`view.restore`・`view.guard`）。
 - テスト `python3 tests/run.py`（標準ライブラリだけ。kitty や Chrome は偽物）。
 
-[Unreleased]: https://github.com/hummer98/claude-kitty/compare/v0.9.15...HEAD
+[Unreleased]: https://github.com/hummer98/claude-kitty/compare/v0.9.16...HEAD
+[0.9.16]: https://github.com/hummer98/claude-kitty/compare/v0.9.15...v0.9.16
 [0.9.15]: https://github.com/hummer98/claude-kitty/compare/v0.9.14...v0.9.15
 [0.9.14]: https://github.com/hummer98/claude-kitty/compare/v0.9.13...v0.9.14
 [0.9.13]: https://github.com/hummer98/claude-kitty/compare/v0.9.12...v0.9.13

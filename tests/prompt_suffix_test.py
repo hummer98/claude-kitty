@@ -386,10 +386,12 @@ class Hook(Base):
         # 一覧で一度に聞くと、さかのぼって読みながら番号を書いて答えることになるので、1 件ずつ A・B・C で聞かせる
         ctx = self.hook("決めること教えて next")["hookSpecificOutput"]["additionalContext"]
         self.assertIn("- next: ", ctx)
-        for part in ("1 回の返答に 1 つだけ聞く", "残り N 件のうち 1 件目", "1 件目だけを聞く", "A・B・C",
+        for part in ("1 回の返答に 1 つだけ聞く", "残り N 件のうち 1 件目", "その 1 件だけを聞く", "残りの件の題は並べない", "A・B・C",
                      "おすすめ", "next を打ち直されなくても、次の 1 件を同じ形で聞く", "決まったことをまとめて知らせる",
                      "別の話を始めたら、順番に聞くのをやめる", "決めることはありません"):
             self.assertIn(part, ctx, part)
+        # 問いのたびに残りの題が頭に並ぶと、いまの問いを読むのに目が滑る。前の形に戻っていないこと
+        self.assertNotIn("1 行ずつ並べてから", ctx)
         self.assertNotIn("番号を振って並べる", ctx)          # 前の「一覧で並べる」文が残っていない
 
     def test_next_can_be_restored_or_listed_by_config(self):
