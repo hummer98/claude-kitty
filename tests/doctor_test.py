@@ -674,13 +674,13 @@ class AgentView(unittest.TestCase):
         bg = rows["背景セッション: dev-a"]
         self.assertEqual(bg["status"], "warn")
         self.assertIn(f"sessionId bbbbbbbb（pid {os.getpid()}）が背景で動いている", bg["detail"])
-        self.assertIn("前面の記録", bg["detail"])
-        self.assertIn("aaaaaaaa", bg["detail"])
-        self.assertIn("覚えている ID と違う", bg["detail"])
+        self.assertIn("覚えているのは、ペインの前面の ID aaaaaaaa", bg["detail"])
+        self.assertIn("背景で進んでいる会話の ID と違う", bg["detail"])
         self.assertIn("claude stop job1", bg["fix"])
         self.assertIn("claude --resume bbbbbbbb-2222", bg["fix"])  # そのまま打てる完全な ID
-        self.assertIn("終わらせてから", bg["fix"])
+        self.assertIn("一覧の画面で残る前面も終わらせる", bg["fix"])
         self.assertIn("claude-roster restart <そのペインの役割> --allow-bg", bg["fix"])
+        self.assertLess(bg["fix"].index("claude-roster restart"), bg["fix"].index("claude stop"))  # roster の案内が先
         self.assertNotIn("restart dev-a", bg["fix"])  # name を役割として入れない
         self.assertEqual(rep.problems, 0)
 
@@ -689,8 +689,11 @@ class AgentView(unittest.TestCase):
         self.session("100", "interactive", "aaaaaaaa-1111", "dev-a")
         self.session("200", "bg", "bbbbbbbb-2222", "dev-a", jobId="job1")
         _rep, rows = self.bg_rows()
-        self.assertNotIn("違う", rows["背景セッション: dev-a"]["detail"])
-        self.assertIn("claude stop job1", rows["背景セッション: dev-a"]["fix"])
+        bg = rows["背景セッション: dev-a"]
+        self.assertNotIn("違う", bg["detail"])
+        self.assertEqual(bg["fix"], "claude stop job1 で止めてから、開きたいペインで claude --resume bbbbbbbb-2222")
+        for word in ("前面", "claude-roster", "そのペイン"):
+            self.assertNotIn(word, bg["fix"])
 
     def test_same_name_unrelated_parked_job(self):
         # 同じ name の前面が、別の jobId を parkedJobId に持つ（つなぎ替えたあと）: 組にしない
@@ -704,7 +707,7 @@ class AgentView(unittest.TestCase):
         self.session("100", "interactive", "aaaaaaaa-1111", "dev-a-2", parkedJobId="job1")
         self.session("200", "bg", "bbbbbbbb-2222", "dev-a", jobId="job1")
         _rep, rows = self.bg_rows()
-        self.assertIn("覚えている ID と違う", rows["背景セッション: dev-a"]["detail"])
+        self.assertIn("背景で進んでいる会話の ID と違う", rows["背景セッション: dev-a"]["detail"])
 
     def test_parked_front_without_bg(self):
         self.session("100", "interactive", "aaaaaaaa-1111", "dev-a", parkedJobId="job1")
@@ -726,6 +729,15 @@ class AgentView(unittest.TestCase):
         self.session("200", "bg", "bbbbbbbb-2222", "dev-a")
         _rep, rows = self.bg_rows()
         self.assertIn("claude stop <claude agents で出る ID>", rows["背景セッション: dev-a"]["fix"])
+
+    def test_job_id_not_matching_job_re(self):
+        # claude-roster の JOB_RE に合わない jobId はコマンドの文に入れない
+        for i, job in enumerate(("-job", "job; rm -rf x", "a" * 129, "job\n", 12345)):
+            self.session(str(200 + i), "bg", f"bbbbbbbb-{i}", f"dev-{i}", jobId=job)
+        _rep, rows = self.bg_rows()
+        self.assertEqual(len(rows), 5)
+        for r in rows.values():
+            self.assertIn("claude stop <claude agents で出る ID>", r["fix"], r)
 
     def test_live_bg_with_same_id_as_front(self):
         # 前面と同じ sessionId でも、背景の記録を落とさない（ID の食い違いの行は足さない）

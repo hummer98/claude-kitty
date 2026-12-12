@@ -930,6 +930,7 @@ def check_agent_view(ctx, rep):
     import active
     import merge_hooks as M
     from parked import parked_bg_record
+    from roster import JOB_RE
     name = "背景セッション（agent view）"
     try:
         data = M.load(ctx.settings)
@@ -978,14 +979,17 @@ def check_agent_view(ctx, rep):
         who = nm or sid[:8]
         detail = f"sessionId {sid[:8]}（pid {s['pid']}）が背景で動いている（kitty のペインの外）"
         f = front_of.get(id(s))
-        if f is not None:
-            detail += (f"。ペインの前面の記録（pid {f['pid']}）は {f['sessionId'][:8]} で、kitty の側（claude-wait・"
-                       "claude-roster）が覚えている ID と違う（起動し直すと古い会話に戻る）")
-        job = s.get("jobId") if isinstance(s.get("jobId"), str) and s.get("jobId") else None
-        stop = f"claude stop {job}" if job else "claude stop <claude agents で出る ID>"
-        rep.warn(f"背景セッション: {who}", detail,
-                 f"ペインに戻すなら {stop}。止めても前面は一覧の画面で残るので、それも終わらせてから、そのペインで "
-                 f"claude --resume {sid}。claude-wait の下のペインなら claude-roster restart <そのペインの役割> --allow-bg でもできる")
+        job = s.get("jobId")
+        # コマンドの文に入れる前に、claude-roster が claude stop に渡すのと同じ規則で確認する
+        stop = f"claude stop {job}" if isinstance(job, str) and JOB_RE.fullmatch(job) else "claude stop <claude agents で出る ID>"
+        if f is None:
+            fix = f"{stop} で止めてから、開きたいペインで claude --resume {sid}"
+        else:
+            detail += (f"。kitty の側（claude-wait・claude-roster）が覚えているのは、ペインの前面の ID {f['sessionId'][:8]}"
+                       f"（pid {f['pid']}）で、背景で進んでいる会話の ID と違う（そのまま起動し直すと古い会話に戻る）")
+            fix = ("claude-wait の下のペインなら: claude-roster restart <そのペインの役割> --allow-bg（背景と前面を止めて、"
+                   f"続きの会話を開き直す）／それ以外: {stop} → 一覧の画面で残る前面も終わらせる → そのペインで claude --resume {sid}")
+        rep.warn(f"背景セッション: {who}", detail, fix)
 
 
 # ---- 後から数える記録（lib/eventlog.py） ------------------------------------------------
