@@ -914,7 +914,9 @@ AGENT_VIEW_ENV = "CLAUDE_CODE_DISABLE_AGENT_VIEW"
 
 
 def env_truthy(v):
-    return isinstance(v, str) and v.strip().lower() in ("1", "true", "yes", "on")
+    """環境変数の値が「入」か。1 と true（大文字小文字は問わない）だけ: Claude Code がほかに何を真とみなすかを
+    確認できていないので、切ってあると言い過ぎない側に倒す。"""
+    return isinstance(v, str) and v.strip().lower() in ("1", "true")
 
 
 def check_agent_view(ctx, rep):
@@ -923,29 +925,34 @@ def check_agent_view(ctx, rep):
     背景に移った会話（入力欄が空のときの ← や /bg）は Claude Code の常駐のサービスの中で動き、hook に
     KITTY_WINDOW_ID が渡らない。claude-state はその知らせを kitty の外として捨てるので、その会話だけペインの色・
     待受中・ステータス行の sub: N・claude-show が働かない。機能が有効なのは Claude Code の初期設定で壊れては
-    いないので、NG にせず注意（推奨）にする。"""
+    いないので、NG にせず注意（推奨）にする。読むのはユーザーの settings.json（disableAgentView と env の欄）と
+    doctor の環境変数だけ（プロジェクトの設定・settings.local.json・管理者の設定は読まない）。"""
     import active
     import merge_hooks as M
+    from parked import parked_bg_record
     name = "背景セッション（agent view）"
     try:
         data = M.load(ctx.settings)
     except M.Broken:
         data = None  # settings.json の行で NG にする
-    off_by_env = env_truthy(ctx.env.get(AGENT_VIEW_ENV))
-    off_by_settings = isinstance(data, dict) and data.get("disableAgentView") is True
+    sets = data if isinstance(data, dict) else {}
+    senv = sets.get("env") if isinstance(sets.get("env"), dict) else {}
+    off = ([f"{ctx.settings.name} の disableAgentView"] if sets.get("disableAgentView") is True else []) \
+        + ([f"{ctx.settings.name} の env の {AGENT_VIEW_ENV}"] if env_truthy(senv.get(AGENT_VIEW_ENV)) else []) \
+        + ([f"環境変数 {AGENT_VIEW_ENV}"] if env_truthy(ctx.env.get(AGENT_VIEW_ENV)) else [])
     why = ("背景に移した会話（入力欄が空のときの ← や /bg）は kitty のペインを離れ、その会話だけペインの色・待受中・"
            "ステータス行の sub: N・claude-show が働かない")
-    fix = (f'claude-kitty と一緒に使うなら {ctx.settings} に "disableAgentView": true（または環境変数 {AGENT_VIEW_ENV}=1）')
-    if off_by_settings or off_by_env:
-        how = "、".join(([f"{ctx.settings.name} の disableAgentView"] if off_by_settings else [])
-                       + ([f"環境変数 {AGENT_VIEW_ENV}"] if off_by_env else []))
-        rep.ok(name, f"切ってある（{how}）")
+    unread = "（プロジェクトの設定・settings.local.json・管理者の設定は読んでいない）"
+    fix = f'claude-kitty と一緒に使うなら {ctx.settings} に "disableAgentView": true（または環境変数 {AGENT_VIEW_ENV}=1）'
+    if off:
+        rep.ok(name, f"切ってある（{'、'.join(off)}）")
     elif data is None:
         rep.skip(name, "settings.json が読めないので確認できない")
-    elif isinstance(data, dict) and data.get("leftArrowOpensAgents") is False:
-        rep.warn(name, f"← は切ってある（leftArrowOpensAgents: false）が、/bg は残る。{why}", fix)
+    elif sets.get("leftArrowOpensAgents") is False:
+        rep.warn(name, f"ユーザーの設定では ← は切ってある（leftArrowOpensAgents: false）が、/bg は残る{unread}。{why}", fix)
     else:
-        rep.warn(name, f"有効（Claude Code の初期設定）。{why}", fix + '。← だけ止めるなら "leftArrowOpensAgents": false')
+        rep.warn(name, f"ユーザーの設定では有効（Claude Code の初期設定）{unread}。{why}",
+                 fix + '。← だけ止めるなら "leftArrowOpensAgents": false')
 
     dirs = []
     for d in (ctx.env.get("CLAUDE_CONFIG_DIR"), str(ctx.home / ".claude")):
@@ -957,22 +964,28 @@ def check_agent_view(ctx, rep):
         if key not in seen:  # 同じ置き場を別の書き方で 2 度読んだとき
             seen.add(key)
             live.append(s)
-    front = {}
-    for s in live:
-        if s.get("kind") == "interactive" and isinstance(s.get("name"), str):
-            front.setdefault(s["name"], set()).add(s["sessionId"])
+    # 前面と背景の組は lib/parked.py の規則（jobId と parkedJobId）だけで引く。name は根拠にしない
+    front_of = {}
+    for f in live:
+        bg = parked_bg_record(live, f)
+        if bg is not None:
+            front_of[id(bg)] = f
     for s in live:
         if s.get("kind") != "bg":
             continue
         sid = s["sessionId"]
-        who = s.get("name") if isinstance(s.get("name"), str) and s.get("name") else sid[:8]
+        nm = s.get("name") if isinstance(s.get("name"), str) and s.get("name") else None
+        who = nm or sid[:8]
         detail = f"sessionId {sid[:8]}（pid {s['pid']}）が背景で動いている（kitty のペインの外）"
-        ids = front.get(s.get("name")) or set()
-        if ids and sid not in ids:
-            detail += (f"。同じ name の前面の記録は {', '.join(sorted(i[:8] for i in ids))} で、kitty の側（claude-wait・"
+        f = front_of.get(id(s))
+        if f is not None:
+            detail += (f"。ペインの前面の記録（pid {f['pid']}）は {f['sessionId'][:8]} で、kitty の側（claude-wait・"
                        "claude-roster）が覚えている ID と違う（起動し直すと古い会話に戻る）")
+        job = s.get("jobId") if isinstance(s.get("jobId"), str) and s.get("jobId") else None
+        stop = f"claude stop {job}" if job else "claude stop <claude agents で出る ID>"
         rep.warn(f"背景セッション: {who}", detail,
-                 f"ペインに戻すなら claude stop <ID> → そのペインで claude --resume <ID>（<ID> は sessions/{s['pid']}.json の sessionId）")
+                 f"ペインに戻すなら {stop}。止めても前面は一覧の画面で残るので、それも終わらせてから、そのペインで "
+                 f"claude --resume {sid}。claude-wait の下のペインなら claude-roster restart <そのペインの役割> --allow-bg でもできる")
 
 
 # ---- 後から数える記録（lib/eventlog.py） ------------------------------------------------

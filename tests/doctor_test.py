@@ -589,13 +589,14 @@ class AgentView(unittest.TestCase):
         data.update(kv)
         self.settings.write_text(json.dumps(data))
 
-    def session(self, fname, kind, sid, name, alive=True):
+    def session(self, fname, kind, sid, name, alive=True, folder=None, **extra):
         import proc
         me = os.getpid()
         st = proc.start_time(me)
-        (self.sd / f"{fname}.json").write_text(json.dumps({
-            "pid": me, "sessionId": sid, "name": name, "kind": kind,
-            "procStart": st if alive else f"{st}0"}))  # 違う procStart = pid が別のプロセスに使い回された
+        rec = {"pid": me, "sessionId": sid, "name": name, "kind": kind,
+               "procStart": st if alive else f"{st}0"}  # 違う procStart = pid が別のプロセスに使い回された
+        rec.update(extra)
+        ((folder or self.sd) / f"{fname}.json").write_text(json.dumps(rec))
 
     def rows(self, **env):
         rep = D.run_checks(self.w.ctx(**env))
@@ -605,14 +606,15 @@ class AgentView(unittest.TestCase):
         rep, rows = self.rows()
         self.assertEqual(len(rows), 1)
         self.assertEqual((rows[0]["name"], rows[0]["status"]), (self.NAME, "warn"))
-        self.assertIn("有効（Claude Code の初期設定）", rows[0]["detail"])
+        self.assertIn("ユーザーの設定では有効（Claude Code の初期設定）", rows[0]["detail"])
+        self.assertIn("settings.local.json", rows[0]["detail"])  # 読んでいない場所があると添える
         self.assertIn("ペインの色", rows[0]["detail"])
         self.assertIn('"disableAgentView": true', rows[0]["fix"])
         self.assertIn("CLAUDE_CODE_DISABLE_AGENT_VIEW=1", rows[0]["fix"])
         self.assertEqual(rep.problems, 0)
         out = io.StringIO()
         self.assertEqual(D.main([], ctx=self.w.ctx(), out=out), 0)
-        self.assertIn(f"注意 {self.NAME}: 有効", out.getvalue())
+        self.assertIn(f"注意 {self.NAME}: ユーザーの設定では有効", out.getvalue())
         self.assertIn("問題 0 件、注意 1 件", out.getvalue())
 
     def test_disabled_in_settings(self):
@@ -620,12 +622,28 @@ class AgentView(unittest.TestCase):
         _rep, rows = self.rows()
         self.assertEqual([(r["status"], r["detail"]) for r in rows], [("ok", "切ってある（settings.json の disableAgentView）")])
 
+    def test_string_true_is_not_disabled(self):
+        self.set(disableAgentView="true")
+        _rep, rows = self.rows()
+        self.assertEqual(rows[0]["status"], "warn")
+
     def test_disabled_by_env(self):
         _rep, rows = self.rows(CLAUDE_CODE_DISABLE_AGENT_VIEW="1")
         self.assertEqual([(r["status"], r["detail"]) for r in rows],
                          [("ok", "切ってある（環境変数 CLAUDE_CODE_DISABLE_AGENT_VIEW）")])
-        _rep, rows = self.rows(CLAUDE_CODE_DISABLE_AGENT_VIEW="0")
-        self.assertEqual(rows[0]["status"], "warn")
+        self.assertEqual(self.rows(CLAUDE_CODE_DISABLE_AGENT_VIEW="TRUE")[1][0]["status"], "ok")
+        for v in ("0", "yes", "on", ""):
+            self.assertEqual(self.rows(CLAUDE_CODE_DISABLE_AGENT_VIEW=v)[1][0]["status"], "warn", v)
+
+    def test_disabled_by_settings_env(self):
+        self.set(env={"CLAUDE_CODE_DISABLE_AGENT_VIEW": "1"})
+        _rep, rows = self.rows()
+        self.assertEqual([(r["status"], r["detail"]) for r in rows],
+                         [("ok", "切ってある（settings.json の env の CLAUDE_CODE_DISABLE_AGENT_VIEW）")])
+        self.set(env={"CLAUDE_CODE_DISABLE_AGENT_VIEW": "0"})
+        self.assertEqual(self.rows()[1][0]["status"], "warn")
+        self.set(env="not a dict")
+        self.assertEqual(self.rows()[1][0]["status"], "warn")
 
     def test_settings_in_claude_config_dir(self):
         cfg = self.w.root / "cfg"
@@ -642,37 +660,93 @@ class AgentView(unittest.TestCase):
         self.assertIn('"disableAgentView": true', rows[0]["fix"])
         self.assertEqual(rep.problems, 0)
 
-    def test_live_bg_with_different_id_from_front(self):
-        self.set(disableAgentView=True)
-        self.session("100", "interactive", "aaaaaaaa-1111", "dev-a")
-        self.session("200", "bg", "bbbbbbbb-2222", "dev-a")
-        self.session("300", "interactive", "cccccccc-3333", "dev-b")
+    def bg_rows(self):
         rep, rows = self.rows()
-        self.assertEqual(rows[0]["status"], "ok")
-        self.assertEqual(len(rows), 2)
-        bg = rows[1]
-        self.assertEqual((bg["name"], bg["status"]), ("背景セッション: dev-a", "warn"))
+        return rep, {r["name"]: r for r in rows if r["name"] != self.NAME}
+
+    def test_parked_pair_by_job_id(self):
+        self.set(disableAgentView=True)
+        self.session("100", "interactive", "aaaaaaaa-1111", "dev-a", parkedJobId="job1")
+        self.session("200", "bg", "bbbbbbbb-2222", "dev-a", jobId="job1")
+        self.session("300", "interactive", "cccccccc-3333", "dev-b")
+        rep, rows = self.bg_rows()
+        self.assertEqual(list(rows), ["背景セッション: dev-a"])
+        bg = rows["背景セッション: dev-a"]
+        self.assertEqual(bg["status"], "warn")
         self.assertIn(f"sessionId bbbbbbbb（pid {os.getpid()}）が背景で動いている", bg["detail"])
-        self.assertIn("同じ name の前面の記録は aaaaaaaa", bg["detail"])
+        self.assertIn("前面の記録", bg["detail"])
+        self.assertIn("aaaaaaaa", bg["detail"])
         self.assertIn("覚えている ID と違う", bg["detail"])
-        self.assertNotIn("bbbbbbbb-2222", bg["detail"] + bg["fix"])
-        self.assertIn("claude stop <ID>", bg["fix"])
-        self.assertIn("claude --resume <ID>", bg["fix"])
+        self.assertIn("claude stop job1", bg["fix"])
+        self.assertIn("claude --resume bbbbbbbb-2222", bg["fix"])  # そのまま打てる完全な ID
+        self.assertIn("終わらせてから", bg["fix"])
+        self.assertIn("claude-roster restart <そのペインの役割> --allow-bg", bg["fix"])
+        self.assertNotIn("restart dev-a", bg["fix"])  # name を役割として入れない
         self.assertEqual(rep.problems, 0)
 
-    def test_live_bg_with_same_id_as_front(self):
-        # 前面と同じ sessionId でも、背景の記録を落とさない（ID の食い違いの行は足さない）
+    def test_same_name_without_job_pair_is_not_linked(self):
+        # name が同じでも jobId／parkedJobId の組が無ければ、ID が違うとは言わない
         self.session("100", "interactive", "aaaaaaaa-1111", "dev-a")
-        self.session("200", "bg", "aaaaaaaa-1111", "dev-a")
-        _rep, rows = self.rows()
+        self.session("200", "bg", "bbbbbbbb-2222", "dev-a", jobId="job1")
+        _rep, rows = self.bg_rows()
+        self.assertNotIn("違う", rows["背景セッション: dev-a"]["detail"])
+        self.assertIn("claude stop job1", rows["背景セッション: dev-a"]["fix"])
+
+    def test_same_name_unrelated_parked_job(self):
+        # 同じ name の前面が、別の jobId を parkedJobId に持つ（つなぎ替えたあと）: 組にしない
+        self.session("100", "interactive", "aaaaaaaa-1111", "dev-a", parkedJobId="job-old")
+        self.session("200", "bg", "bbbbbbbb-2222", "dev-a", jobId="job1")
+        _rep, rows = self.bg_rows()
+        self.assertNotIn("違う", rows["背景セッション: dev-a"]["detail"])
+
+    def test_pair_with_different_names(self):
+        # 組は jobId で引くので、name が違っても結び付く
+        self.session("100", "interactive", "aaaaaaaa-1111", "dev-a-2", parkedJobId="job1")
+        self.session("200", "bg", "bbbbbbbb-2222", "dev-a", jobId="job1")
+        _rep, rows = self.bg_rows()
+        self.assertIn("覚えている ID と違う", rows["背景セッション: dev-a"]["detail"])
+
+    def test_parked_front_without_bg(self):
+        self.session("100", "interactive", "aaaaaaaa-1111", "dev-a", parkedJobId="job1")
+        _rep, rows = self.bg_rows()
+        self.assertEqual(rows, {})
+
+    def test_same_name_in_other_config_dir(self):
+        # 別の置き場の同じ name の前面とも、組が無ければ結び付けない
+        cfg = self.w.root / "cfg"
+        (cfg / "sessions").mkdir(parents=True)
+        self.session("100", "interactive", "aaaaaaaa-1111", "dev-a", folder=cfg / "sessions")
+        self.session("200", "bg", "bbbbbbbb-2222", "dev-a", jobId="job1")
+        _rep, rows = self.rows(CLAUDE_CONFIG_DIR=str(cfg))
         bg = [r for r in rows if r["name"] == "背景セッション: dev-a"]
         self.assertEqual(len(bg), 1)
         self.assertNotIn("違う", bg[0]["detail"])
 
+    def test_bg_without_job_id(self):
+        self.session("200", "bg", "bbbbbbbb-2222", "dev-a")
+        _rep, rows = self.bg_rows()
+        self.assertIn("claude stop <claude agents で出る ID>", rows["背景セッション: dev-a"]["fix"])
+
+    def test_live_bg_with_same_id_as_front(self):
+        # 前面と同じ sessionId でも、背景の記録を落とさない（ID の食い違いの行は足さない）
+        self.session("100", "interactive", "aaaaaaaa-1111", "dev-a", parkedJobId="job1")
+        self.session("200", "bg", "aaaaaaaa-1111", "dev-a", jobId="job1")
+        _rep, rows = self.bg_rows()
+        self.assertEqual(list(rows), ["背景セッション: dev-a"])
+        self.assertNotIn("違う", rows["背景セッション: dev-a"]["detail"])
+
     def test_bg_without_name(self):
         self.session("200", "bg", "bbbbbbbb-2222", None)
+        self.session("201", "bg", "dddddddd-4444", "")
         _rep, rows = self.rows()
-        self.assertEqual([r["name"] for r in rows], [self.NAME, "背景セッション: bbbbbbbb"])
+        self.assertEqual(sorted(r["name"] for r in rows), sorted([self.NAME, "背景セッション: bbbbbbbb", "背景セッション: dddddddd"]))
+
+    def test_same_folder_given_twice_is_counted_once(self):
+        self.session("200", "bg", "bbbbbbbb-2222", "dev-a", jobId="job1")
+        alias = self.w.root / "alias"
+        alias.symlink_to(self.w.home / ".claude")
+        _rep, rows = self.rows(CLAUDE_CONFIG_DIR=str(alias))
+        self.assertEqual([r["name"] for r in rows].count("背景セッション: dev-a"), 1)
 
     def test_dead_bg_is_not_counted(self):
         self.session("200", "bg", "bbbbbbbb-2222", "dev-a", alive=False)
@@ -709,7 +783,6 @@ class AgentView(unittest.TestCase):
         self.rows()
         self.assertEqual(self.settings.read_text(), before)
         self.assertEqual(sorted(p.name for p in self.sd.iterdir()), files)
-
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)
