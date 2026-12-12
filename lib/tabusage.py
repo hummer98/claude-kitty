@@ -20,16 +20,19 @@
   - 切り替えのあと、まだ応答していない止まったセッションは、前のアカウントの値を送り続ける。守りを 3 つ重ねる:
     (a) 入ってきた窓が、ほかのアカウントの記録にある、まだ戻っていない窓と同じ（戻る時刻の差が SAME_WINDOW_SEC 未満）で、
         % も同じなら採らない（窓だけでは見分けられない: A の 5 時間の窓が尽きて 30 分後に B に移ると、窓が重なる）
-    (b) 会話の記録（transcript_path）の更新時刻が switched_at より前のセッションの値は採らない（記録が無い・stat
-        できなければ採る）
+    (b) そのセッションが最後に API の応答を受けた時刻（会話の記録 transcript_path の末尾の、最後の応答の行の timestamp。
+        last_response_at）が switched_at より前なら採らない（= 切り替えのあと、まだ応答していない。記録が無い・末尾に
+        応答が無ければ「分からない」= いちばん弱い値として採る）。ファイルの更新時刻は、応答なしでも進むので使わない
     (c) 同じアカウントの中の合わせ方（merge_account）: いちばん新しく応答したセッションの値が勝つ。各セッションは
         最後の応答のときの値を送り続ける（同じ窓でも % がばらつき、止まったセッションは前の側の窓の値を送る）ので、
-        欄ごとに値を出したセッションの会話の記録の更新時刻（{窓}_as_of）を持ち、違う窓はそれより新しいときだけ置き換える。
+        欄ごとに値を出したセッションの応答の時刻（{窓}_as_of。未来は now で切る）を持ち、違う窓はそれより新しいときだけ
+        置き換える。ただし、入ってきた窓がほかのアカウントの記録の、まだ戻っていない窓と同じなら置き換えない。
         同じ窓は % の大きい方。戻る時刻を過ぎた値は採らない
   - 限界: 切り替えの直後、最初の応答までは、新しい側は「-」か前の値のまま。止まっているセッションしか無いと更新されない。
     新しい側の % が、ほかのアカウントの記録の同じ窓と同じ値（たとえば両方 100%）になると、% が変わるか窓が戻るまで採らない。
-    切り替えのあと、止まっていたセッションに入力した直後（応答の前）は、そのセッションの前の側の値が、いちばん新しい
-    ものとして一時的に入る（応答が来れば、そのセッションの本当の値で置き換わる）。
+    最後の応答が分からないセッション（末尾 1 MB に応答の行が無い・記録が読めない）の値は、欄が空か過ぎているときに入る
+    （前の側の値のこともある。次に応答の時刻の分かる値が来れば置き換わる）。いまの側の欄に違う窓の値が入っていて、
+    正しい窓がほかのアカウントの記録の窓と重なる（戻る時刻の差が 1 時間未満）と、欄の窓が戻るまで置き換わらない。
 
 表示（render。kitty/tab_bar.py が描く）:
   - アカウントごとに「ラベル 残り時間 %」（statusline.usage_text と同じ形）。窓は設定 statusline.tabbar_window（既定 7 日）。
@@ -42,6 +45,7 @@ import json
 import math
 import os
 import unicodedata
+from datetime import datetime
 from pathlib import Path
 
 from config import DEFAULT_STATUSLINE, config_path, load_statusline_config  # noqa: F401 — config_path は kitty/tab_bar.py が使う
@@ -112,26 +116,36 @@ def _values(entry):
     return {k: v for k, v in entry.items() if k != "written_at"}
 
 
-def _as_of(src, key):
+def _as_of(src, key, now):
+    """欄の as_of（読めなければ None）。未来の時刻（時計が戻った・手で書いた）は「分からない」とみる: now で切るだけでは、
+    どの応答の時刻（<= now）も勝てず、窓が戻るまで欄が固まるため。書くときは m を now で切るので、ふつうは起きない。"""
     v = src.get(f"{key}_as_of")
-    return v if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) else None
+    ok = isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v <= now
+    return v if ok else None
 
 
-def merge_account(old, rec, now, m=None):
+def merge_account(old, rec, now, m=None, others=None):
     """1 つのアカウントの前の値 old と入ってきた値 rec を窓ごとに合わせる（何も無ければ None）。
 
-    m は rec を送ったセッションの会話の記録の更新時刻（= そのセッションが最後に応答した時刻。分からなければ None）。
+    m は rec を送ったセッションが最後に API の応答を受けた時刻（last_response_at。分からなければ None。未来は now で切る）。
     各セッションは自分の最後の応答のときの値を送り続けるので、いちばん新しく応答したセッションの値を正しいとみる。
-    欄ごとに、その値を出したセッションの更新時刻を {窓}_as_of に持つ（7 日と 5 時間で別々）:
+    others は {窓: [ほかのアカウントの記録にある、まだ戻っていない窓の戻る時刻, ...]}。
+    欄ごとに、その値を出したセッションの応答の時刻を {窓}_as_of に持つ（7 日と 5 時間で別々）:
       - 欄が空・欄の窓が戻る時刻を過ぎている: 採る
       - 同じ窓（戻る時刻の差が SAME_WINDOW_SEC 未満）: % の大きい方（同じ窓の中では % は減らない）。as_of は新しい方へ進める
       - 違う窓（戻る時刻の分からない窓も、比べられないので違う窓とみる）: m が as_of より新しいときだけ置き換える。
-        m の分からない値はいちばん弱い（違う窓では、欄が空か過ぎているときだけ入る）"""
+        m の分からない値はいちばん弱い（違う窓では、欄が空か過ぎているときだけ入る）。
+        さらに、入ってきた窓がほかのアカウントの記録の、まだ戻っていない窓と同じなら（% は見ない）置き換えない。
+        この守りは置き換える道にだけ効かせる（欄が空・過ぎているときに入る道に効かせると、A の 5 時間の窓を使い切って
+        30 分後に B に移ったときのように、別々のアカウントの窓が重なったとき B の値が入らなくなる）"""
+    if m is not None:
+        m = min(m, now)
+    others = others or {}
     out = {}
     for key in USAGE_WINDOWS:
         rk, ak = f"{key}_resets_at", f"{key}_as_of"
         cands = []
-        for src, at in ((old, _as_of(old, key)), (rec, m)):
+        for src, at in ((old, _as_of(old, key, now)), (rec, m)):
             pct = _pct(src.get(key))
             if pct is None:
                 continue
@@ -151,6 +165,8 @@ def merge_account(old, rec, now, m=None):
                 pick = pick[:3] + (max(ats) if ats else None,)
             elif na is None or (oa is not None and na <= oa):
                 pick = cands[0]  # 前の値を出したセッションのほうが新しく応答している
+            elif nr is not None and any(abs(nr - r) < SAME_WINDOW_SEC for r in others.get(key, ())):
+                pick = cands[0]  # ほかのアカウントの窓の値とみる
         out[key] = pick[0]
         if pick[2] is not None and pick[1] is not None:
             out[rk] = pick[2]
@@ -190,11 +206,12 @@ def drop_others_windows(rec, doc, uuid, now):
     return out or None
 
 
-def update_accounts(old, current, rec, now, transcript_mtime=None):
+def update_accounts(old, current, rec, now, responded_at=None):
     """前の記録 old に、いまのアカウント current の値 rec（statusline.usage_record の形か None）を合わせた新しい記録。
 
-    transcript_mtime はこのセッションの会話の記録の更新時刻（分からなければ None = 採る）。old が壊れている・古い形なら
-    作り直す（switched_at は作った時刻 = 初めて動かしたとき、止まっているセッションの値は採らない）。"""
+    responded_at はこのセッションが最後に API の応答を受けた時刻（last_response_at。分からなければ None = いちばん弱い値
+    として採る）。old が壊れている・古い形なら作り直す（switched_at は作った時刻 = 初めて動かしたとき、それより前に
+    応答したきりのセッションの値は採らない）。"""
     doc = json.loads(json.dumps(old)) if valid_doc(old) else empty_doc(now)
     if doc["current"] != current:
         if doc["current"] is not None:
@@ -203,11 +220,11 @@ def update_accounts(old, current, rec, now, transcript_mtime=None):
     if current not in doc["order"]:
         doc["order"].append(current)
     entry = doc["accounts"].get(current, {})
-    stale = transcript_mtime is not None and transcript_mtime < doc["switched_at"]
+    stale = responded_at is not None and responded_at < doc["switched_at"]
     rec = None if stale else drop_others_windows(rec, doc, current, now)
     if rec:
         before = _values(entry)
-        merged = merge_account(before, rec, now, transcript_mtime)
+        merged = merge_account(before, rec, now, responded_at, _others_windows(doc, current, now))
         at = entry.get("written_at")
         recent = isinstance(at, (int, float)) and not isinstance(at, bool) and 0 <= now - at < USAGE_KEEP_SEC
         if merged is not None and (merged != before or not recent):
@@ -216,14 +233,82 @@ def update_accounts(old, current, rec, now, transcript_mtime=None):
     return doc
 
 
-def _transcript_mtime(data):
-    p = data.get("transcript_path")
-    if not isinstance(p, str) or not p:
+def _others_windows(doc, uuid, now):
+    """{窓: [ほかのアカウントの記録にある、まだ戻っていない窓の戻る時刻, ...]}（merge_account の守り）。"""
+    out = {}
+    for u, e in doc["accounts"].items():
+        if u == uuid:
+            continue
+        for key in USAGE_WINDOWS:
+            r = _epoch(e.get(f"{key}_resets_at"))
+            if _pct(e.get(key)) is not None and isinstance(r, (int, float)) and math.isfinite(r) and r >= now:
+                out.setdefault(key, []).append(r)
+    return out
+
+
+RESPONSE_TAILS = (64 * 1024, 1024 * 1024)  # 最後の応答を探す末尾の大きさ（ふつうは 64 KB で見つかる。大きなツールの結果が
+                                           # 後ろに続くときだけ 1 MB まで読む。30 秒ごと × セッションの数なので軽く）
+
+
+def _is_response(rec):
+    """API を呼んで受けた応答の行か（合成の行 = API のエラー・model "<synthetic>"、サブエージェントの行は数えない）。"""
+    if not (isinstance(rec, dict) and rec.get("type") == "assistant") or rec.get("isSidechain") or rec.get("isApiErrorMessage"):
+        return False
+    msg = rec.get("message")
+    if not isinstance(msg, dict) or not isinstance(msg.get("usage"), dict):
+        return False
+    model = msg.get("model")
+    return isinstance(model, str) and bool(model) and model != "<synthetic>"
+
+
+def _timestamp(x):
+    if not isinstance(x, str):
         return None
     try:
-        return os.stat(os.path.expanduser(p)).st_mtime
+        t = datetime.fromisoformat(x)
+    except ValueError:
+        return None
+    if t.tzinfo is None:
+        return None  # 時差の分からない時刻は使わない
+    v = t.timestamp()
+    return v if math.isfinite(v) else None
+
+
+def last_response_at(path, tails=RESPONSE_TAILS):
+    """会話の記録（jsonl）で、最後に API の応答を受けた時刻（epoch 秒）。見つからない・読めなければ None。
+
+    ファイルの更新時刻は使わない（入力・hook・連絡の受信・compact でも更新され、応答していないセッションが新しく見える）。
+    timestamp の壊れた応答の行は飛ばして、その前の応答を探す。"""
+    if not isinstance(path, str) or not path:
+        return None
+    try:
+        with open(os.path.expanduser(path), "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            for tail in tails:
+                f.seek(max(0, size - tail))
+                lines = f.read().split(b"\n")
+                if size > tail:
+                    lines = lines[1:]  # 途中から読んだ最初の行は欠けている
+                for raw in reversed(lines):
+                    if b'"assistant"' not in raw:
+                        continue
+                    try:
+                        rec = json.loads(raw)
+                    except ValueError:
+                        continue
+                    t = _timestamp(rec.get("timestamp")) if _is_response(rec) else None
+                    if t is not None:
+                        return t
+                if size <= tail:
+                    break
     except OSError:
         return None
+    return None
+
+
+def _responded_at(data):
+    return last_response_at(data.get("transcript_path"))
 
 
 def write_accounts(data, env, now, conf):
@@ -236,7 +321,7 @@ def write_accounts(data, env, now, conf):
         if current is None:
             return None
         old = _read_old(path)
-        doc = update_accounts(old, current, usage_record(data), now, _transcript_mtime(data))
+        doc = update_accounts(old, current, usage_record(data), now, _responded_at(data))
         if doc == old:
             return None
         write_json(path, doc)

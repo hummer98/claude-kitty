@@ -6,6 +6,7 @@
 import importlib.machinery
 import importlib.util
 import json
+from datetime import datetime, timezone
 import random
 import os
 import py_compile
@@ -49,6 +50,18 @@ def limits(seven=None, seven_reset=None, five=None, five_reset=None, transcript=
     return d
 
 
+def iso(t):
+    return datetime.fromtimestamp(t, timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def response(t, **over):
+    """API の応答の行（実物の形: type assistant・timestamp は UTC の ISO 8601・message に model と usage）。"""
+    rec = {"type": "assistant", "isSidechain": False, "timestamp": iso(t),
+           "message": {"model": "claude-test", "usage": {"input_tokens": 1}}}
+    rec.update(over)
+    return rec
+
+
 def doc(current, *entries):
     """entries: (uuid, % か None, 戻る時刻)。"""
     d = TU.empty_doc(NOW)
@@ -86,16 +99,19 @@ class Env(unittest.TestCase):
     def read(self):
         return json.loads(self.path.read_text())
 
-    def transcript(self, name, *owners, at=None):
-        """会話の記録（jsonl）。owners の順に session-owner の行を書く（読まないことを見るため）。更新時刻は at（既定はずっと後）。"""
+    def transcript(self, name, *owners, at=None, touched=None):
+        """会話の記録（jsonl）。owners の順に session-owner の行を書く（読まないことを見るため）。最後の応答の時刻は at
+        （既定はずっと後 = now で切られる）。ファイルの更新時刻は touched（既定 at。応答なしの更新を作るため）。"""
         p = self.d / f"{name}.jsonl"
+        t = NOW + 10 ** 6 if at is None else at
         with open(p, "w") as f:
             for u in owners:
                 f.write(json.dumps({"type": "session-owner", "accountUuid": u, "organizationUuid": ORG,
                                     "sessionId": "s-1"}) + "\n")
+            f.write(json.dumps(response(t)) + "\n")
             f.write(json.dumps({"type": "last-prompt"}) + "\n")
-        t = NOW + 10 ** 6 if at is None else at
-        os.utime(p, (t, t))
+        tt = t if touched is None else touched
+        os.utime(p, (tt, tt))
         return p
 
     def write(self, data, now=NOW, env=None, c=None):
@@ -190,7 +206,7 @@ class Record(Env):
         got = self.read()
         self.assertEqual(got["accounts"][UB]["seven_day"], 7)
         self.assertEqual(got["accounts"][UA], {"seven_day": 30, "seven_day_resets_at": NOW + LEFT,
-                                               "seven_day_as_of": NOW + 10 ** 6, "written_at": NOW})
+                                               "seven_day_as_of": NOW, "written_at": NOW})
 
     def test_stale_session_with_known_other_window_is_dropped(self):
         """(a) 切り替えのあと、止まっていたセッションが A の値を送る: A の記録に、まだ戻っていない同じ窓・同じ % があれば採らない。"""
@@ -327,6 +343,64 @@ class Record(Env):
                 h = {"seven_day": 5, "seven_day_resets_at": w1, "seven_day_as_of": bad}
                 self.assertEqual(m(h, {"seven_day": 7, "seven_day_resets_at": w2}, NOW, 1)["seven_day"], 7)
 
+    def test_touched_without_response_does_not_count(self):
+        """レビューの再現: B 8% のあと、A の値を持ったまま止まったセッションの記録が、応答なしで更新される
+        （入力・hook・連絡の受信・compact）。新しさは最後の応答の時刻で見るので、B の欄は 8% のまま。"""
+        rb, ra = NOW + 6 * 86400, NOW + LEFT
+        self.login(UB)
+        self.write({"session_name": "x"}, now=NOW)  # switched_at = NOW
+        self.write(limits(8, rb, transcript=self.transcript("b", at=NOW + 100)), now=NOW + 110)
+        stopped = self.transcript("a", at=NOW - 3600, touched=NOW + 500)
+        for t in (NOW + 510, NOW + 4 * 3600):
+            self.write(limits(95, ra, transcript=stopped), now=t)
+            got = self.read()["accounts"][UB]
+            self.assertEqual((got["seven_day"], got["seven_day_resets_at"], got["seven_day_as_of"]), (8, rb, NOW + 100))
+
+    def test_switch_back_input_to_stopped_session_does_not_count(self):
+        """B → A に戻した直後に、止まっていた B のセッションに入力しても（記録は更新、応答はまだ）、A の欄に入らない。"""
+        rb = NOW + 6 * 86400
+        self.login(UA)
+        self.write({"session_name": "x"}, now=NOW)
+        self.login(UB)
+        self.write(limits(20, rb, transcript=self.transcript("b", at=NOW + 50)), now=NOW + 60)
+        self.login(UA)
+        self.write({"session_name": "x"}, now=NOW + 100)
+        typed = self.transcript("b", at=NOW + 50, touched=NOW + 120)
+        self.write(limits(20, rb, transcript=typed), now=NOW + 130)
+        self.assertEqual(self.read()["accounts"][UA], {})
+
+    def test_future_times_do_not_freeze(self):
+        """未来の時刻: m は now で切る。記録の as_of が未来なら「分からない」とみて、応答の時刻の分かる値で置き換える。"""
+        w1, w2 = NOW + LEFT, NOW + 6 * 86400
+        d = TU.update_accounts({}, UB, {"seven_day": 5, "seven_day_resets_at": w1}, NOW, NOW + 10 ** 6)
+        self.assertEqual(d["accounts"][UB]["seven_day_as_of"], NOW)
+        self.assertEqual(TU.merge_account({}, {"seven_day": 5, "seven_day_resets_at": w1}, NOW, NOW + 9)["seven_day_as_of"], NOW)
+        old = {"seven_day": 5, "seven_day_resets_at": w1, "seven_day_as_of": NOW + 10 ** 6}
+        got = TU.merge_account(old, {"seven_day": 7, "seven_day_resets_at": w2}, NOW + 100, NOW + 50)
+        self.assertEqual(got, {"seven_day": 7, "seven_day_resets_at": w2, "seven_day_as_of": NOW + 50})
+
+    def test_replacing_with_other_accounts_live_window_is_refused(self):
+        """違う窓で置き換える道だけ: 入ってきた窓が、ほかのアカウントの記録の、まだ戻っていない窓と同じなら採らない（% は見ない）。"""
+        w_a, w_b = NOW + LEFT, NOW + 6 * 86400
+        field = {"seven_day": 8, "seven_day_resets_at": w_b, "seven_day_as_of": NOW}
+        others = {"seven_day": [w_a]}
+        m = TU.merge_account
+        self.assertEqual(m(field, {"seven_day": 41, "seven_day_resets_at": w_a + 600}, NOW + 10, NOW + 5, others), field)
+        # ほかのアカウントの窓と重ならなければ置き換える
+        self.assertEqual(m(field, {"seven_day": 41, "seven_day_resets_at": w_a + 3600}, NOW + 10, NOW + 5, others)["seven_day"], 41)
+        # 欄が空・過ぎているときは効かせない（5 時間の窓が重なる切り替え）
+        self.assertEqual(m({}, {"seven_day": 41, "seven_day_resets_at": w_a}, NOW + 10, NOW + 5, others)["seven_day"], 41)
+        past = dict(field, seven_day_resets_at=NOW - 1)
+        self.assertEqual(m(past, {"seven_day": 41, "seven_day_resets_at": w_a}, NOW + 10, NOW + 5, others)["seven_day"], 41)
+        # update_accounts から: 相手の窓が戻っていれば比べない
+        d = doc(UB, (UA, 41, w_a), (UB, None, None))
+        d["accounts"][UB] = dict(field)
+        got = TU.update_accounts(d, UB, {"seven_day": 42, "seven_day_resets_at": w_a + 60}, NOW + 10, NOW + 5)
+        self.assertEqual(got["accounts"][UB]["seven_day"], 8)
+        got = TU.update_accounts(d, UB, {"seven_day": 42, "seven_day_resets_at": w_a + 60}, w_a + 1, w_a)
+        self.assertEqual(got["accounts"][UB]["seven_day"], 42)
+
+
     def test_stale_session_before_switch_is_dropped(self):
         """(b) A の記録が無くても、会話の記録の更新が切り替えに気づいた時刻より前のセッションの値は採らない。"""
         self.login(UA)
@@ -340,9 +414,9 @@ class Record(Env):
         # 境目: 切り替えに気づいた時刻ちょうどに更新された記録は採る（1 秒前は採らない）
         d = self.read()
         self.assertEqual(TU.update_accounts(d, UB, {"seven_day": 6, "seven_day_resets_at": NOW + 86400}, NOW + 200,
-                                            transcript_mtime=NOW + 99)["accounts"][UB], {})
+                                            responded_at=NOW + 99)["accounts"][UB], {})
         self.assertEqual(TU.update_accounts(d, UB, {"seven_day": 6, "seven_day_resets_at": NOW + 86400}, NOW + 200,
-                                            transcript_mtime=NOW + 100)["accounts"][UB]["seven_day"], 6)
+                                            responded_at=NOW + 100)["accounts"][UB]["seven_day"], 6)
         # 記録の無い・stat できないセッションの値は採る
         self.write(limits(8, NOW + 5 * 86400, transcript=self.d / "gone.jsonl"), now=NOW + 300)
         self.assertEqual(self.read()["accounts"][UB]["seven_day"], 8)
@@ -894,6 +968,63 @@ class TabBarSkin(Env):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         py_compile.compile(str(TAB_BAR), cfile=str(Path(tmp.name) / "t.pyc"), doraise=True)
+
+
+class ResponseTime(unittest.TestCase):
+    """last_response_at: 会話の記録の末尾から、最後に API の応答を受けた時刻を読む。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.p = Path(self.tmp.name) / "t.jsonl"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def put(self, *lines):
+        self.p.write_bytes(b"".join((x if isinstance(x, bytes) else json.dumps(x).encode()) + b"\n" for x in lines))
+        return str(self.p)
+
+    def test_lines_after_the_response(self):
+        p = self.put(response(NOW - 50), response(NOW), {"type": "user", "timestamp": iso(NOW + 5)},
+                     {"type": "system", "subtype": "stop_hook_summary", "timestamp": iso(NOW + 6)},
+                     {"type": "attachment", "timestamp": iso(NOW + 7)}, {"type": "last-prompt"}, b"{broken")
+        self.assertEqual(TU.last_response_at(p), NOW)
+
+    def test_synthetic_and_other_lines_do_not_count(self):
+        for bad in (response(NOW + 9, message={"model": "<synthetic>", "usage": {"input_tokens": 0}}),
+                    response(NOW + 9, isApiErrorMessage=True),
+                    response(NOW + 9, isSidechain=True),
+                    response(NOW + 9, message={"model": "claude-test"}),
+                    response(NOW + 9, message={"usage": {"input_tokens": 1}}),
+                    response(NOW + 9, type="user", message={"role": "assistant", "model": "claude-test",
+                                                            "usage": {"input_tokens": 1}}),
+                    response(NOW + 9, timestamp="garbage"),
+                    response(NOW + 9, timestamp="2026-12-13T00:00:00"),  # 時差が無い
+                    response(NOW + 9, timestamp=NOW + 9)):
+            with self.subTest(bad=bad):
+                self.assertEqual(TU.last_response_at(self.put(response(NOW), bad)), NOW)
+
+    def test_first_line_of_partial_read_is_dropped(self):
+        late = json.dumps(response(NOW + 9)).encode()
+        user = json.dumps({"type": "user"}).encode()
+        p = self.put(response(NOW), b"XXXX" + late, user)
+        self.assertEqual(TU.last_response_at(p, tails=(len(late) + len(user) + 2, 10 ** 6)), NOW)
+
+    def test_second_tail_and_not_found(self):
+        pad = [{"type": "user", "pad": "x" * 100}] * 5
+        p = self.put(response(NOW), *pad)
+        self.assertEqual(TU.last_response_at(p, tails=(200, 2000)), NOW)
+        self.assertIsNone(TU.last_response_at(p, tails=(200, 400)))
+        self.assertIsNone(TU.last_response_at(self.put({"type": "user"})))
+        self.assertIsNone(TU.last_response_at(self.put()))
+        for bad in (None, "", 3, str(Path(self.tmp.name) / "gone.jsonl"), self.tmp.name):
+            with self.subTest(bad=bad):
+                self.assertIsNone(TU.last_response_at(bad))
+
+    def test_file_mtime_is_not_used(self):
+        p = self.put(response(NOW))
+        os.utime(p, (NOW + 999, NOW + 999))
+        self.assertEqual(TU.last_response_at(p), NOW)
 
 
 if __name__ == "__main__":
