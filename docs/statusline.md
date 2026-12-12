@@ -121,7 +121,7 @@ claude-waits add usage-5h-back --role main --repeat --expires never --every 2m \
 claude-statusline が動くたびに、そのセッションの値を `$XDG_STATE_HOME/claude-kitty/usage-accounts.json`（設定 `statusline.usage_accounts_file`）に、アカウントごとに分けて残します。usage.json と `claude-statusline usage` は今までどおりです。
 
 - 値がどのアカウントのものかは、そのセッションの会話の記録（`transcript_path`）の最後の `{"type": "session-owner", "accountUuid": …}` の行で決めます。動いているセッションは、別のセッションで `/login` しても起動したときのアカウントのまま動くので、`.claude.json`（最後にログインしたアカウント）では決められません。ステータス行の入力の JSON には、アカウントの情報がありません。
-- 記録が読めない・その行が無いときだけ、`<CLAUDE_CONFIG_DIR か HOME>/.claude.json` の `oauthAccount.accountUuid` で決めます。そのとき、ほかのアカウントの同じ窓（戻る時刻の差が 1 時間未満）と同じ % の値は、取り違えの写りとみて採りません。
+- `transcript_path` が無い・記録が読めないときだけ、`<CLAUDE_CONFIG_DIR か HOME>/.claude.json` の `oauthAccount.accountUuid` で決めます。そのときだけ、ほかのアカウントの同じ窓（戻る時刻の差が 1 時間未満）と同じ % の値は、取り違えの写りとみて採りません。記録は読めたのに持ち主の行が見つからない（末尾 1 MB を超える 1 行の向こうなど）ときは、値を書きません（「いまの側」だけ直します）。
 - 「いまログインしている側」は `.claude.json` の側です。どちらからもアカウントが分からないとき（API キーで使っているなど）は、この記録を書きません。
 - 同じアカウントの値が違う窓を言ってきたら、入ってきた方を採ります（usage.json の「戻る時刻の新しい方」と違い、誤って入った値が居座らないように）。同じ窓の中では % の大きい方、戻る時刻を過ぎた値は採りません。
 - 残すのは accountUuid、7 日と 5 時間の % と戻る時刻、書いた時刻、初めて見た順、いまのアカウントだけです。メールアドレスや氏名は書きません。

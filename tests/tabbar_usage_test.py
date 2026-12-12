@@ -25,6 +25,7 @@ TAB_BAR = ROOT / "kitty" / "tab_bar.py"
 NOW = 1_800_000_000
 UA = "0a0a0a0a-1111-4111-8111-000000000001"  # 作りもの
 UB = "0b0b0b0b-2222-4222-8222-000000000002"
+ORG = "0c0c0c0c-3333-4333-8333-000000000003"  # 組織の ID（アカウントの ID と別。記録に写らないことを見る）
 LEFT = 2 * 86400 + 4 * 3600 + 59  # 「2d4h」
 
 
@@ -75,7 +76,7 @@ class Env(unittest.TestCase):
     def login(self, uuid, where=None, extra=None):
         """.claude.json に作りもののアカウントを書く（メール・氏名も入れて、記録に写らないことを見る）。"""
         oa = {"accountUuid": uuid, "emailAddress": "someone@example.invalid", "displayName": "Someone",
-              "organizationName": "Example Org"}
+              "organizationName": "Example Org", "organizationUuid": ORG}
         oa.update(extra or {})
         (where or self.home).mkdir(parents=True, exist_ok=True)
         (where or self.home).joinpath(".claude.json").write_text(json.dumps({"numStartups": 3, "oauthAccount": oa}))
@@ -90,7 +91,7 @@ class Env(unittest.TestCase):
             for u in owners:
                 for _ in range(filler):
                     f.write(json.dumps({"type": "assistant", "message": {"content": "x" * 500}}) + "\n")
-                f.write(json.dumps({"type": "session-owner", "accountUuid": u, "organizationUuid": UB,
+                f.write(json.dumps({"type": "session-owner", "accountUuid": u, "organizationUuid": ORG,
                                     "sessionId": "s-1"}) + "\n")
             f.write(json.dumps({"type": "last-prompt"}) + "\n")
         return p
@@ -123,8 +124,9 @@ class Record(Env):
     def test_no_personal_info_in_file(self):
         self.login(UA)
         self.write(limits(10, NOW + LEFT))
+        self.write(limits(11, NOW + LEFT, transcript=self.transcript("t", UA)), now=NOW + 100)
         text = self.path.read_text()
-        for s in ("someone@example.invalid", "Someone", "Example Org", "email", "displayName"):
+        for s in ("someone@example.invalid", "Someone", "Example Org", "email", "displayName", ORG, "0c0c", "s-1"):
             self.assertNotIn(s, text)
 
     def test_unknown_account_writes_nothing(self):
@@ -222,6 +224,72 @@ class Record(Env):
         self.assertEqual(TU.session_owner(str(big)), UB)
         self.assertIsNone(TU.session_owner(str(self.d / "none.jsonl")))
         self.assertIsNone(TU.session_owner(None))
+
+    def test_owner_line_type_is_checked(self):
+        """本文の中に session-owner と accountUuid の文字があっても、type の違う行は持ち主にしない。"""
+        p = self.d / "t.jsonl"
+        with open(p, "w") as f:
+            f.write(json.dumps({"type": "session-owner", "accountUuid": UA}) + "\n")
+            f.write(json.dumps({"type": "user", "accountUuid": UB, "kind": "session-owner"}) + "\n")  # 本文に見せかけた行
+            f.write(json.dumps({"type": "assistant", "message": {"type": "session-owner", "accountUuid": UB}}) + "\n")
+        self.assertEqual(TU.read_owner(str(p)), ("found", UA))
+
+    def test_resume_with_other_account_last_line_wins(self):
+        t = self.transcript("t", UA, UA, UB)  # resume で持ち主が変わった記録
+        self.login(UA)
+        self.write(limits(33, NOW + LEFT, transcript=t))
+        got = self.read()
+        self.assertEqual(got["accounts"][UB]["seven_day"], 33)
+        self.assertEqual(got["accounts"][UA], {})
+
+    def test_first_partial_line_is_dropped(self):
+        """末尾から途中まで読んだ最初の行は、欠けた行として捨てる（行の後半だけを持ち主に読まない）。"""
+        p = self.d / "t.jsonl"
+        owner = json.dumps({"type": "session-owner", "accountUuid": UB})
+        tail_owner = json.dumps({"type": "session-owner", "accountUuid": UA})
+        with open(p, "w") as f:
+            f.write(tail_owner + "\n")
+            f.write("x" * 100 + owner + "\n")  # 途中から読むと、ちょうど owner の行に見える
+        size = p.stat().st_size
+        self.assertEqual(TU.read_owner(str(p), tails=(len(owner) + 1,)), ("missing", None))
+        self.assertEqual(TU.read_owner(str(p), tails=(len(owner) + 1, size)), ("found", UA))
+
+    def test_owner_missing_in_readable_transcript_writes_no_values(self):
+        """記録は読めるのに持ち主の行が見つからない（1 MB を超える行の向こう）: 値は書かず、current と order だけ。"""
+        self.login(UA)
+        self.write(limits(30, NOW + LEFT), now=NOW)  # A の値（.claude.json で決めた）
+        self.login(UB)
+        big = self.d / "big.jsonl"
+        with open(big, "w") as f:
+            f.write(json.dumps({"type": "session-owner", "accountUuid": UA}) + "\n")
+            f.write(json.dumps({"type": "assistant", "message": {"content": "x" * (1100 * 1024)}}) + "\n")
+        self.assertEqual(TU.read_owner(str(big)), ("missing", None))
+        self.write(limits(70, NOW + 6 * 86400, transcript=big), now=NOW + 100)
+        got = self.read()
+        self.assertEqual((got["current"], got["order"]), (UB, [UA, UB]))
+        self.assertEqual(got["accounts"][UB], {})        # いまの側として「-」で出る
+        self.assertEqual(got["accounts"][UA]["seven_day"], 30)
+        # transcript_path が無い・読めないときだけ .claude.json の側に書く
+        self.write(limits(71, NOW + 6 * 86400, transcript=self.d / "gone.jsonl"), now=NOW + 200)
+        self.assertEqual(self.read()["accounts"][UB]["seven_day"], 71)
+
+    def test_current_none_keeps_previous(self):
+        self.login(UA)
+        self.write(limits(30, NOW + LEFT), now=NOW)
+        (self.home / ".claude.json").unlink()
+        self.write(limits(40, NOW + LEFT, transcript=self.transcript("b", UB)), now=NOW + 100)
+        got = self.read()
+        self.assertEqual(got["current"], UA)
+        self.assertEqual(got["accounts"][UB]["seven_day"], 40)
+
+    def test_copies_kept_when_owner_is_known(self):
+        """session-owner で持ち主が分かった値は、ほかのアカウントと同じ窓・同じ % でも採る（両方 0% など）。"""
+        self.login(UB)
+        self.write(limits(0, NOW + 6 * 86400, 0, NOW + 3600, transcript=self.transcript("a", UA)), now=NOW)
+        self.write(limits(0, NOW + 6 * 86400, 0, NOW + 3600, transcript=self.transcript("b", UB)), now=NOW + 10)
+        got = self.read()["accounts"]
+        self.assertEqual((got[UA]["five_hour"], got[UB]["five_hour"]), (0, 0))
+        self.assertEqual(got[UB]["seven_day"], 0)
 
     def test_fallback_drops_copy_of_other_account(self):
         """記録の持ち主が分からないとき（.claude.json で決める）: ほかのアカウントと同じ窓・同じ % の値は採らない。"""
@@ -643,6 +711,25 @@ class TabBarSkin(Env):
         self.opts = FakeOpts(style="fade")  # custom をやめたらタイマーを止める
         self.m.tick(7)
         self.assertEqual(self.timers, [])
+
+    def test_window_not_drawn_is_forgotten(self):
+        marked = []
+
+        class Boss:
+            all_tab_managers = [TM(1, marked)]
+        self.m.get_boss = lambda: Boss()
+        self.draw(wid=1)
+        self.assertIn(1, self.m._state().drawn)
+        self.opts = FakeOpts(align="center")  # この窓では描かなくなった
+        self.draw(wid=1)
+        self.assertNotIn(1, self.m._state().drawn)
+        self.opts = FakeOpts()
+        self.path.write_text(json.dumps(doc(UA, (UA, 77, None))))
+        os.utime(self.path, ns=(3, 3))
+        self.m.tick(7)
+        self.assertEqual(marked, [])  # 描いていない窓に描き直しを頼まない
+        self.draw(wid=1, edge="left")
+        self.assertNotIn(1, self.m._state().drawn)
 
     def test_tick_does_nothing_before_first_draw(self):
         calls = []

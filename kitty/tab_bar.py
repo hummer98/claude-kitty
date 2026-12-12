@@ -173,15 +173,15 @@ def _ensure_timer():
 
 def _draw_right(draw_data, screen):
     st = _state()
-    if draw_data.tab_bar_edge not in ("top", "bottom"):
-        return
-    if get_options().tab_bar_align not in ("start", "left"):
+    wid = getattr(draw_data, "os_window_id", 0)
+    if draw_data.tab_bar_edge not in ("top", "bottom") or get_options().tab_bar_align not in ("start", "left"):
+        st.drawn.pop(wid, None)  # この窓には描かない: タイマーで描き直しを頼み続けない
         return
     _ensure_timer()
     last = screen.columns - 1  # 最後の桁は空けておく（kitty が最後のタブのあとを erase_in_line で消すのはカーソルの桁から）
     avail = last - screen.cursor.x - GAP
     ps = _pieces(avail)
-    st.drawn[getattr(draw_data, "os_window_id", 0)] = (avail, "".join(t for t, _ in ps))
+    st.drawn[wid] = (avail, "".join(t for t, _ in ps))  # 何も出さないときも残す（記録が現れたら描き直す）
     if not ps:
         return
     tu = _lib()
