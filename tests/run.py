@@ -4055,6 +4055,7 @@ SIDE_TESTS = {
     "active_test": "Active",
     "waitfor_test": "WaitFor",
     "statusline_test": "Statusline",
+    "tabbar_usage_test": "TabbarUsage",
     "prompt_suffix_test": "PromptSuffix",
     "waits_test": "Waits",
     "records_test": "Records",

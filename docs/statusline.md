@@ -101,6 +101,62 @@ claude-waits add usage-5h-back --role main --repeat --expires never --every 2m \
 - `--file` を渡すときは、組の 2 つに同じ `--file` を書く。
 - jq で読むなら `jq -e '.seven_day >= 96' ~/.local/state/claude-kitty/usage.json` でもよい（前の窓の値の扱いは無い）。
 
+## タブバーの使用量（アカウントごと）
+
+1 台で 2 つの Claude のアカウントに交互にログインして使う（同じ `~/.claude`。片方の週の枠が尽きそうになったら、もう片方に切り替える）ときに、どちらに何 % 残っていて、いつ戻るかを、kitty のタブバーの右の余白に右寄せで出します。
+
+```
+ dev-a   dev-b                                   A 2d4h 41.2%  B 6d1h 88%
+```
+
+- アカウントごとに「名前 残り時間 %」。残り時間と % の形は、ステータス行の週の使用量と同じです。窓は設定 `statusline.tabbar_window`（既定は 7 日）。
+- 並びは名前の順で固定（切り替えても左右は入れ替わりません）。
+- いまログインしているアカウントは名前が太字。ほかのアカウントは「最後に見た値」なので、全体が薄い色です。
+- 戻る時刻を過ぎた窓は、古い % を出さずに `reset`（正確な値は、そのアカウントで次の応答を受けるまで分かりません）。まだ値を見ていないアカウントは `-`。
+- % の色はステータス行の週の使用量と同じ（`weekly_thresholds` / `weekly_colors`。既定は 86 % から橙、96 % から赤）。
+- タブが多くて右に入らないときは、残り時間を省いた短い形（`A 41%  B 88%`）、それでも入らなければ何も出しません（タブを優先）。
+
+### 記録（usage-accounts.json）
+
+claude-statusline が動くたびに、いまログインしているアカウントの値を `$XDG_STATE_HOME/claude-kitty/usage-accounts.json`（設定 `statusline.accounts_file`）に、アカウントごとに分けて残します。usage.json と `claude-statusline usage` は今までどおりです。
+
+- アカウントは `<CLAUDE_CONFIG_DIR か HOME>/.claude.json` の `oauthAccount.accountUuid` で見分けます（ステータス行の入力の JSON には、アカウントの情報がありません）。分からないとき（ファイルが読めない・API キーで使っている）は、この記録を書きません。
+- 残すのは accountUuid、7 日と 5 時間の % と戻る時刻、書いた時刻、初めて見た順、いまのアカウントと切り替えた時刻だけです。メールアドレスや氏名は書きません。
+- 切り替えたあと、止まっているセッションは前のアカウントの値を送り続けます。会話の記録（`transcript_path`）の更新が切り替えより前のセッションの値は採りません。
+
+### 名前（account_labels）
+
+既定の名前は、初めて見た順に `A`・`B`…（順番は記録に残すので入れ替わりません）。メールアドレスは使いません。名前を付けるなら、設定に accountUuid の頭（4 文字以上）を書きます。
+
+```json
+{"statusline": {"account_labels": {"1a2b3c4d": "main", "5e6f7a8b": "sub"}}}
+```
+
+accountUuid の頭は `jq -r '.oauthAccount.accountUuid[0:8]' ~/.claude.json` で出ます。
+
+### 入れ方（kitty）
+
+1. `kitty/tab_bar.py` を kitty の設定フォルダにリンクする（写しではなくリンク。lib をリンクの先から探すため）。
+   ```sh
+   ln -s /path/to/claude-kitty/kitty/tab_bar.py ~/.config/kitty/tab_bar.py
+   ```
+2. kitty.conf に足す。
+   ```
+   tab_bar_style custom
+   ```
+   タブは kitty の既定（`fade`）の見た目のまま描きます。タブが 1 つのときもタブバーを出すなら `tab_bar_min_tabs 1` も足す（既定は 2 で、タブが 1 つだとタブバーごと出ない）。
+3. kitty を起動し直す（設定の読み直しでも効くはずですが、未確認。`tab_bar.py` を書き換えたあとの読み直しは、kitty が前の関数を使ったまま 1 回目の読み直しを終えるので、2 回要ります。lib の書き換えは kitty の起動し直しで効きます）。
+
+- 右に出すのは、タブバーが上か下にあり、`tab_bar_align` が `start`（既定）のときだけです（縦のタブバーと、タブを右や中央に寄せる設定では出しません）。
+- 描くたびに外のコマンドは呼びません。記録と設定のファイルを、変更時刻か大きさが変わったときだけ読み直します。残り時間は 30 秒ごとに作り直し、変わったときだけタブバーを描き直させます（kitty の中のタイマー）。
+- 記録が無い・壊れている・古い形のときや、lib が見つからないときは、右に何も描かず、タブはふつうに描きます。
+- kitty と Claude Code で `XDG_STATE_HOME` が違うと、別のファイルを見ます（どちらも設定していなければ `~/.local/state`）。そのときは `accounts_file` に絶対パスを書く。
+
+### 限界
+
+- ログインしていない側のアカウントの値は、取りに行けません。出すのは最後にログインしていたときの値で、ほかの PC で使われていれば実際は増えています。戻る時刻は変わらないので、過ぎていれば `reset` と出します。
+- `CLAUDE_CONFIG_DIR` を分けて 2 つのアカウントを同時に使うと、「いまのアカウント」は最後に書いた方になります。
+
 ## 入れ方（任意）
 
 `~/.claude/settings.json`（`$CLAUDE_CONFIG_DIR`）に足します。**`statusLine` は 1 つしか持てません。** 既に自分の `statusLine` があるなら、置き換える前にその `command` を控えておいてください（中身のスクリプトに claude-statusline に無い項目があれば、そのスクリプトから `claude-statusline` を呼んで後ろに足すこともできる）。

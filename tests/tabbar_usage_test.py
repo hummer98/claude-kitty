@@ -1,0 +1,557 @@
+#!/usr/bin/env python3
+"""アカウントごとの使用量（lib/tabusage.py）と kitty のタブバーの皮（kitty/tab_bar.py）の単体テスト。
+
+一時の HOME・XDG_STATE_HOME・設定ファイルだけを使う。accountUuid は作りもの。
+"""
+import importlib.machinery
+import importlib.util
+import json
+import os
+import py_compile
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "lib"))
+import statusline as SL  # noqa: E402
+import tabusage as TU  # noqa: E402
+from config import DEFAULT_STATUSLINE, load_statusline_config  # noqa: E402
+
+BIN = ROOT / "bin" / "claude-statusline"
+TAB_BAR = ROOT / "kitty" / "tab_bar.py"
+NOW = 1_800_000_000
+UA = "0a0a0a0a-1111-4111-8111-000000000001"  # 作りもの
+UB = "0b0b0b0b-2222-4222-8222-000000000002"
+LEFT = 2 * 86400 + 4 * 3600 + 59  # 「2d4h」
+
+
+def conf(**kw):
+    c = json.loads(json.dumps(DEFAULT_STATUSLINE))
+    c.update(kw)
+    return c
+
+
+def limits(seven=None, seven_reset=None, five=None, five_reset=None, transcript=None):
+    rl = {}
+    if seven is not None:
+        rl["seven_day"] = {"used_percentage": seven, "resets_at": seven_reset}
+    if five is not None:
+        rl["five_hour"] = {"used_percentage": five, "resets_at": five_reset}
+    d = {"session_name": "x", "rate_limits": rl}
+    if transcript:
+        d["transcript_path"] = str(transcript)
+    return d
+
+
+def doc(current, *entries):
+    """entries: (uuid, % か None, 戻る時刻)。"""
+    d = TU.empty_doc()
+    d["current"] = current
+    for u, pct, reset in entries:
+        d["order"].append(u)
+        d["accounts"][u] = {} if pct is None else {"seven_day": pct, "seven_day_resets_at": reset, "written_at": NOW}
+    return d
+
+
+class Env(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.d = Path(self.tmp.name)
+        self.home = self.d / "home"
+        self.home.mkdir()
+        self.cfg = self.d / "config.json"
+        self.env = {"HOME": str(self.home), "CLAUDE_KITTY_CONFIG": str(self.cfg), "XDG_STATE_HOME": str(self.d / "state"),
+                    "XDG_RUNTIME_DIR": str(self.d / "run"), "KITTY_CONFIG_DIRECTORY": str(self.d / "nokitty"),
+                    "PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+        self.path = self.d / "state" / "claude-kitty" / "usage-accounts.json"
+        self.usage = self.d / "state" / "claude-kitty" / "usage.json"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def login(self, uuid, where=None, extra=None):
+        """.claude.json に作りもののアカウントを書く（メール・氏名も入れて、記録に写らないことを見る）。"""
+        oa = {"accountUuid": uuid, "emailAddress": "someone@example.invalid", "displayName": "Someone",
+              "organizationName": "Example Org"}
+        oa.update(extra or {})
+        (where or self.home).mkdir(parents=True, exist_ok=True)
+        (where or self.home).joinpath(".claude.json").write_text(json.dumps({"numStartups": 3, "oauthAccount": oa}))
+
+    def read(self):
+        return json.loads(self.path.read_text())
+
+    def write(self, data, now=NOW, env=None, c=None):
+        return TU.write_accounts(data, env or self.env, now, c or conf())
+
+
+class Record(Env):
+    def test_two_accounts_alternate_without_overwriting(self):
+        self.login(UA)
+        self.assertEqual(self.write(limits(41.2, NOW + LEFT, 3, NOW + 600)), self.path)
+        self.login(UB)
+        self.write(limits(90, NOW + 5 * 86400), now=NOW + 100)
+        got = self.read()
+        self.assertEqual(got["current"], UB)
+        self.assertEqual(got["order"], [UA, UB])
+        self.assertEqual(got["switched_at"], NOW + 100)
+        self.assertEqual(got["accounts"][UA], {"seven_day": 41.2, "seven_day_resets_at": NOW + LEFT, "five_hour": 3,
+                                               "five_hour_resets_at": NOW + 600, "written_at": NOW})
+        self.assertEqual(got["accounts"][UB], {"seven_day": 90, "seven_day_resets_at": NOW + 5 * 86400, "written_at": NOW + 100})
+        # A に戻る: A の値を更新し、B は残す。並び（order）は変わらない
+        self.login(UA)
+        self.write(limits(45, NOW + LEFT), now=NOW + 200)
+        got = self.read()
+        self.assertEqual((got["current"], got["order"]), (UA, [UA, UB]))
+        self.assertEqual(got["accounts"][UA]["seven_day"], 45)
+        self.assertEqual(got["accounts"][UB]["seven_day"], 90)
+        self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
+
+    def test_no_personal_info_in_file(self):
+        self.login(UA)
+        self.write(limits(10, NOW + LEFT))
+        text = self.path.read_text()
+        for s in ("someone@example.invalid", "Someone", "Example Org", "email", "displayName"):
+            self.assertNotIn(s, text)
+
+    def test_unknown_account_writes_nothing(self):
+        cases = {
+            "no file": None,
+            "broken": "{broken",
+            "not object": "[1]",
+            "api key (no oauthAccount)": json.dumps({"numStartups": 1}),
+            "oauthAccount null": json.dumps({"oauthAccount": None}),
+            "no uuid": json.dumps({"oauthAccount": {"emailAddress": "someone@example.invalid"}}),
+            "bad uuid": json.dumps({"oauthAccount": {"accountUuid": "../../x"}}),
+            "uuid not str": json.dumps({"oauthAccount": {"accountUuid": 12}}),
+        }
+        for name, content in cases.items():
+            with self.subTest(name=name):
+                f = self.home / ".claude.json"
+                if content is None:
+                    f.unlink(missing_ok=True)
+                else:
+                    f.write_text(content)
+                self.assertIsNone(TU.account_uuid(self.env))
+                self.assertIsNone(self.write(limits(10, NOW + LEFT)))
+                self.assertFalse(self.path.exists())
+
+    def test_claude_config_dir_is_read_and_file_is_shared(self):
+        acc = self.d / "acc"
+        self.login(UB, where=acc)
+        self.login(UA)
+        env = dict(self.env, CLAUDE_CONFIG_DIR=str(acc))
+        self.assertEqual(TU.account_uuid(env), UB)
+        self.assertEqual(TU.accounts_path(env, conf()), self.path)  # 置き場は CLAUDE_CONFIG_DIR で分けない
+        self.write(limits(20, NOW + LEFT), env=env)
+        self.assertEqual(self.read()["current"], UB)
+
+    def test_uuid_is_lowercased(self):
+        self.login(UA.upper())
+        self.assertEqual(TU.account_uuid(self.env), UA)
+
+    def test_no_rate_limits_still_marks_current(self):
+        self.login(UA)
+        self.write(limits(30, NOW + LEFT))
+        self.login(UB)
+        self.write({"session_name": "x"}, now=NOW + 10)  # 切り替えた直後で、まだ応答が無い
+        got = self.read()
+        self.assertEqual(got["current"], UB)
+        self.assertEqual(got["accounts"][UB], {})
+        self.assertEqual(got["accounts"][UA]["seven_day"], 30)
+
+    def test_stale_session_after_switch_is_ignored(self):
+        old_t, new_t = self.d / "old.jsonl", self.d / "new.jsonl"
+        old_t.write_text("")
+        new_t.write_text("")
+        os.utime(old_t, (NOW + 50, NOW + 50))   # 切り替えより前に最後の応答
+        os.utime(new_t, (NOW + 150, NOW + 150))
+        self.login(UA)
+        self.write(limits(30, NOW + LEFT, transcript=old_t), now=NOW)
+        self.login(UB)
+        self.write(limits(30, NOW + LEFT, transcript=old_t), now=NOW + 100)  # 止まっているセッションは A の値を送り続ける
+        self.assertEqual(self.read()["accounts"][UB], {})
+        self.write(limits(5, NOW + 6 * 86400, transcript=new_t), now=NOW + 160)  # 切り替えのあとに応答のあったセッション
+        self.assertEqual(self.read()["accounts"][UB]["seven_day"], 5)
+        self.assertEqual(self.read()["accounts"][UA]["seven_day"], 30)
+
+    def test_same_content_not_rewritten_within_60s(self):
+        self.login(UA)
+        self.assertIsNotNone(self.write(limits(30, NOW + LEFT)))
+        self.assertIsNone(self.write(limits(30, NOW + LEFT), now=NOW + 30))
+        self.assertIsNotNone(self.write(limits(30, NOW + LEFT), now=NOW + 61))
+        self.assertEqual(self.read()["accounts"][UA]["written_at"], NOW + 61)
+
+    def test_broken_or_old_file_is_rebuilt(self):
+        self.login(UA)
+        self.path.parent.mkdir(parents=True)
+        for old in ("{broken", "[1]", json.dumps({"version": 0, "accounts": {}}),
+                    json.dumps({"version": 1, "current": UA, "order": "x", "accounts": {}})):
+            with self.subTest(old=old):
+                self.path.write_text(old)
+                self.assertEqual(self.write(limits(30, NOW + LEFT)), self.path)
+                self.assertEqual(self.read()["order"], [UA])
+
+    def test_disabled_and_custom_place(self):
+        self.login(UA)
+        for v in (False, None):
+            with self.subTest(v=v):
+                self.assertIsNone(self.write(limits(30), c=conf(accounts_file=v)))
+        self.assertFalse(self.path.exists())
+        self.assertEqual(self.write(limits(30), c=conf(accounts_file="~/a/acc.json")), self.home / "a" / "acc.json")
+
+    def test_unwritable_place_does_not_raise(self):
+        self.login(UA)
+        blocker = self.d / "file"
+        blocker.write_text("")
+        self.assertIsNone(self.write(limits(30), c=conf(accounts_file=str(blocker / "x.json"))))
+        log = self.d / "run" / "claude-statusline" / "errors.log"
+        self.assertIn("accounts_file", log.read_text())
+
+
+class Cli(Env):
+    """claude-statusline からの書き出し。既存の行・usage.json・claude-statusline usage は変わらない。"""
+
+    def cli(self, data):
+        r = subprocess.run([str(BIN)], input=json.dumps(data).encode(), env=self.env, capture_output=True, timeout=20)
+        return r.returncode, r.stdout.decode()
+
+    def test_line_and_usage_json_unchanged(self):
+        self.cfg.write_text(json.dumps({"statusline": {"weekly_roles": ["*"]}}))
+        data = limits(41.2, NOW + 10 ** 7, 3)
+        self.assertEqual(self.cli(data)[0], 0)
+        before = json.loads(self.usage.read_text())
+        self.assertFalse(self.path.exists())  # アカウントが分からない: アカウントごとの記録は書かない
+        self.usage.unlink()
+        self.login(UA)
+        rc, line = self.cli(data)
+        self.assertEqual(rc, 0)
+        self.assertRegex(line, r"^x \| \d+d\d+h 41\.2%$")
+        after = json.loads(self.usage.read_text())
+        for d in (before, after):
+            d.pop("written_at"), d.pop("written_at_iso")
+        self.assertEqual(after, before)  # usage.json の形は同じ
+        self.assertEqual(self.read()["accounts"][UA]["seven_day"], 41.2)
+        r = subprocess.run([str(BIN), "usage", "--over", "40"], env=self.env, capture_output=True, text=True, timeout=20)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("seven_day 41.2%", r.stdout)
+
+
+class Render(unittest.TestCase):
+    def r(self, d, avail=60, now=NOW, **kw):
+        return TU.render(d, conf(**kw), now, avail)
+
+    def test_current_and_stale(self):
+        d = doc(UB, (UA, 41.23, NOW + LEFT), (UB, 12, NOW + 6 * 86400 + 3600))
+        ps = self.r(d)
+        self.assertEqual(TU.plain(ps), "A 2d4h 41.2%  B 6d1h 12%")
+        # A は最後に見た値: 全体が薄い（2）。B はいまのアカウント: ラベルが太字（1）、薄くしない
+        self.assertEqual(ps, [("A", "0;2"), (" 2d4h 41.2%", "0;2"), ("  ", "0"), ("B", "0;1"), (" 6d1h 12%", "0")])
+        self.assertTrue(TU.as_ansi(ps).endswith("\033[0m"))
+
+    def test_same_text_as_statusline_weekly(self):
+        d = doc(UA, (UA, 41.23, NOW + LEFT))
+        seg = SL.weekly_segment({"rate_limits": {"seven_day": {"used_percentage": 41.23, "resets_at": NOW + LEFT}}},
+                                NOW, conf())
+        self.assertEqual(TU.plain(self.r(d)), "A " + seg)
+
+    def test_reset_passed_and_no_value(self):
+        d = doc(UA, (UA, None, None), (UB, 99, NOW - 1))
+        self.assertEqual(TU.plain(self.r(d)), "A -  B reset")
+        self.assertNotIn("99", TU.plain(self.r(d)))
+        self.assertNotIn("38;5", TU.as_ansi(self.r(d)))  # 戻った窓の古い % で色を付けない
+
+    def test_high_percent_colors_follow_weekly_thresholds(self):
+        d = doc(UA, (UA, 96, NOW + LEFT), (UB, 86, NOW + LEFT))
+        ps = self.r(d)
+        self.assertEqual(ps[1][1], "0;38;5;196")
+        self.assertEqual(ps[4][1], "0;2;38;5;208")  # 薄いまま色を付ける
+        ps = self.r(d, weekly_thresholds=[90], weekly_colors=[160])
+        self.assertEqual((ps[1][1], ps[4][1]), ("0;38;5;160", "0;2"))
+        self.assertEqual(self.r(doc(UA, (UA, 85.9, NOW + LEFT)))[1][1], "0")  # 整数部が 85 を「超え」たら（週の使用量と同じ）
+
+    def test_labels_from_config_and_fixed_order(self):
+        d = doc(UA, (UA, 10, NOW + LEFT), (UB, 20, NOW + LEFT))
+        self.assertEqual(TU.plain(self.r(d, account_labels={"0b0b": "1st", "0a0a": "2nd"})), "1st 2d4h 20%  2nd 2d4h 10%")
+        # 切り替えても左右は入れ替わらない
+        d["current"] = UB
+        self.assertEqual(TU.plain(self.r(d, account_labels={"0b0b": "1st", "0a0a": "2nd"})), "1st 2d4h 20%  2nd 2d4h 10%")
+        self.assertEqual(TU.plain(self.r(d)), "A 2d4h 10%  B 2d4h 20%")
+        # 長く合う鍵が勝つ。設定の無いアカウントは初めて見た順の文字のまま（ほかに名前を付けても詰めない）
+        self.assertEqual(TU.labels(d, {"0b0b": "x", "0b0b0b0b-2222": "y"}), {UA: "A", UB: "y"})
+        self.assertEqual(TU.labels(d, {"0a0a": "main"}), {UA: "main", UB: "B"})
+
+    def test_five_hour_window(self):
+        d = doc(UA, (UA, 10, NOW + LEFT))
+        d["accounts"][UA].update(five_hour=55.5, five_hour_resets_at=NOW + 3 * 3600)
+        self.assertEqual(TU.plain(self.r(d, tabbar_window="five_hour")), "A 3h 55.5%")
+
+    def test_narrow_width(self):
+        d = doc(UB, (UA, 41.23, NOW + LEFT), (UB, 12, NOW + 6 * 86400 + 3600))
+        full = "A 2d4h 41.2%  B 6d1h 12%"
+        self.assertEqual(TU.plain(self.r(d, avail=len(full))), full)
+        self.assertEqual(TU.plain(self.r(d, avail=len(full) - 1)), "A 41%  B 12%")
+        self.assertEqual(self.r(d, avail=len("A 41%  B 12%") - 1), [])
+        self.assertEqual(self.r(d, avail=0), [])
+        self.assertLessEqual(len(full), 40)
+
+    def test_wide_label_width(self):
+        d = doc(UA, (UA, 10, None))
+        self.assertEqual(TU.plain(self.r(d, avail=8, account_labels={"0a0a": "主"})), "主 10%")
+        self.assertEqual(self.r(d, avail=5, account_labels={"0a0a": "主主"}), [])  # 全角は 2 桁
+
+    def test_broken_or_missing_file(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        p = Path(tmp.name) / "a.json"
+        self.assertIsNone(TU.load_doc(p))
+        bad = ["{broken", "[]", json.dumps({"version": 2, "order": [], "accounts": {}}),
+               json.dumps({"version": 1, "order": [UA], "accounts": {UB: {}}, "current": UA}),
+               json.dumps({"version": 1, "order": [UA], "accounts": {}, "current": UB}),
+               json.dumps({"version": 1, "order": [UA, UA], "accounts": {}, "current": None}),
+               json.dumps({"version": 1, "order": [UA], "accounts": {UA: []}, "current": None})]
+        for b in bad:
+            with self.subTest(b=b):
+                p.write_text(b)
+                self.assertIsNone(TU.load_doc(p))
+        self.assertEqual(TU.render(None, conf(), NOW, 80), [])
+        p.write_text(json.dumps(doc(UA, (UA, 10, None))))
+        self.assertIsNotNone(TU.load_doc(p))
+        # 値の型が違う項目は、落ちずに「-」
+        d = doc(UA, (UA, None, None))
+        d["accounts"][UA] = {"seven_day": "x", "seven_day_resets_at": [1]}
+        self.assertEqual(TU.plain(self.r(d)), "A -")
+        d["accounts"][UA] = {"seven_day": 10, "seven_day_resets_at": "2000-01-01T00:00:00Z"}
+        self.assertEqual(TU.plain(self.r(d)), "A reset")
+
+
+class Config(Env):
+    def test_values(self):
+        self.cfg.write_text(json.dumps({"statusline": {"account_labels": {"0A0A0A0A": " main "}, "tabbar_window": "five_hour",
+                                                       "accounts_file": "~/x.json"}}))
+        c = load_statusline_config(self.env)
+        self.assertEqual((c["account_labels"], c["tabbar_window"], c["accounts_file"]),
+                         ({"0a0a0a0a": "main"}, "five_hour", "~/x.json"))
+        self.cfg.write_text(json.dumps({"statusline": {"account_labels": None}}))
+        self.assertEqual(load_statusline_config(self.env)["account_labels"], {})
+        self.cfg.write_text("{}")
+        c = load_statusline_config(self.env)
+        self.assertEqual((c["account_labels"], c["tabbar_window"], c["accounts_file"]), ({}, "seven_day", True))
+
+    def test_errors(self):
+        bad = [{"account_labels": []}, {"account_labels": {"0a0": "x"}}, {"account_labels": {"zzzz": "x"}},
+               {"account_labels": {"0a0a": ""}}, {"account_labels": {"0a0a": "  "}}, {"account_labels": {"0a0a": "x" * 17}},
+               {"account_labels": {"0a0a": "a\nb"}}, {"account_labels": {"0a0a": 1}},
+               {"account_labels": {"0a0a": "x", "0A0A": "y"}},
+               {"tabbar_window": "week"}, {"accounts_file": "rel.json"}, {"accounts_file": 1}]
+        for sl in bad:
+            with self.subTest(sl=sl):
+                self.cfg.write_text(json.dumps({"statusline": sl}))
+                with self.assertRaises(ValueError):
+                    load_statusline_config(self.env)
+
+    def test_broken_config_falls_back_to_defaults_for_display(self):
+        self.cfg.write_text("{broken")
+        self.assertEqual(TU.load_conf(self.env)["tabbar_window"], "seven_day")
+
+
+# ---- kitty/tab_bar.py（kitty の型は偽物） ---------------------------------------------
+
+class FakeCursor:
+    def __init__(self):
+        self.x, self.y, self.fg, self.bg, self.bold, self.italic = 0, 0, 0, 0, False, False
+
+
+class FakeScreen:
+    def __init__(self, columns):
+        self.columns = columns
+        self.cursor = FakeCursor()
+        self.cells = [" "] * columns
+        self.sgr = []
+
+    def draw(self, text):
+        for ch in text:
+            if self.cursor.x >= self.columns:
+                raise AssertionError("右端を越えて描いた")
+            self.cells[self.cursor.x] = ch
+            self.cursor.x += 1
+
+    def apply_sgr(self, s):
+        self.sgr.append(s)
+
+    def line(self):
+        return "".join(self.cells)
+
+
+class FakeDrawData:
+    def __init__(self, edge="top"):
+        self.tab_bar_edge = edge
+
+
+class FakeOpts:
+    def __init__(self, align="start", style="custom"):
+        self.tab_bar_align = align
+        self.tab_bar_style = style
+
+
+class Extra:
+    def __init__(self, for_layout=False):
+        self.for_layout = for_layout
+
+
+class TabBarSkin(Env):
+    def setUp(self):
+        super().setUp()
+        sys.modules.pop("claude_kitty_tab_bar_state", None)
+        self.addCleanup(sys.modules.pop, "claude_kitty_tab_bar_state", None)
+        loader = importlib.machinery.SourceFileLoader("claude_kitty_tab_bar", str(TAB_BAR))
+        self.m = importlib.util.module_from_spec(importlib.util.spec_from_loader("claude_kitty_tab_bar", loader))
+        loader.exec_module(self.m)
+        self.timers = []
+        self.opts = FakeOpts()
+
+        def fade(draw_data, screen, tab, before, max_tab_length, index, is_last, extra_data):
+            screen.draw(f" {tab} ")
+            end = screen.cursor.x
+            screen.draw(" ")
+            return end
+        self.m.draw_tab_with_fade = fade
+        self.m.wcswidth = TU.text_width
+        self.m.get_options = lambda: self.opts
+        self.m.add_timer = lambda cb, iv, rep: self.timers.append((cb, iv, rep)) or 7
+        self.m.remove_timer = lambda tid: self.timers.clear()
+        old = dict(os.environ)
+        self.addCleanup(lambda: (os.environ.clear(), os.environ.update(old)))
+        os.environ.update(self.env)
+        self.path.parent.mkdir(parents=True)
+        self.path.write_text(json.dumps(doc(UB, (UA, 41.23, 4102444800), (UB, 12, 4102444800))))
+
+    def draw(self, columns=60, tabs=("t1", "t2"), edge="top", for_layout=False):
+        s = FakeScreen(columns)
+        ends = [self.m.draw_tab(FakeDrawData(edge), s, t, s.cursor.x, 99, i + 1, i == len(tabs) - 1, Extra(for_layout))
+                for i, t in enumerate(tabs)]
+        return s, ends
+
+    def test_right_aligned_after_last_tab(self):
+        s, ends = self.draw()
+        line = s.line()
+        self.assertTrue(line.startswith(" t1   t2  "))
+        self.assertRegex(line, r"A \d+d\d+h 41\.2%  B \d+d\d+h 12% $")  # 最後の桁は空ける
+        self.assertEqual(s.cursor.x, 59)  # kitty はカーソルの桁から右を消す: 空けた最後の桁だけ
+        self.assertEqual(ends, [4, 9])    # タブの範囲（クリックの当たり）は右の文字を含めない
+        self.assertEqual(s.sgr[-1], "0")
+        self.assertEqual(len(self.timers), 1)
+        self.assertEqual(self.timers[0][1:], (self.m.REFRESH_SEC, True))
+        self.draw()
+        self.assertEqual(len(self.timers), 1)  # 描くたびにタイマーを増やさない
+
+    def test_not_drawn_for_layout_vertical_or_aligned(self):
+        s, _ = self.draw(for_layout=True)
+        self.assertEqual(s.line().rstrip(), " t1   t2")
+        self.assertEqual(s.cursor.x, 10)  # 測る呼び出しでは、最後のタブの幅に右の文字を数えない
+        for edge in ("left", "right"):
+            self.assertEqual(self.draw(edge=edge)[0].line().rstrip(), " t1   t2")
+        for align in ("center", "end"):
+            self.opts = FakeOpts(align=align)
+            self.assertEqual(self.draw()[0].line().rstrip(), " t1   t2")
+
+    def test_short_form_then_nothing_when_narrow(self):
+        s, _ = self.draw(columns=27)
+        self.assertEqual(s.line(), " t1   t2" + " " * 6 + "A 41%  B 12% ")  # 空き 14 桁（27 - 最後の 1 - タブ 10 - 間 2）
+        s, _ = self.draw(columns=20)
+        self.assertEqual(s.line().rstrip(), " t1   t2")
+
+    def test_missing_or_broken_file_draws_tabs_only(self):
+        for content in (None, "{broken", json.dumps({"version": 9})):
+            with self.subTest(content=content):
+                if content is None:
+                    self.path.unlink()
+                else:
+                    self.path.write_text(content)
+                s, ends = self.draw()
+                self.assertEqual(s.line().rstrip(), " t1   t2")
+                self.assertEqual(ends, [4, 9])
+                if content is None:
+                    self.path.write_text("{}")
+
+    def test_reads_file_only_when_changed(self):
+        calls = []
+        tu = self.m._lib()
+        orig = tu.load_doc
+        self.addCleanup(setattr, tu, "load_doc", orig)
+        tu.load_doc = lambda p: calls.append(p) or orig(p)
+        self.draw()
+        self.draw()
+        self.assertEqual(len(calls), 1)
+        self.path.write_text(json.dumps(doc(UA, (UA, 50, None))))
+        os.utime(self.path, ns=(1, 1))
+        s, _ = self.draw()
+        self.assertEqual(len(calls), 2)
+        self.assertIn("A 50%", s.line())
+
+    def test_exception_keeps_tabs(self):
+        def boom(*a):
+            raise RuntimeError("x")
+        tu = self.m._lib()
+        orig = tu.render
+        self.addCleanup(setattr, tu, "render", orig)
+        tu.render = boom
+        s, ends = self.draw()
+        self.assertEqual(ends, [4, 9])
+        self.assertEqual(s.cursor.x, 10)  # 右へ動かしたカーソルを戻す（kitty がそこから右を消す）
+
+    def test_timer_marks_dirty_only_when_text_changes(self):
+        marked = []
+
+        class TM:
+            def mark_tab_bar_dirty(self):
+                marked.append(1)
+
+        class Boss:
+            all_tab_managers = [TM(), TM()]
+        self.m.get_boss = lambda: Boss()
+        self.draw()
+        self.m._tick(7)
+        self.assertEqual(marked, [])
+        self.path.write_text(json.dumps(doc(UA, (UA, 77, None))))
+        os.utime(self.path, ns=(2, 2))
+        self.m._tick(7)
+        self.assertEqual(marked, [1, 1])
+        self.opts = FakeOpts(style="fade")  # custom をやめたらタイマーを止める
+        self.m._tick(7)
+        self.assertEqual(self.timers, [])
+
+    def test_lib_not_found_when_copied(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        copy = Path(tmp.name) / "kitty" / "tab_bar.py"
+        copy.parent.mkdir()
+        copy.write_text(TAB_BAR.read_text())
+        sys.modules.pop("claude_kitty_tab_bar_state", None)
+        loader = importlib.machinery.SourceFileLoader("claude_kitty_tab_bar_copy", str(copy))
+        m = importlib.util.module_from_spec(importlib.util.spec_from_loader("claude_kitty_tab_bar_copy", loader))
+        loader.exec_module(m)
+        self.assertIsNone(m._lib())
+        self.assertEqual(m._pieces(80), [])
+
+    def test_lib_found_through_symlink(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        link = Path(tmp.name) / "tab_bar.py"
+        link.symlink_to(TAB_BAR)
+        sys.modules.pop("claude_kitty_tab_bar_state", None)
+        loader = importlib.machinery.SourceFileLoader("claude_kitty_tab_bar_link", str(link))
+        m = importlib.util.module_from_spec(importlib.util.spec_from_loader("claude_kitty_tab_bar_link", loader))
+        loader.exec_module(m)
+        self.assertIs(m._lib(), TU)
+
+    def test_compiles(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        py_compile.compile(str(TAB_BAR), cfile=str(Path(tmp.name) / "t.pyc"), doraise=True)
+
+
+if __name__ == "__main__":
+    unittest.main()

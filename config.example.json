@@ -112,7 +112,10 @@
     "weekly_colors": [208, 196],
     "waits": true,
     "usage_file": true,
-    "usage_warn_percent": 96
+    "usage_warn_percent": 96,
+    "accounts_file": true,
+    "account_labels": {},
+    "tabbar_window": "seven_day"
   },
   "waits": {
     "enabled": true,

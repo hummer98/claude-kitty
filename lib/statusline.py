@@ -172,11 +172,21 @@ def weekly_segment(data, now, conf):
     pct = _num(sd.get("used_percentage")) if isinstance(sd, dict) else None
     if pct is None:
         return ""
-    reset = _num(sd.get("resets_at"))
+    text = usage_text(pct, _num(sd.get("resets_at")), now)
+    return ansi(text, usage_color(pct, conf))
+
+
+def usage_text(pct, reset, now):
+    """「2d4h 41.2%」（戻る時刻 reset が None なら「41.2%」）。タブバーの使用量（lib/tabusage.py）も同じ形にするため分けてある。"""
     text = f"{round(pct, 1):g}%"  # 小数 1 桁まで（41.2%。API の 41.23456 をそのまま並べない）
     if reset is not None:
         text = f"{left_text(reset - int(now))} {text}"  # 秒の端数を切る（date +%s と同じ）
-    return ansi(text, step_color(int(pct), conf["weekly_thresholds"], conf["weekly_colors"], strict=True))
+    return text
+
+
+def usage_color(pct, conf):
+    """使用量の色（256 色の番号か None）。週の使用量としきい値・色・比べ方（整数部が「超え」）を共有する。"""
+    return step_color(int(pct), conf["weekly_thresholds"], conf["weekly_colors"], strict=True)
 
 
 def wants_weekly(roles, name, record_role):
@@ -244,17 +254,25 @@ def _home(env):
     return Path(env.get("HOME") or os.path.expanduser("~"))
 
 
+def state_file(env, v, name):
+    """設定の値 v（true = 既定の置き場 $XDG_STATE_HOME/claude-kitty/<name>、絶対パスか ~/…、false / null = 書かない）の場所。"""
+    if v is False or v is None:
+        return None
+    if isinstance(v, str):
+        return _home(env) / v[2:] if v == "~" or v.startswith("~/") else Path(v)
+    base = Path(env["XDG_STATE_HOME"]) if env.get("XDG_STATE_HOME") else _home(env) / ".local" / "state"
+    return base / "claude-kitty" / name
+
+
 def usage_path(env, conf):
     """usage.json の場所（書かない設定なら None）。
 
     既定は $XDG_STATE_HOME/claude-kitty/usage.json。CLAUDE_CONFIG_DIR が ~/.claude 以外なら別のアカウントでありうるので、
     usage-<その置き場の実パスの sha1 の先頭 8 桁>.json にして、上書きし合わないようにする（名前だと同じ名前の置き場がぶつかる）。"""
     v = conf.get("usage_file", True)
-    if v is False or v is None:
-        return None
-    if isinstance(v, str):
-        return _home(env) / v[2:] if v == "~" or v.startswith("~/") else Path(v)
-    base = Path(env["XDG_STATE_HOME"]) if env.get("XDG_STATE_HOME") else _home(env) / ".local" / "state"
+    if v is not True:
+        return state_file(env, v, "usage.json")
+    base = state_file(env, True, "usage.json").parent.parent
     name = "usage.json"
     cd = env.get("CLAUDE_CONFIG_DIR")
     if cd:
@@ -382,26 +400,31 @@ def write_usage(data, env, now, conf):
         same = {k: v for k, v in old.items() if k not in ("written_at", "written_at_iso")} == rec
         if same and at is not None and 0 <= now - at < USAGE_KEEP_SEC:  # 時計が戻ったとき（未来の written_at）は書き直す
             return None
-        import tempfile
         from datetime import datetime
         out = dict(rec, written_at=int(now), written_at_iso=datetime.fromtimestamp(int(now)).astimezone().isoformat())
-        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))  # mkstemp は 0600
-        try:
-            with os.fdopen(fd, "w") as f:
-                json.dump(out, f, ensure_ascii=False)
-                f.write("\n")
-            os.replace(tmp, path)
-        except BaseException:
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-            raise
+        write_json(path, out)
         return path
     except Exception as e:  # noqa: BLE001 — 書けなくてもステータス行は変えない
         log_error(env, " ".join(f"usage_file: {type(e).__name__}: {e}".split()))  # 1 行に（同じ失敗を重ねて書かないため）
         return None
+
+
+def write_json(path, obj):
+    """同じフォルダの一時ファイルに書いてから os.replace（読む側が途中の中身を見ないため）。0600、フォルダは 0700。"""
+    import tempfile
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))  # mkstemp は 0600
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(obj, f, ensure_ascii=False)
+            f.write("\n")
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 # ---- 使用量の判定（claude-statusline usage） ----------------------------------------

@@ -12,6 +12,7 @@
 
 行とは別に、rate_limits の 7 日・5 時間の % と戻る時刻を $XDG_STATE_HOME/claude-kitty/usage.json に書き出す
 （外のツールが jq で読めるように。設定 statusline.usage_file。場所は claude-statusline --usage-file で出る）。
+同じ値を、ログインしているアカウントごとに usage-accounts.json にも残す（kitty のタブバーの右に出す。lib/tabusage.py）。
 
   claude-statusline usage [--over [N]] [--window seven_day|five_hour] [--file PATH]
     usage.json の % がしきい値（N、無ければ設定 statusline.usage_warn_percent、既定 96）以上なら終了コード 0、
@@ -69,6 +70,11 @@ def run(text, env, now):
         state, bad_state = None, False
     line = build(data, env, now, conf, state, config_error=bad or bad_state)
     write_usage(data, env, now, conf)  # 行を作ってから（失敗しても errors.log に残すだけで、行は変えない）
+    try:
+        from tabusage import write_accounts
+        write_accounts(data, env, now, conf)  # アカウントごとの記録（kitty のタブバーの右に出す。lib/tabusage.py）
+    except Exception:  # noqa: BLE001 — 読み込めなくても行は変えない
+        pass
     return line
 
 
