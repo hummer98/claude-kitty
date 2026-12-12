@@ -49,7 +49,7 @@ def limits(seven=None, seven_reset=None, five=None, five_reset=None, transcript=
 
 def doc(current, *entries):
     """entries: (uuid, % か None, 戻る時刻)。"""
-    d = TU.empty_doc()
+    d = TU.empty_doc(NOW)
     d["current"] = current
     for u, pct, reset in entries:
         d["order"].append(u)
@@ -84,16 +84,16 @@ class Env(unittest.TestCase):
     def read(self):
         return json.loads(self.path.read_text())
 
-    def transcript(self, name, *owners, filler=0):
-        """会話の記録（jsonl）。owners の順に session-owner の行を書き、間に本文の行を filler 行はさむ。"""
+    def transcript(self, name, *owners, at=None):
+        """会話の記録（jsonl）。owners の順に session-owner の行を書く（読まないことを見るため）。更新時刻は at（既定はずっと後）。"""
         p = self.d / f"{name}.jsonl"
         with open(p, "w") as f:
             for u in owners:
-                for _ in range(filler):
-                    f.write(json.dumps({"type": "assistant", "message": {"content": "x" * 500}}) + "\n")
                 f.write(json.dumps({"type": "session-owner", "accountUuid": u, "organizationUuid": ORG,
                                     "sessionId": "s-1"}) + "\n")
             f.write(json.dumps({"type": "last-prompt"}) + "\n")
+        t = NOW + 10 ** 6 if at is None else at
+        os.utime(p, (t, t))
         return p
 
     def write(self, data, now=NOW, env=None, c=None):
@@ -140,8 +140,7 @@ class Record(Env):
             "bad uuid": json.dumps({"oauthAccount": {"accountUuid": "../../x"}}),
             "uuid not str": json.dumps({"oauthAccount": {"accountUuid": 12}}),
         }
-        nobody = self.d / "nobody.jsonl"
-        nobody.write_text(json.dumps({"type": "session-owner", "accountUuid": "../x"}) + "\n{broken\n")
+        owned = self.transcript("owned", UA)
         for name, content in cases.items():
             with self.subTest(name=name):
                 f = self.home / ".claude.json"
@@ -151,14 +150,8 @@ class Record(Env):
                     f.write_text(content)
                 self.assertIsNone(TU.account_uuid(self.env))
                 self.assertIsNone(self.write(limits(10, NOW + LEFT)))
-                self.assertIsNone(self.write(limits(10, NOW + LEFT, transcript=nobody)))  # 記録にも読める持ち主が無い
+                self.assertIsNone(self.write(limits(10, NOW + LEFT, transcript=owned)))  # 会話の記録の session-owner は読まない
                 self.assertFalse(self.path.exists())
-
-    def test_session_owner_without_claude_json(self):
-        t = self.transcript("t", UA)
-        self.assertEqual(self.write(limits(10, NOW + LEFT, transcript=t)), self.path)
-        got = self.read()
-        self.assertEqual((got["current"], got["order"], got["accounts"][UA]["seven_day"]), (None, [UA], 10))
 
     def test_claude_config_dir_is_read_and_file_is_shared(self):
         acc = self.d / "acc"
@@ -184,131 +177,78 @@ class Record(Env):
         self.assertEqual(got["accounts"][UB], {})
         self.assertEqual(got["accounts"][UA]["seven_day"], 30)
 
-    def test_value_goes_to_session_owner_not_last_login(self):
-        """レビューの再現: B 20% → A に切り替え → B に戻す → 止まっていた A のセッションが A の 70%・6 日後を送る。"""
-        ta, tb = self.transcript("a", UA), self.transcript("b", UB)
-        self.login(UB)
-        self.write(limits(20, NOW + LEFT, transcript=tb), now=NOW)
+    def test_old_session_of_other_owner_counts_for_current(self):
+        """実物の形: いまは B。A で起動した古いセッションも、B の資格情報で動いて B の値を送る → B の欄にだけ入る。"""
         self.login(UA)
-        self.write(limits(70, NOW + 6 * 86400, transcript=ta), now=NOW + 100)
+        self.write(limits(30, NOW + LEFT, transcript=self.transcript("a0", UA)), now=NOW)
         self.login(UB)
-        self.write(limits(70, NOW + 6 * 86400, transcript=ta), now=NOW + 200)  # 会話の記録はユーザーの入力で更新済み
-        os.utime(ta, (NOW + 300, NOW + 300))
-        self.write(limits(70, NOW + 6 * 86400, transcript=ta), now=NOW + 300)
+        self.write({"session_name": "x"}, now=NOW + 10)  # 切り替えに気づく
+        ta = self.transcript("a", UA, at=NOW + 50)  # 記録の持ち主の行は A のまま、切り替えのあとに応答
+        self.write(limits(7, NOW + 7 * 86400, transcript=ta), now=NOW + 60)
         got = self.read()
-        self.assertEqual(got["current"], UB)
-        self.assertEqual(got["accounts"][UB]["seven_day"], 20)
-        self.assertEqual(got["accounts"][UB]["seven_day_resets_at"], NOW + LEFT)
-        self.assertEqual(got["accounts"][UA]["seven_day"], 70)
-        # B の本当の値は、そのまま入る
-        self.write(limits(22, NOW + LEFT, transcript=tb), now=NOW + 400)
-        self.assertEqual(self.read()["accounts"][UB]["seven_day"], 22)
+        self.assertEqual(got["accounts"][UB]["seven_day"], 7)
+        self.assertEqual(got["accounts"][UA], {"seven_day": 30, "seven_day_resets_at": NOW + LEFT, "written_at": NOW})
 
-    def test_first_response_after_switch_is_kept(self):
+    def test_stale_session_with_known_other_window_is_dropped(self):
+        """(a) 切り替えのあと、止まっていたセッションが A の窓の値を送る: A の記録に同じ窓があれば採らない（% は見ない）。"""
         self.login(UA)
-        self.write(limits(30, NOW + LEFT, transcript=self.transcript("a", UA)), now=NOW)
+        self.write(limits(30, NOW + LEFT, 12, NOW + 3600, transcript=self.transcript("a0", UA)), now=NOW)
         self.login(UB)
-        tb = self.transcript("b", UB)
-        os.utime(tb, (NOW - 1000, NOW - 1000))  # 記録の更新時刻には頼らない
-        self.write(limits(5, NOW + 6 * 86400, transcript=tb), now=NOW + 10)
+        self.write({"session_name": "x"}, now=NOW + 10)
+        fresh = self.transcript("s", at=NOW + 100)  # 更新時刻では弾けない（入力の直後など）
+        self.write(limits(31, NOW + LEFT + 600, 13, NOW + 3700, transcript=fresh), now=NOW + 110)
+        self.assertEqual(self.read()["accounts"][UB], {})
+        self.assertEqual(self.read()["accounts"][UA]["seven_day"], 30)
+        # B 自身の窓（A と 1 時間以上ずれる）は採る。戻る時刻の分からない窓は比べられないので採る
+        self.write(limits(5, NOW + 6 * 86400, transcript=fresh), now=NOW + 120)
         self.assertEqual(self.read()["accounts"][UB]["seven_day"], 5)
+        self.assertEqual(TU.drop_others_windows({"five_hour": 9}, self.read(), UB), {"five_hour": 9})
 
-    def test_last_owner_line_wins_and_far_tail(self):
-        t = self.transcript("t", UB, UA, filler=200)  # 前の持ち主の行より、最後の行が勝つ
-        self.assertEqual(TU.session_owner(str(t)), UA)
-        # 最後の持ち主の行が末尾の 64 KB より前でも、1 MB の末尾で見つける
-        big = self.d / "big.jsonl"
-        with open(big, "w") as f:
-            f.write(json.dumps({"type": "session-owner", "accountUuid": UB}) + "\n")
-            f.write(json.dumps({"type": "assistant", "message": {"content": "x" * (200 * 1024)}}) + "\n")
-        self.assertEqual(TU.session_owner(str(big)), UB)
-        self.assertIsNone(TU.session_owner(str(self.d / "none.jsonl")))
-        self.assertIsNone(TU.session_owner(None))
-
-    def test_owner_line_type_is_checked(self):
-        """本文の中に session-owner と accountUuid の文字があっても、type の違う行は持ち主にしない。"""
-        p = self.d / "t.jsonl"
-        with open(p, "w") as f:
-            f.write(json.dumps({"type": "session-owner", "accountUuid": UA}) + "\n")
-            f.write(json.dumps({"type": "user", "accountUuid": UB, "kind": "session-owner"}) + "\n")  # 本文に見せかけた行
-            f.write(json.dumps({"type": "assistant", "message": {"type": "session-owner", "accountUuid": UB}}) + "\n")
-        self.assertEqual(TU.read_owner(str(p)), ("found", UA))
-
-    def test_resume_with_other_account_last_line_wins(self):
-        t = self.transcript("t", UA, UA, UB)  # resume で持ち主が変わった記録
+    def test_stale_session_before_switch_is_dropped(self):
+        """(b) A の記録が無くても、会話の記録の更新が切り替えに気づいた時刻より前のセッションの値は採らない。"""
         self.login(UA)
-        self.write(limits(33, NOW + LEFT, transcript=t))
-        got = self.read()
-        self.assertEqual(got["accounts"][UB]["seven_day"], 33)
-        self.assertEqual(got["accounts"][UA], {})
-
-    def test_first_partial_line_is_dropped(self):
-        """末尾から途中まで読んだ最初の行は、欠けた行として捨てる（行の後半だけを持ち主に読まない）。"""
-        p = self.d / "t.jsonl"
-        owner = json.dumps({"type": "session-owner", "accountUuid": UB})
-        tail_owner = json.dumps({"type": "session-owner", "accountUuid": UA})
-        with open(p, "w") as f:
-            f.write(tail_owner + "\n")
-            f.write("x" * 100 + owner + "\n")  # 途中から読むと、ちょうど owner の行に見える
-        size = p.stat().st_size
-        self.assertEqual(TU.read_owner(str(p), tails=(len(owner) + 1,)), ("missing", None))
-        self.assertEqual(TU.read_owner(str(p), tails=(len(owner) + 1, size)), ("found", UA))
-
-    def test_owner_missing_in_readable_transcript_writes_no_values(self):
-        """記録は読めるのに持ち主の行が見つからない（1 MB を超える行の向こう）: 値は書かず、current と order だけ。"""
-        self.login(UA)
-        self.write(limits(30, NOW + LEFT), now=NOW)  # A の値（.claude.json で決めた）
+        self.write({"session_name": "x"}, now=NOW)  # A の値はまだ無い
         self.login(UB)
-        big = self.d / "big.jsonl"
-        with open(big, "w") as f:
-            f.write(json.dumps({"type": "session-owner", "accountUuid": UA}) + "\n")
-            f.write(json.dumps({"type": "assistant", "message": {"content": "x" * (1100 * 1024)}}) + "\n")
-        self.assertEqual(TU.read_owner(str(big)), ("missing", None))
-        self.write(limits(70, NOW + 6 * 86400, transcript=big), now=NOW + 100)
-        got = self.read()
-        self.assertEqual((got["current"], got["order"]), (UB, [UA, UB]))
-        self.assertEqual(got["accounts"][UB], {})        # いまの側として「-」で出る
-        self.assertEqual(got["accounts"][UA]["seven_day"], 30)
-        # transcript_path が無い・読めないときだけ .claude.json の側に書く
-        self.write(limits(71, NOW + 6 * 86400, transcript=self.d / "gone.jsonl"), now=NOW + 200)
-        self.assertEqual(self.read()["accounts"][UB]["seven_day"], 71)
+        self.write({"session_name": "x"}, now=NOW + 100)
+        self.assertEqual(self.read()["switched_at"], NOW + 100)
+        old = self.transcript("old", UA, at=NOW + 50)
+        self.write(limits(70, NOW + 6 * 86400, transcript=old), now=NOW + 200)
+        self.assertEqual(self.read()["accounts"][UB], {})
+        # 記録の無い・stat できないセッションの値は採る
+        self.write(limits(8, NOW + 5 * 86400, transcript=self.d / "gone.jsonl"), now=NOW + 300)
+        self.assertEqual(self.read()["accounts"][UB]["seven_day"], 8)
 
-    def test_current_none_keeps_previous(self):
-        self.login(UA)
-        self.write(limits(30, NOW + LEFT), now=NOW)
-        (self.home / ".claude.json").unlink()
-        self.write(limits(40, NOW + LEFT, transcript=self.transcript("b", UB)), now=NOW + 100)
-        got = self.read()
-        self.assertEqual(got["current"], UA)
-        self.assertEqual(got["accounts"][UB]["seven_day"], 40)
-
-    def test_copies_kept_when_owner_is_known(self):
-        """session-owner で持ち主が分かった値は、ほかのアカウントと同じ窓・同じ % でも採る（両方 0% など）。"""
+    def test_slipped_value_is_replaced_by_next_real_value(self):
+        """(c) (b) をすり抜けた前のアカウントの値（入力の直後で応答の前）は、次の本当の値で置き換わる。"""
         self.login(UB)
-        self.write(limits(0, NOW + 6 * 86400, 0, NOW + 3600, transcript=self.transcript("a", UA)), now=NOW)
-        self.write(limits(0, NOW + 6 * 86400, 0, NOW + 3600, transcript=self.transcript("b", UB)), now=NOW + 10)
-        got = self.read()["accounts"]
-        self.assertEqual((got[UA]["five_hour"], got[UB]["five_hour"]), (0, 0))
-        self.assertEqual(got[UB]["seven_day"], 0)
-
-    def test_fallback_drops_copy_of_other_account(self):
-        """記録の持ち主が分からないとき（.claude.json で決める）: ほかのアカウントと同じ窓・同じ % の値は採らない。"""
-        self.login(UA)
-        self.write(limits(70, NOW + 6 * 86400, 12, NOW + 600), now=NOW)
-        self.login(UB)
-        self.write(limits(20, NOW + LEFT), now=NOW + 50)
-        self.write(limits(70, NOW + 6 * 86400 + 5, 12, NOW + 600), now=NOW + 100)  # A の値（秒のずれ）が B に来た
+        self.write({"session_name": "x"}, now=NOW)
+        typed = self.transcript("t", at=NOW + 50)
+        self.write(limits(70, NOW + 6 * 86400, transcript=typed), now=NOW + 60)  # A の値がすり抜けた
+        self.assertEqual(self.read()["accounts"][UB]["seven_day"], 70)
+        self.write(limits(7, NOW + 2 * 86400, transcript=typed), now=NOW + 120)  # 応答のあとの B の値
         got = self.read()["accounts"][UB]
-        self.assertEqual((got["seven_day"], got["seven_day_resets_at"]), (20, NOW + LEFT))
-        self.assertNotIn("five_hour", got)
-        # 違う % なら採る（同じ窓のなかでは大きい方）
-        self.write(limits(71, NOW + 6 * 86400, transcript=None), now=NOW + 200)
-        self.assertEqual(self.read()["accounts"][UB]["seven_day"], 71)
+        self.assertEqual((got["seven_day"], got["seven_day_resets_at"]), (7, NOW + 2 * 86400))
+
+    def test_new_file_does_not_take_old_sessions(self):
+        """記録を初めて作ったときは、作った時刻より前に止まったセッションの値を採らない。"""
+        self.login(UA)
+        self.write(limits(30, NOW + LEFT, transcript=self.transcript("o", at=NOW - 10)), now=NOW)
+        got = self.read()
+        self.assertEqual((got["switched_at"], got["accounts"][UA]), (NOW, {}))
+
+    def test_session_owner_lines_are_not_read(self):
+        self.login(UB)
+        self.write({"session_name": "x"}, now=NOW)
+        self.write(limits(9, NOW + LEFT, transcript=self.transcript("t", UA, UA)), now=NOW + 10)
+        got = self.read()
+        self.assertEqual(got["order"], [UB])
+        self.assertEqual(got["accounts"][UB]["seven_day"], 9)
+        self.assertFalse(hasattr(TU, "read_owner") or hasattr(TU, "session_owner"))
 
     def test_wrong_window_does_not_stick(self):
         """誤って入った値（戻る時刻の遅い別の窓）は、同じアカウントの次の値で置き換わる（usage.json とは違う）。"""
-        d = TU.update_accounts({}, UB, UB, {"seven_day": 70, "seven_day_resets_at": NOW + 6 * 86400}, NOW)
-        d = TU.update_accounts(d, UB, UB, {"seven_day": 21, "seven_day_resets_at": NOW + LEFT}, NOW + 100)
+        d = TU.update_accounts({}, UB, {"seven_day": 70, "seven_day_resets_at": NOW + 6 * 86400}, NOW)
+        d = TU.update_accounts(d, UB, {"seven_day": 21, "seven_day_resets_at": NOW + LEFT}, NOW + 100)
         self.assertEqual(d["accounts"][UB]["seven_day"], 21)
         self.assertEqual(d["accounts"][UB]["seven_day_resets_at"], NOW + LEFT)
         # 同じ窓（差 1 時間未満）の中では大きい方
@@ -326,11 +266,23 @@ class Record(Env):
         self.assertIsNotNone(self.write(limits(30, NOW + LEFT), now=NOW + 61))
         self.assertEqual(self.read()["accounts"][UA]["written_at"], NOW + 61)
 
+    def test_version_2_is_rebuilt(self):
+        """版 2 の記録は、ほかのアカウントの値が入っていることがあるので捨てて作り直す。"""
+        self.path.parent.mkdir(parents=True)
+        self.path.write_text(json.dumps({"version": 2, "current": UB, "order": [UB, UA],
+                                         "accounts": {UB: {"seven_day": 7}, UA: {"seven_day": 7}}}))
+        self.login(UB)
+        self.write(limits(8, NOW + LEFT), now=NOW)
+        got = self.read()
+        self.assertEqual((got["version"], got["order"], set(got["accounts"])), (3, [UB], {UB}))
+        self.assertEqual(got["accounts"][UB]["seven_day"], 8)
+
     def test_broken_or_old_file_is_rebuilt(self):
         self.login(UA)
         self.path.parent.mkdir(parents=True)
         for old in ("{broken", "[1]", json.dumps({"version": 0, "accounts": {}}),
-                    json.dumps({"version": 2, "current": UA, "order": "x", "accounts": {}}),
+                    json.dumps({"version": 3, "current": UA, "switched_at": NOW, "order": "x", "accounts": {}}),
+                    json.dumps({"version": 3, "current": UA, "order": [UA], "accounts": {}}),  # switched_at が無い
                     json.dumps({"version": 1, "current": UA, "order": [UA], "accounts": {}})):
             with self.subTest(old=old):
                 self.path.write_text(old)
@@ -457,11 +409,11 @@ class Render(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         p = Path(tmp.name) / "a.json"
         self.assertIsNone(TU.load_doc(p))
-        bad = ["{broken", "[]", json.dumps({"version": 1, "order": [], "accounts": {}}),
-               json.dumps({"version": 2, "order": [UA], "accounts": {UB: {}}, "current": UA}),
-               json.dumps({"version": 2, "order": [UA], "accounts": {}, "current": UB}),
-               json.dumps({"version": 2, "order": [UA, UA], "accounts": {}, "current": None}),
-               json.dumps({"version": 2, "order": [UA], "accounts": {UA: []}, "current": None})]
+        bad = ["{broken", "[]", json.dumps({"version": 2, "order": [], "accounts": {}, "current": None}),
+               json.dumps({"version": 3, "switched_at": NOW, "order": [UA], "accounts": {UB: {}}, "current": UA}),
+               json.dumps({"version": 3, "switched_at": NOW, "order": [UA], "accounts": {}, "current": UB}),
+               json.dumps({"version": 3, "switched_at": NOW, "order": [UA, UA], "accounts": {}, "current": None}),
+               json.dumps({"version": 3, "switched_at": NOW, "order": [UA], "accounts": {UA: []}, "current": None})]
         for b in bad:
             with self.subTest(b=b):
                 p.write_text(b)

@@ -4,6 +4,8 @@
   [ タブ1 ][ タブ2 ]                                 A 2d4h 41.2%  B 6d1h 88%
 
 中身を決めるのは lib/tabusage.py（kitty の外で単体テストする純粋な関数）。ここは kitty の型に触る薄い皮。
+値は claude-statusline が、いまログインしているアカウント（.claude.json）の欄に書いたもの。ほかの側は最後に見た値で、
+切り替えの直後は、新しい側で最初の応答を受けるまで「-」か前の値のまま（lib/tabusage.py の頭）。
 
 lib を kitty のプロセスに読み込む理由と守り:
   kitty/claude_state_watcher.py は lib を読まず、要る決まりを写して持つ。ここでは表示の形（「2d4h 41.2%」）と色の

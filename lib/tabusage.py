@@ -6,21 +6,24 @@
 
 記録（write_accounts。設定 statusline.usage_accounts_file、既定 $XDG_STATE_HOME/claude-kitty/usage-accounts.json）:
 
-    {"version": 2, "current": "<uuid>", "order": ["<uuid>", ...],
+    {"version": 3, "current": "<uuid>", "switched_at": 1800000000, "order": ["<uuid>", ...],
      "accounts": {"<uuid>": {"seven_day": 41.2, "seven_day_resets_at": 1800100000,
                             "five_hour": 3, "five_hour_resets_at": 1800010000, "written_at": 1800000000}}}
 
-  - 値がどのアカウントのものか: そのセッションの会話の記録（transcript_path の jsonl）の最後の
-    {"type": "session-owner", "accountUuid": …} の行。Claude Code はこの行を応答のたびに書き、動いている
-    セッションは起動したときのアカウントのまま動き続ける（別のセッションで /login しても変わらない）ので、
-    .claude.json（最後にログインしたアカウント）より確かである。transcript_path が無い・記録が読めないときだけ
-    .claude.json を使う。記録は読めたのに行が見つからない（末尾 1 MB を超える 1 行の向こうなど）ときは、値を書かない。
-  - current: .claude.json の accountUuid（最後にログインしたアカウント = 表示の「いまの側」）。読めなければ前の値のまま。
+  - 値の持ち主: いまログインしているアカウント（<CLAUDE_CONFIG_DIR か HOME>/.claude.json の oauthAccount.accountUuid）。
+    動いているセッションは、ほかで /login すると新しいアカウントの資格情報で動くので、どのセッションの rate_limits も
+    いまの側の値とみる（ステータス行の入力の JSON にはアカウントの情報が無い）。分からなければ何も書かない。
+  - current: そのアカウント（表示の「いまの側」）。switched_at: current が変わったのに気づいた時刻（記録を作ったときは作った時刻）。
   - order: 初めて見た順（設定に名前の無いアカウントの「A」「B」… はこの順。入れ替わらないように残す）。
-  - アカウントがどちらからも分からなければ何も書かない。メールアドレス・氏名は書かない（見分けは accountUuid だけ）。
-  - 窓ごとの合わせ方（merge_account）: 戻る時刻を過ぎた値は採らない／同じ窓（戻る時刻の差が SAME_WINDOW_SEC 未満）は
-    % の大きい方／違う窓なら入ってきた方（usage.json の「戻る時刻の新しい方」と違い、誤って入った値が居座らない）。
-  - .claude.json で持ち主を決めたときだけ、ほかのアカウントの同じ窓の値と同じ % の値は採らない（取り違えの写りを防ぐ）。
+  - メールアドレス・氏名は書かない（見分けは accountUuid だけ）。
+  - 切り替えのあと、まだ応答していない止まったセッションは、前のアカウントの値を送り続ける。守りを 3 つ重ねる:
+    (a) 入ってきた窓が、ほかのアカウントの記録にある窓と同じ（戻る時刻の差が SAME_WINDOW_SEC 未満）なら採らない
+        （別々のアカウントの窓が 1 時間以内で重なることは、まず無い。重なっても値を採らないだけ）
+    (b) 会話の記録（transcript_path）の更新時刻が switched_at より前のセッションの値は採らない（記録が無い・stat
+        できなければ採る）
+    (c) 同じアカウントの中の合わせ方（merge_account）: 戻る時刻を過ぎた値は採らない／同じ窓は % の大きい方／違う窓なら
+        入ってきた方（(b) をすり抜けた値 = 入力の直後で応答の前、が入っても、次の本当の値で置き換わる）
+  - 限界: 切り替えの直後、最初の応答までは、新しい側は「-」か前の値のまま。止まっているセッションしか無いと更新されない。
 
 表示（render。kitty/tab_bar.py が描く）:
   - アカウントごとに「ラベル 残り時間 %」（statusline.usage_text と同じ形）。窓は設定 statusline.tabbar_window（既定 7 日）。
@@ -39,14 +42,13 @@ from config import DEFAULT_STATUSLINE, config_path, load_statusline_config  # no
 from statusline import (SAME_WINDOW_SEC, USAGE_KEEP_SEC, USAGE_WINDOWS, _epoch, _pct, _read_old, log_error, state_file,
                         usage_color, usage_record, usage_text, write_json)
 
-VERSION = 2
+VERSION = 3
 ACCOUNTS_NAME = "usage-accounts.json"
 SEP = "  "
 RESET_MARK = "reset"   # 戻る時刻を過ぎた（正確な値は次の応答まで分からないので、0% とは書かない）
 NONE_MARK = "-"        # まだ値を見ていない
 STALE_COLOR = 244      # ほかの側（最後に見た値）の灰。SGR 2（薄く）は描き方しだいで見えないので、色で指す
 FG = "fg"              # いまの側: kitty の foreground（タブバーの既定の前景 inactive_tab_foreground は暗い背景に溶けるため）
-OWNER_TAILS = (64 * 1024, 1024 * 1024)  # session-owner の行を探す末尾の大きさ（ふつうは最初の 64 KB で見つかる）
 
 
 # ---- 記録 ---------------------------------------------------------------------------
@@ -68,7 +70,7 @@ def _valid_uuid(u):
 
 
 def account_uuid(env):
-    """最後にログインしたアカウントの accountUuid（小文字）。分からなければ None（例外は投げない）。"""
+    """いまログインしているアカウントの accountUuid（小文字）。分からなければ None（例外は投げない）。"""
     try:
         data = json.loads(claude_json_path(env).read_text())
     except (OSError, ValueError):
@@ -78,48 +80,12 @@ def account_uuid(env):
     return u.lower() if _valid_uuid(u) else None
 
 
-def read_owner(path, tails=OWNER_TAILS):
-    """会話の記録の最後の session-owner。("found", accountUuid の小文字) / ("missing", None)（読めたが行が無い）/
-    ("unreadable", None)（transcript_path が無い・読めない）。本文は解かない（session-owner を含む行だけを JSON として読み、
-    type を照合する。本文の中に同じ文字があっても、その行の type は違うので取り違えない）。"""
-    if not isinstance(path, str) or not path:
-        return "unreadable", None
-    try:
-        with open(os.path.expanduser(path), "rb") as f:
-            f.seek(0, os.SEEK_END)
-            size = f.tell()
-            for tail in tails:
-                f.seek(max(0, size - tail))
-                lines = f.read().split(b"\n")
-                if size > tail:
-                    lines = lines[1:]  # 途中から読んだ最初の行は欠けている
-                for raw in reversed(lines):
-                    if b'"session-owner"' not in raw:
-                        continue
-                    try:
-                        rec = json.loads(raw)
-                    except ValueError:
-                        continue
-                    if isinstance(rec, dict) and rec.get("type") == "session-owner" and _valid_uuid(rec.get("accountUuid")):
-                        return "found", rec["accountUuid"].lower()
-                if size <= tail:
-                    break
-    except OSError:
-        return "unreadable", None
-    return "missing", None
-
-
-def session_owner(path, tails=OWNER_TAILS):
-    """会話の記録の最後の session-owner の accountUuid（小文字）。読めない・無ければ None。"""
-    return read_owner(path, tails)[1]
-
-
-def empty_doc():
-    return {"version": VERSION, "current": None, "order": [], "accounts": {}}
+def empty_doc(now):
+    return {"version": VERSION, "current": None, "switched_at": int(now), "order": [], "accounts": {}}
 
 
 def valid_doc(doc):
-    """読める形の記録か（古い形・壊れたものは False）。"""
+    """読める形の記録か（古い形・壊れたものは False。版 2 以前は、ほかのアカウントの値が入っていることがあるので捨てる）。"""
     if not (isinstance(doc, dict) and doc.get("version") == VERSION):
         return False
     order, accts = doc.get("order"), doc.get("accounts")
@@ -127,6 +93,9 @@ def valid_doc(doc):
         return False
     if not (isinstance(accts, dict) and all(_valid_uuid(u) and isinstance(e, dict) for u, e in accts.items())
             and set(accts) <= set(order)):
+        return False
+    sw = doc.get("switched_at")
+    if not (isinstance(sw, (int, float)) and not isinstance(sw, bool)):
         return False
     cur = doc.get("current")
     return cur is None or (_valid_uuid(cur) and cur in order)
@@ -167,8 +136,9 @@ def merge_account(old, rec, now):
     return out or None
 
 
-def drop_copies(rec, doc, uuid):
-    """rec から、ほかのアカウントの同じ窓（戻る時刻の差が SAME_WINDOW_SEC 未満）と同じ % の窓を除く（何も残らなければ None）。"""
+def drop_others_windows(rec, doc, uuid):
+    """rec から、ほかのアカウントの記録にある窓と同じ窓（戻る時刻の差が SAME_WINDOW_SEC 未満）を除く（% は見ない）。
+    何も残らなければ None。戻る時刻の分からない窓は比べられないので残す。"""
     if not rec:
         return rec
     out = dict(rec)
@@ -176,35 +146,34 @@ def drop_copies(rec, doc, uuid):
         if key not in out:
             continue
         r = _epoch(out.get(f"{key}_resets_at"))
+        if not isinstance(r, (int, float)):
+            continue
         for u, e in doc["accounts"].items():
-            if u == uuid or _pct(e.get(key)) != out[key]:
+            if u == uuid or _pct(e.get(key)) is None:
                 continue
             er = _epoch(e.get(f"{key}_resets_at"))
-            if r is not None and er is not None and isinstance(r, (int, float)) and isinstance(er, (int, float)) \
-                    and abs(r - er) < SAME_WINDOW_SEC:
+            if isinstance(er, (int, float)) and abs(r - er) < SAME_WINDOW_SEC:
                 out.pop(key)
                 out.pop(f"{key}_resets_at", None)
                 break
     return out or None
 
 
-def update_accounts(old, owner, current, rec, now, guess=False):
-    """前の記録 old に、値の持ち主 owner（session-owner か .claude.json。None なら値は書かない）の値 rec
-    （statusline.usage_record の形か None）と、最後にログインしたアカウント current（None なら前のまま）を合わせた新しい記録。
-    guess は owner を .claude.json で決めたとき（このときだけ、ほかのアカウントの写りを除く。session-owner で分かった
-    値に効かせると、5 時間の窓で両方 0% のときなどに本当の値を捨て続ける）。old が壊れていれば作り直す。"""
-    doc = json.loads(json.dumps(old)) if valid_doc(old) else empty_doc()
-    for u in (current, owner):
-        if u is not None and u not in doc["order"]:
-            doc["order"].append(u)
-    if current is not None:
+def update_accounts(old, current, rec, now, transcript_mtime=None):
+    """前の記録 old に、いまのアカウント current の値 rec（statusline.usage_record の形か None）を合わせた新しい記録。
+
+    transcript_mtime はこのセッションの会話の記録の更新時刻（分からなければ None = 採る）。old が壊れている・古い形なら
+    作り直す（switched_at は作った時刻 = 初めて動かしたとき、止まっているセッションの値は採らない）。"""
+    doc = json.loads(json.dumps(old)) if valid_doc(old) else empty_doc(now)
+    if doc["current"] != current:
+        if doc["current"] is not None:
+            doc["switched_at"] = int(now)
         doc["current"] = current
-        doc["accounts"].setdefault(current, {})  # 値がまだ無くても「いまの側」として出す（「-」）
-    if owner is None:
-        return doc
-    entry = doc["accounts"].get(owner, {})
-    if guess:
-        rec = drop_copies(rec, doc, owner)
+    if current not in doc["order"]:
+        doc["order"].append(current)
+    entry = doc["accounts"].get(current, {})
+    stale = transcript_mtime is not None and transcript_mtime < doc["switched_at"]
+    rec = None if stale else drop_others_windows(rec, doc, current)
     if rec:
         before = _values(entry)
         merged = merge_account(before, rec, now)
@@ -212,8 +181,18 @@ def update_accounts(old, owner, current, rec, now, guess=False):
         recent = isinstance(at, (int, float)) and not isinstance(at, bool) and 0 <= now - at < USAGE_KEEP_SEC
         if merged is not None and (merged != before or not recent):
             entry = dict(merged, written_at=int(now))
-    doc["accounts"][owner] = entry
+    doc["accounts"][current] = entry  # 値がまだ無くても「いまの側」として出す（「-」）
     return doc
+
+
+def _transcript_mtime(data):
+    p = data.get("transcript_path")
+    if not isinstance(p, str) or not p:
+        return None
+    try:
+        return os.stat(os.path.expanduser(p)).st_mtime
+    except OSError:
+        return None
 
 
 def write_accounts(data, env, now, conf):
@@ -223,14 +202,10 @@ def write_accounts(data, env, now, conf):
         if path is None:
             return None
         current = account_uuid(env)
-        status, owner = read_owner(data.get("transcript_path"))
-        guess = status == "unreadable"  # 記録が読めて行が無い（1 MB を超える行の向こうなど）ときは、値の持ち主が分からない
-        if guess:
-            owner = current
-        if owner is None and current is None:
+        if current is None:
             return None
         old = _read_old(path)
-        doc = update_accounts(old, owner, current, usage_record(data), now, guess)
+        doc = update_accounts(old, current, usage_record(data), now, _transcript_mtime(data))
         if doc == old:
             return None
         write_json(path, doc)
