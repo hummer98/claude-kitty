@@ -6,9 +6,10 @@
 
 記録（write_accounts。設定 statusline.usage_accounts_file、既定 $XDG_STATE_HOME/claude-kitty/usage-accounts.json）:
 
-    {"version": 3, "current": "<uuid>", "switched_at": 1800000000, "order": ["<uuid>", ...],
-     "accounts": {"<uuid>": {"seven_day": 41.2, "seven_day_resets_at": 1800100000,
-                            "five_hour": 3, "five_hour_resets_at": 1800010000, "written_at": 1800000000}}}
+    {"version": 4, "current": "<uuid>", "switched_at": 1800000000, "order": ["<uuid>", ...],
+     "accounts": {"<uuid>": {"seven_day": 41.2, "seven_day_resets_at": 1800100000, "seven_day_as_of": 1799999990.5,
+                            "five_hour": 3, "five_hour_resets_at": 1800010000, "five_hour_as_of": 1799999990.5,
+                            "written_at": 1800000000}}}
 
   - 値の持ち主: いまログインしているアカウント（<CLAUDE_CONFIG_DIR か HOME>/.claude.json の oauthAccount.accountUuid）。
     動いているセッションは、ほかで /login すると新しいアカウントの資格情報で動くので、どのセッションの rate_limits も
@@ -21,10 +22,14 @@
         % も同じなら採らない（窓だけでは見分けられない: A の 5 時間の窓が尽きて 30 分後に B に移ると、窓が重なる）
     (b) 会話の記録（transcript_path）の更新時刻が switched_at より前のセッションの値は採らない（記録が無い・stat
         できなければ採る）
-    (c) 同じアカウントの中の合わせ方（merge_account）: 戻る時刻を過ぎた値は採らない／同じ窓は % の大きい方／違う窓なら
-        入ってきた方（(b) をすり抜けた値 = 入力の直後で応答の前、が入っても、次の本当の値で置き換わる）
+    (c) 同じアカウントの中の合わせ方（merge_account）: いちばん新しく応答したセッションの値が勝つ。各セッションは
+        最後の応答のときの値を送り続ける（同じ窓でも % がばらつき、止まったセッションは前の側の窓の値を送る）ので、
+        欄ごとに値を出したセッションの会話の記録の更新時刻（{窓}_as_of）を持ち、違う窓はそれより新しいときだけ置き換える。
+        同じ窓は % の大きい方。戻る時刻を過ぎた値は採らない
   - 限界: 切り替えの直後、最初の応答までは、新しい側は「-」か前の値のまま。止まっているセッションしか無いと更新されない。
     新しい側の % が、ほかのアカウントの記録の同じ窓と同じ値（たとえば両方 100%）になると、% が変わるか窓が戻るまで採らない。
+    切り替えのあと、止まっていたセッションに入力した直後（応答の前）は、そのセッションの前の側の値が、いちばん新しい
+    ものとして一時的に入る（応答が来れば、そのセッションの本当の値で置き換わる）。
 
 表示（render。kitty/tab_bar.py が描く）:
   - アカウントごとに「ラベル 残り時間 %」（statusline.usage_text と同じ形）。窓は設定 statusline.tabbar_window（既定 7 日）。
@@ -43,7 +48,7 @@ from config import DEFAULT_STATUSLINE, config_path, load_statusline_config  # no
 from statusline import (SAME_WINDOW_SEC, USAGE_KEEP_SEC, USAGE_WINDOWS, _epoch, _pct, _read_old, log_error, state_file,
                         usage_color, usage_record, usage_text, write_json)
 
-VERSION = 3
+VERSION = 4
 ACCOUNTS_NAME = "usage-accounts.json"
 SAME_PCT = 0.05       # (a) で「% が同じ」とみる差（写しなら同じ値。小数 1 桁の表示で別の値は別とみる）
 SEP = "  "
@@ -87,7 +92,7 @@ def empty_doc(now):
 
 
 def valid_doc(doc):
-    """読める形の記録か（古い形・壊れたものは False。版 2 以前は、ほかのアカウントの値が入っていることがあるので捨てる）。"""
+    """読める形の記録か（古い形・壊れたものは False。版 3 以前は、ほかのアカウントの値が入っていることがある・as_of が無いので捨てる）。"""
     if not (isinstance(doc, dict) and doc.get("version") == VERSION):
         return False
     order, accts = doc.get("order"), doc.get("accounts")
@@ -107,34 +112,50 @@ def _values(entry):
     return {k: v for k, v in entry.items() if k != "written_at"}
 
 
-def merge_account(old, rec, now):
+def _as_of(src, key):
+    v = src.get(f"{key}_as_of")
+    return v if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) else None
+
+
+def merge_account(old, rec, now, m=None):
     """1 つのアカウントの前の値 old と入ってきた値 rec を窓ごとに合わせる（何も無ければ None）。
 
-    statusline.merge_usage と違い、違う窓なら入ってきた方を採る: usage.json はどのアカウントの値も 1 つに混ぜるので
-    「戻る時刻の新しい方」で前の窓を退けるが、ここはアカウントごとなので、同じアカウントの値が違う窓を言ってきたら
-    そちらが新しい（前の窓の値は、戻る時刻を過ぎて採られない）。誤って入った値も、次の本当の値で置き換わる。"""
+    m は rec を送ったセッションの会話の記録の更新時刻（= そのセッションが最後に応答した時刻。分からなければ None）。
+    各セッションは自分の最後の応答のときの値を送り続けるので、いちばん新しく応答したセッションの値を正しいとみる。
+    欄ごとに、その値を出したセッションの更新時刻を {窓}_as_of に持つ（7 日と 5 時間で別々）:
+      - 欄が空・欄の窓が戻る時刻を過ぎている: 採る
+      - 同じ窓（戻る時刻の差が SAME_WINDOW_SEC 未満）: % の大きい方（同じ窓の中では % は減らない）。as_of は新しい方へ進める
+      - 違う窓（戻る時刻の分からない窓も、比べられないので違う窓とみる）: m が as_of より新しいときだけ置き換える。
+        m の分からない値はいちばん弱い（違う窓では、欄が空か過ぎているときだけ入る）"""
     out = {}
     for key in USAGE_WINDOWS:
-        rk = f"{key}_resets_at"
+        rk, ak = f"{key}_resets_at", f"{key}_as_of"
         cands = []
-        for src in (old, rec):
+        for src, at in ((old, _as_of(old, key)), (rec, m)):
             pct = _pct(src.get(key))
             if pct is None:
                 continue
             reset = _epoch(src.get(rk))
             if reset is not None and not (isinstance(reset, (int, float)) and math.isfinite(reset) and reset >= now):
                 continue  # 過ぎた（か読めない）窓
-            cands.append((pct, reset, src.get(rk)))
+            cands.append((pct, reset, src.get(rk), at))
         if not cands:
             continue
         pick = cands[-1]
         if len(cands) == 2:
-            (op, orr, _), (np_, nr, _) = cands
-            if orr is not None and nr is not None and abs(orr - nr) < SAME_WINDOW_SEC and op > np_:
-                pick = cands[0]  # 同じ窓の中では % は減らない
+            (op, orr, _, oa), (np_, nr, _, na) = cands
+            if orr is not None and nr is not None and abs(orr - nr) < SAME_WINDOW_SEC:
+                if op > np_:
+                    pick = cands[0]
+                ats = [x for x in (oa, na) if x is not None]
+                pick = pick[:3] + (max(ats) if ats else None,)
+            elif na is None or (oa is not None and na <= oa):
+                pick = cands[0]  # 前の値を出したセッションのほうが新しく応答している
         out[key] = pick[0]
         if pick[2] is not None and pick[1] is not None:
             out[rk] = pick[2]
+        if pick[3] is not None:
+            out[ak] = pick[3]
     return out or None
 
 
@@ -186,7 +207,7 @@ def update_accounts(old, current, rec, now, transcript_mtime=None):
     rec = None if stale else drop_others_windows(rec, doc, current, now)
     if rec:
         before = _values(entry)
-        merged = merge_account(before, rec, now)
+        merged = merge_account(before, rec, now, transcript_mtime)
         at = entry.get("written_at")
         recent = isinstance(at, (int, float)) and not isinstance(at, bool) and 0 <= now - at < USAGE_KEEP_SEC
         if merged is not None and (merged != before or not recent):

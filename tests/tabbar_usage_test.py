@@ -6,6 +6,7 @@
 import importlib.machinery
 import importlib.util
 import json
+import random
 import os
 import py_compile
 import subprocess
@@ -188,7 +189,8 @@ class Record(Env):
         self.write(limits(7, NOW + 7 * 86400, transcript=ta), now=NOW + 60)
         got = self.read()
         self.assertEqual(got["accounts"][UB]["seven_day"], 7)
-        self.assertEqual(got["accounts"][UA], {"seven_day": 30, "seven_day_resets_at": NOW + LEFT, "written_at": NOW})
+        self.assertEqual(got["accounts"][UA], {"seven_day": 30, "seven_day_resets_at": NOW + LEFT,
+                                               "seven_day_as_of": NOW + 10 ** 6, "written_at": NOW})
 
     def test_stale_session_with_known_other_window_is_dropped(self):
         """(a) 切り替えのあと、止まっていたセッションが A の値を送る: A の記録に、まだ戻っていない同じ窓・同じ % があれば採らない。"""
@@ -240,6 +242,91 @@ class Record(Env):
         del d["accounts"][UA]
         self.assertEqual(TU.drop_others_windows(rec, d, UB, NOW + 3000), rec)
 
+    def test_latest_response_wins_real_sessions(self):
+        """実物の形（2026-12-13）: いまは B。各セッションは最後の応答のときの値を送る。どの順で何周流しても、
+        B の欄は、いちばん新しく応答したセッションの窓の最大（8%・B の窓）に落ち着き、A の窓の値（95・68・2）は入らない。"""
+        rb, ra = NOW + 163 * 3600, NOW + 35 * 3600
+        rows = [(8, rb, 58), (7, rb, 83), (4, rb, 713), (5, rb, 2411), (6, rb, 1400), (7, rb, 1500), (6, rb, 1700),
+                (7, rb, 1900), (6, rb, 2000), (95, ra, 753), (68, ra, 3303), (2, ra, 473420)] + [None] * 5
+        self.login(UB)
+        self.write({"session_name": "x"}, now=NOW - 1023)  # 記録を作り直した時刻 = switched_at
+        sessions = []
+        for i, r in enumerate(rows):
+            if r is None:
+                sessions.append({"session_name": "x"})
+            else:
+                pct, reset, age = r
+                sessions.append(limits(pct, reset, transcript=self.transcript(f"s{i}", at=NOW - age)))
+        rnd = random.Random(20261213)
+        orders = [sorted(sessions, key=lambda d: -d.get("rate_limits", {}).get("seven_day", {}).get(
+            "used_percentage", 0))]  # 95 が先に入る順
+        orders += [rnd.sample(sessions, len(sessions)) for _ in range(30)]
+        t = NOW
+        for n, order in enumerate(orders):
+            for d in order:
+                t += 1
+                self.write(d, now=t)
+                if n:  # 1 周目のあとは、どの 1 つを書いても動かない
+                    got = self.read()["accounts"][UB]
+                    self.assertEqual((got["seven_day"], got["seven_day_resets_at"]), (8, rb))
+            with self.subTest(round=n):
+                got = self.read()
+                self.assertEqual((got["accounts"][UB]["seven_day"], got["accounts"][UB]["seven_day_resets_at"]), (8, rb))
+                self.assertEqual((got["order"], set(got["accounts"])), ([UB], {UB}))
+
+    def test_switch_back_takes_first_response_of_new_side(self):
+        """B の値が入ったあと A にログインし直す: A で最初に応答したセッションの値が A の欄に入り、B の欄は変わらない。
+        止まったセッション（切り替えより前に応答）の B の値は A の欄に入らない。"""
+        rb, ra = NOW + 6 * 86400, NOW + LEFT
+        self.login(UB)
+        self.write({"session_name": "x"}, now=NOW)
+        stopped = self.transcript("stopped", at=NOW + 50)
+        self.write(limits(20, rb, transcript=stopped), now=NOW + 60)
+        self.login(UA)
+        self.write({"session_name": "x"}, now=NOW + 100)  # 切り替えに気づく
+        self.write(limits(20, rb, transcript=stopped), now=NOW + 110)
+        self.assertEqual(self.read()["accounts"][UA], {})
+        first = self.transcript("first", at=NOW + 150)
+        self.write(limits(41, ra, transcript=first), now=NOW + 160)
+        for _ in range(2):
+            self.write(limits(20, rb, transcript=stopped), now=NOW + 170)
+        got = self.read()
+        self.assertEqual((got["accounts"][UA]["seven_day"], got["accounts"][UA]["seven_day_resets_at"]), (41, ra))
+        self.assertEqual((got["accounts"][UB]["seven_day"], got["accounts"][UB]["seven_day_resets_at"]), (20, rb))
+
+    def test_as_of_rules(self):
+        w1, w2 = NOW + LEFT, NOW + 6 * 86400
+        m = TU.merge_account
+        # 同じ窓は % の大きい方、as_of は新しい方へ進む → その後の、間の時刻の違う窓は採らない
+        f = m({}, {"seven_day": 4, "seven_day_resets_at": w1}, NOW, 100)
+        f = m(f, {"seven_day": 8, "seven_day_resets_at": w1 + 60}, NOW, 200)
+        self.assertEqual(f, {"seven_day": 8, "seven_day_resets_at": w1 + 60, "seven_day_as_of": 200})
+        self.assertEqual(m(f, {"seven_day": 3, "seven_day_resets_at": w1}, NOW, 50)["seven_day_as_of"], 200)
+        self.assertEqual(m(f, {"seven_day": 95, "seven_day_resets_at": w2}, NOW, 150), f)
+        self.assertEqual(m(f, {"seven_day": 95, "seven_day_resets_at": w2}, NOW, 200), f)  # 同じ時刻なら前のまま
+        self.assertEqual(m(f, {"seven_day": 95, "seven_day_resets_at": w2}, NOW, 201),
+                         {"seven_day": 95, "seven_day_resets_at": w2, "seven_day_as_of": 201})
+        # 窓ごとに別々: 7 日の as_of が新しくても、5 時間の欄は 5 時間の as_of と比べる
+        g = {"seven_day": 8, "seven_day_resets_at": w1, "seven_day_as_of": 200,
+             "five_hour": 50, "five_hour_resets_at": NOW + 3600, "five_hour_as_of": 10}
+        got = m(g, {"five_hour": 3, "five_hour_resets_at": NOW + FIVE}, NOW, 50)
+        self.assertEqual((got["five_hour"], got["five_hour_as_of"], got["seven_day"]), (3, 50, 8))
+        # m が分からない値: 空の欄・過ぎた欄には入る、違う窓の欄は置き換えない、同じ窓なら大きい % を入れる（as_of はそのまま）
+        self.assertEqual(m({}, {"seven_day": 5, "seven_day_resets_at": w1}, NOW), {"seven_day": 5, "seven_day_resets_at": w1})
+        old = {"seven_day": 9, "seven_day_resets_at": NOW - 1, "seven_day_as_of": 300}
+        self.assertEqual(m(old, {"seven_day": 5, "seven_day_resets_at": w1}, NOW), {"seven_day": 5, "seven_day_resets_at": w1})
+        self.assertEqual(m(f, {"seven_day": 95, "seven_day_resets_at": w2}, NOW), f)
+        self.assertEqual(m(f, {"seven_day": 9, "seven_day_resets_at": w1}, NOW),
+                         {"seven_day": 9, "seven_day_resets_at": w1, "seven_day_as_of": 200})
+        # as_of の無い欄（m の分からなかった値）は、m の分かる違う窓の値で置き換わる
+        self.assertEqual(m({"seven_day": 5, "seven_day_resets_at": w1}, {"seven_day": 7, "seven_day_resets_at": w2}, NOW, 1),
+                         {"seven_day": 7, "seven_day_resets_at": w2, "seven_day_as_of": 1})
+        # 壊れた as_of は無いものとみる
+        for bad in (True, "9", float("inf")):
+            with self.subTest(bad=bad):
+                h = {"seven_day": 5, "seven_day_resets_at": w1, "seven_day_as_of": bad}
+                self.assertEqual(m(h, {"seven_day": 7, "seven_day_resets_at": w2}, NOW, 1)["seven_day"], 7)
+
     def test_stale_session_before_switch_is_dropped(self):
         """(b) A の記録が無くても、会話の記録の更新が切り替えに気づいた時刻より前のセッションの値は採らない。"""
         self.login(UA)
@@ -267,6 +354,7 @@ class Record(Env):
         typed = self.transcript("t", at=NOW + 50)
         self.write(limits(70, NOW + 6 * 86400, transcript=typed), now=NOW + 60)  # A の値がすり抜けた
         self.assertEqual(self.read()["accounts"][UB]["seven_day"], 70)
+        typed = self.transcript("t", at=NOW + 110)  # 応答で会話の記録が更新される
         self.write(limits(7, NOW + 2 * 86400, transcript=typed), now=NOW + 120)  # 応答のあとの B の値
         got = self.read()["accounts"][UB]
         self.assertEqual((got["seven_day"], got["seven_day_resets_at"]), (7, NOW + 2 * 86400))
@@ -288,9 +376,9 @@ class Record(Env):
         self.assertFalse(hasattr(TU, "read_owner") or hasattr(TU, "session_owner"))
 
     def test_wrong_window_does_not_stick(self):
-        """誤って入った値（戻る時刻の遅い別の窓）は、同じアカウントの次の値で置き換わる（usage.json とは違う）。"""
-        d = TU.update_accounts({}, UB, {"seven_day": 70, "seven_day_resets_at": NOW + 6 * 86400}, NOW)
-        d = TU.update_accounts(d, UB, {"seven_day": 21, "seven_day_resets_at": NOW + LEFT}, NOW + 100)
+        """誤って入った値（戻る時刻の遅い別の窓）は、より新しく応答したセッションの値で置き換わる（usage.json とは違う）。"""
+        d = TU.update_accounts({}, UB, {"seven_day": 70, "seven_day_resets_at": NOW + 6 * 86400}, NOW, NOW + 1)
+        d = TU.update_accounts(d, UB, {"seven_day": 21, "seven_day_resets_at": NOW + LEFT}, NOW + 100, NOW + 90)
         self.assertEqual(d["accounts"][UB]["seven_day"], 21)
         self.assertEqual(d["accounts"][UB]["seven_day_resets_at"], NOW + LEFT)
         # 同じ窓（差 1 時間未満）の中では大きい方
@@ -316,17 +404,28 @@ class Record(Env):
         self.login(UB)
         self.write(limits(8, NOW + LEFT), now=NOW)
         got = self.read()
-        self.assertEqual((got["version"], got["order"], set(got["accounts"])), (3, [UB], {UB}))
+        self.assertEqual((got["version"], got["order"], set(got["accounts"])), (4, [UB], {UB}))
         self.assertEqual(got["accounts"][UB]["seven_day"], 8)
+
+    def test_version_3_is_rebuilt(self):
+        """版 3 の記録は as_of が無い（どの値が新しい応答のものか分からない）ので、捨てて作り直す。"""
+        self.path.parent.mkdir(parents=True)
+        self.path.write_text(json.dumps({"version": 3, "current": UB, "switched_at": NOW - 10, "order": [UB, UA],
+                                         "accounts": {UB: {"seven_day": 95, "seven_day_resets_at": NOW + LEFT},
+                                                      UA: {"seven_day": 7}}}))
+        self.login(UB)
+        self.write({"session_name": "x"}, now=NOW)
+        got = self.read()
+        self.assertEqual((got["version"], got["order"], got["accounts"], got["switched_at"]), (4, [UB], {UB: {}}, NOW))
 
     def test_broken_or_old_file_is_rebuilt(self):
         self.login(UA)
         self.path.parent.mkdir(parents=True)
         for old in ("{broken", "[1]", json.dumps({"version": 0, "accounts": {}}),
-                    json.dumps({"version": 3, "current": UA, "switched_at": NOW, "order": "x", "accounts": {}}),
-                    json.dumps({"version": 3, "current": UA, "order": [UA], "accounts": {}}),  # switched_at が無い
-                    json.dumps({"version": 3, "current": UA, "switched_at": True, "order": [UA], "accounts": {}}),
-                    json.dumps({"version": 3, "current": UA, "switched_at": "1", "order": [UA], "accounts": {}}),
+                    json.dumps({"version": 4, "current": UA, "switched_at": NOW, "order": "x", "accounts": {}}),
+                    json.dumps({"version": 4, "current": UA, "order": [UA], "accounts": {}}),  # switched_at が無い
+                    json.dumps({"version": 4, "current": UA, "switched_at": True, "order": [UA], "accounts": {}}),
+                    json.dumps({"version": 4, "current": UA, "switched_at": "1", "order": [UA], "accounts": {}}),
                     json.dumps({"version": 1, "current": UA, "order": [UA], "accounts": {}})):
             with self.subTest(old=old):
                 self.path.write_text(old)
@@ -456,10 +555,10 @@ class Render(unittest.TestCase):
         p = Path(tmp.name) / "a.json"
         self.assertIsNone(TU.load_doc(p))
         bad = ["{broken", "[]", json.dumps({"version": 2, "order": [], "accounts": {}, "current": None}),
-               json.dumps({"version": 3, "switched_at": NOW, "order": [UA], "accounts": {UB: {}}, "current": UA}),
-               json.dumps({"version": 3, "switched_at": NOW, "order": [UA], "accounts": {}, "current": UB}),
-               json.dumps({"version": 3, "switched_at": NOW, "order": [UA, UA], "accounts": {}, "current": None}),
-               json.dumps({"version": 3, "switched_at": NOW, "order": [UA], "accounts": {UA: []}, "current": None})]
+               json.dumps({"version": 4, "switched_at": NOW, "order": [UA], "accounts": {UB: {}}, "current": UA}),
+               json.dumps({"version": 4, "switched_at": NOW, "order": [UA], "accounts": {}, "current": UB}),
+               json.dumps({"version": 4, "switched_at": NOW, "order": [UA, UA], "accounts": {}, "current": None}),
+               json.dumps({"version": 4, "switched_at": NOW, "order": [UA], "accounts": {UA: []}, "current": None})]
         for b in bad:
             with self.subTest(b=b):
                 p.write_text(b)
