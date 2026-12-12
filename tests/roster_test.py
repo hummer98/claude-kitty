@@ -715,13 +715,37 @@ class Restart(unittest.TestCase):
         self.assertIsNone(R.parked_record(None, front, [front, bg]))
         self.assertIs(R.parked_record(self.pane(), front, [front, bg, {"kind": "bg", "jobId": ["x"]}]), bg)
 
+    def test_parked_helpers(self):
+        self.assertEqual(R.parked_stop_argv("claude", {"jobId": JOB}), ["claude", "stop", JOB])
+        for bad in ({}, {"jobId": None}, {"jobId": "-rf"}, {"jobId": "a b"}, {"jobId": ["x"]}, None):
+            self.assertIsNone(R.parked_stop_argv("claude", bad), bad)
+        front = {"status": "idle", "sessionId": SID_A, "parkedJobId": JOB, "kind": "interactive"}
+        self.assertIsNone(R.parked_front_refusal("a", front, ""))
+        self.assertIsNone(R.parked_front_refusal("a", front, "done"))
+        self.assertIn("status=busy", R.parked_front_refusal("a", dict(front, status="busy"), ""))
+        self.assertIn("status=None", R.parked_front_refusal("a", None, ""))
+        self.assertIn("claude-state=waiting", R.parked_front_refusal("a", front, "waiting"))
+        self.assertTrue(R.parked_front_same(front, dict(front, status="busy")))
+        self.assertFalse(R.parked_front_same(front, dict(front, sessionId=SID_N)))
+        self.assertFalse(R.parked_front_same(front, dict(front, parkedJobId=None)))
+        self.assertFalse(R.parked_front_same(front, None))
+        recs = [{"pid": 900, "sessionId": SID_N, "kind": "bg"}, {"pid": 12, "sessionId": SID_N, "kind": "interactive"},
+                {"pid": 30, "sessionId": SID_N, "kind": "interactive"}]
+        self.assertEqual(R.reopened_record(recs, SID_N, {900, 12})["pid"], 30)
+        self.assertIsNone(R.reopened_record(recs[:2], SID_N, {12}))  # kind=bg は数えない
+        self.assertIsNone(R.reopened_record(recs, SID_A, set()))
+        self.assertIsNone(R.reopened_note("a", {"name": "a"}, True))
+        self.assertIsNone(R.reopened_note("a", {}, True))
+        self.assertEqual(R.reopened_note("a", {"name": "a-f9"}, True), "名前が a-f9 になった。/rename a を")
+        self.assertEqual(R.reopened_note("a", {"name": "a"}, False), "/rename a が要るかもしれない")
+
     def test_parked_plan_lines(self):
         bg = {"pid": 900, "sessionId": SID_N, "kind": "bg", "jobId": JOB}
         lines = R.parked_plan_lines("a", SID_A, bg, 900, 12, "/w", None)
         self.assertEqual(len(lines), 2)
         self.assertIn("背景に移った会話（前面は aaaaaaaa、続きは bbbbbbbb）", lines[0])
         self.assertIn("bbbbbbbb を /w / モデル 既定 で", lines[0])
-        self.assertIn("pid 900", lines[1])
+        self.assertIn(f"pid 900。claude stop {JOB}", lines[1])
         self.assertIn("pid 12", lines[1])
         self.assertLess(lines[1].index("pid 900"), lines[1].index("pid 12"))  # host が先
 
@@ -1168,14 +1192,44 @@ sid=$2; model=""
 [ "$3" = --model ] && model=$4
 echo "start $sid model=$model cwd=$PWD" >> "$FAKE_CLAUDE_LOG"
 st=$(cut -d' ' -f22 /proc/$$/stat)
-printf '{"pid":%d,"sessionId":"%s","cwd":"%s","procStart":"%s","status":"%s","kind":"interactive"}' \
-  $$ "$sid" "$PWD" "$st" "$(cat "$FAKE_STATUS_FILE" 2>/dev/null || echo idle)" > "$CLAUDE_SESSIONS_DIR/$$.json"
+# kind と name は、ファイルがあればその中身（開き直したあとの claude だけを変える試験のため）
+kind=$(cat "$FAKE_KIND_FILE" 2>/dev/null || echo interactive); nm=$(cat "$FAKE_NAME_FILE" 2>/dev/null)
+printf '{"pid":%d,"sessionId":"%s","cwd":"%s","procStart":"%s","status":"%s","kind":"%s"%s}' \
+  $$ "$sid" "$PWD" "$st" "$(cat "$FAKE_STATUS_FILE" 2>/dev/null || echo idle)" "$kind" \
+  "$([ -n "$nm" ] && printf ',"name":"%s"' "$nm")" > "$CLAUDE_SESSIONS_DIR/$$.json"
 if [ -n "$FAKE_HOOK" ]; then "$FAKE_HOOK" "$sid"; fi
 if [ -n "$FAKE_ONESHOT" ]; then rm -f "$CLAUDE_SESSIONS_DIR/$$.json"; exit 0; fi
 if [ -n "$FAKE_IGNORE_TERM" ]; then trap 'echo "ignored $sid" >> "$FAKE_CLAUDE_LOG"' TERM
 else trap 'rm -f "$CLAUDE_SESSIONS_DIR/$$.json"; echo "term $sid" >> "$FAKE_CLAUDE_LOG"; [ -n "$FAKE_TERM_TOUCH" ] && touch "$FAKE_TERM_TOUCH"; kill $! 2>/dev/null; exit 0' TERM; fi
 sleep 120 & while :; do wait && break; done
 """
+
+FAKE_CLAUDE_STOP = r"""#!/usr/bin/env python3
+# 偽の claude stop <jobId>: 引数と、そのときの CLAUDE_CONFIG_DIR・前面が生きていたかを記録する。
+# FAKE_STOP_MODE: ok（host に SIGTERM）/ fail（rc=1）/ hang（終わらない）/ nokill（rc=0 だが host は残る）/
+# front-json（ok に加えて、前面の記録を新しい ID の対話セッションに書き換える）
+import json, os, signal, sys, time
+front = os.environ.get("FAKE_STOP_FRONT")
+with open(os.environ["FAKE_STOP_LOG"], "a") as f:
+    f.write(json.dumps({"argv": sys.argv[1:], "config_dir": os.environ.get("CLAUDE_CONFIG_DIR"),
+                        "front_alive": bool(front) and os.path.exists(f"/proc/{front}")}) + "\n")
+mode = os.environ.get("FAKE_STOP_MODE", "ok")
+if mode == "hang":
+    time.sleep(60)
+if mode == "fail":
+    print("No session matching", file=sys.stderr)
+    sys.exit(1)
+if mode in ("ok", "front-json"):
+    os.kill(int(os.environ["FAKE_STOP_HOST"]), signal.SIGTERM)
+if mode == "front-json":
+    fj = os.environ["FAKE_STOP_FRONT_JSON"]
+    d = json.load(open(fj))
+    d.update(sessionId=os.environ["FAKE_STOP_NEW"], kind="interactive")
+    d.pop("parkedJobId", None)
+    json.dump(d, open(fj, "w"))
+print("stopped " + sys.argv[-1])
+"""
+
 
 FAKE_KITTEN = r"""#!/usr/bin/env python3
 import json, os, sys
@@ -1673,22 +1727,38 @@ json.dump({{"waiter_pid": pid, "wait_id": {SID_A!r}, "session_id": {SID_A!r}, "c
 
     # -- 背景に移った会話（← や /bg）の restart --
 
-    def parked_setup(self, bg_status="idle", host_ignores_term=False, host_alive=True):
-        """claude-wait で開いた前面（SID_A、parkedJobId）と、daemon の中の host（SID_N、kind=bg）の組を作る。"""
+    def parked_setup(self, bg_status="idle", host_alive=True, stop_mode="ok"):
+        """claude-wait で開いた前面（SID_A、parkedJobId）と、daemon の中の host（SID_N、kind=bg）の組を作る。
+        host は偽の claude stop（FAKE_STOP_MODE）で止める。開き直したあとの claude の kind・name は、あとで
+        self.d/kind・self.d/name を書けば変わる（claude-wait の環境は起動のときに決まるので、先に渡しておく）。"""
+        self.env.update(FAKE_KIND_FILE=str(self.d / "kind"), FAKE_NAME_FILE=str(self.d / "name"))
         p, front = self.start_pane("a", SID_A, "opus")
         f = self.d / "sessions" / f"{front}.json"
         f.write_text(json.dumps(dict(json.loads(f.read_text()), parkedJobId=JOB)))
-        cmd = "trap '' TERM; exec sleep 60" if host_ignores_term else "exec sleep 60"
-        host = self.detached("sh", "-c", cmd)
+        host = self.detached("sh", "-c", "exec sleep 60")
         st = self.wait_until(lambda: (lambda t: t if t.split()[0] == "S" else None)(
             Path(f"/proc/{host}/stat").read_text().rsplit(")", 1)[1]), what="host の起動").split()[19]
         if not host_alive:
             st = str(int(st) + 1)  # procStart が合わない = 死んだ host の古い記録（pid の再利用）
-        (self.d / "sessions" / f"{host}.json").write_text(json.dumps(
-            {"pid": host, "sessionId": SID_N, "procStart": st, "status": bg_status, "kind": "bg", "jobId": JOB,
-             "cwd": str(self.d / "work")}))
+        self.write_host(host, st, bg_status)
+        stop = self.d / "bin/claude-stop"
+        stop.write_text(FAKE_CLAUDE_STOP)
+        stop.chmod(0o755)
+        self.stop_log = self.d / "stop.log"
+        self.env.update(CLAUDE_ROSTER_CLAUDE=str(stop), FAKE_STOP_LOG=str(self.stop_log), FAKE_STOP_MODE=stop_mode,
+                        FAKE_STOP_HOST=str(host), FAKE_STOP_FRONT=str(front), FAKE_STOP_FRONT_JSON=str(f),
+                        FAKE_STOP_NEW=SID_N, CLAUDE_ROSTER_RESTART_REOPEN_WAIT="2")
         self.pane_ls(p, front)
         return p, front, host
+
+    def write_host(self, host, st, status="idle", **kw):
+        rec = {"pid": host, "sessionId": SID_N, "procStart": st, "status": status, "kind": "bg", "jobId": JOB,
+               "cwd": str(self.d / "work")}
+        rec.update(kw)
+        (self.d / "sessions" / f"{host}.json").write_text(json.dumps(rec))
+
+    def stops(self):
+        return [json.loads(x) for x in self.stop_log.read_text().splitlines()] if self.stop_log.exists() else []
 
     def gone(self, pid):
         stat = Path(f"/proc/{pid}/stat")
@@ -1697,18 +1767,30 @@ json.dump({{"waiter_pid": pid, "wait_id": {SID_A!r}, "session_id": {SID_A!r}, "c
         except (OSError, IndexError):
             return True
 
+    def recheck_hook(self, body):
+        """止める直前の確認の前（.next を書いたあと）に、状態を変える試験用の差し込み。"""
+        hook = self.d / "bin/restart-hook"
+        hook.write_text("#!/usr/bin/env python3\nimport json, os, signal, sys\n" + body)
+        hook.chmod(0o755)
+        self.env["CLAUDE_ROSTER_RESTART_TEST_HOOK"] = str(hook)
+
+    def assert_untouched(self, host, front):
+        """何も止めていない: claude stop を呼んでいない、host と前面が生きている、続きの指示が残っていない。"""
+        self.assertEqual(self.stops(), [])
+        self.assertFalse(self.gone(host))
+        self.assertNotIn(f"term {SID_A}", self.lines())
+        self.assertFalse((self.d / "rt/claude-wait" / f"{SID_A}.next").exists())
+
     def test_restart_parked_dry_run(self):
         p, front, host = self.parked_setup()
         for extra in ((), ("--allow-bg",)):
             with self.subTest(extra=extra):
                 out = self.roster("restart", "a", "--dry-run", *extra).stdout
                 self.assertIn("背景に移った会話（前面は aaaaaaaa、続きは bbbbbbbb）", out)
-                self.assertIn(f"host（pid {host}）", out)
+                self.assertIn(f"host（pid {host}。claude stop {JOB}）", out)
                 self.assertIn(f"前面（pid {front}）", out)
                 self.assertEqual("--allow-bg" in out, not extra)  # 付けていなければ、実行に要ると添える
-        self.assertFalse((self.d / "rt/claude-wait" / f"{SID_A}.next").exists())
-        self.assertFalse(self.gone(host))
-        self.assertEqual(self.lines(), [f"start {SID_A} model=opus cwd={self.d / 'work'}"])  # 何も止めていない
+        self.assert_untouched(host, front)
         # 保護するプロセスが動いていても、--dry-run は断らずに注意を出して計画を見せる（実行は断る）
         guarded = subprocess.Popen(["sleep", "61.345"]); self.procs.append(guarded)
         (self.d / "config.json").write_text(json.dumps({"view": {"left": "lead", "guard": ["^sleep 61\\.345"]}}))
@@ -1717,38 +1799,115 @@ json.dump({{"waiter_pid": pid, "wait_id": {SID_A!r}, "session_id": {SID_A!r}, "c
         self.assertIn("続きは bbbbbbbb", out)
         r = self.roster("restart", "a", "--allow-bg", ok=(2,))
         self.assertIn("保護するプロセス", r.stderr)
+        self.assert_untouched(host, front)
 
-    def test_restart_parked_needs_allow_bg_and_idle_host(self):
+    def test_restart_parked_refusals(self):
         p, front, host = self.parked_setup(bg_status="busy")
         # 前面の JSON は idle でも、背景の host が busy なら断る
         r = self.roster("restart", "a", "--allow-bg", ok=(3,))
         self.assertIn("idle でない（status=busy）", r.stderr)
-        hf = self.d / "sessions" / f"{host}.json"
-        hf.write_text(json.dumps(dict(json.loads(hf.read_text()), status="idle")))
+        st = Path(f"/proc/{host}/stat").read_text().rsplit(")", 1)[1].split()[19]
+        self.write_host(host, st)
         r = self.roster("restart", "a", ok=(3,))
         self.assertIn("--allow-bg を付ける", r.stderr)
-        self.assertFalse((self.d / "rt/claude-wait" / f"{SID_A}.next").exists())
-        self.assertFalse(self.gone(host))
-        self.assertEqual(self.lines(), [f"start {SID_A} model=opus cwd={self.d / 'work'}"])
+        # 前面が busy・前面（古い ID）の claude-state が working
+        f = self.d / "sessions" / f"{front}.json"
+        idle = json.loads(f.read_text())
+        f.write_text(json.dumps(dict(idle, status="busy")))
+        r = self.roster("restart", "a", "--allow-bg", ok=(3,))
+        self.assertIn("前面の claude は idle でない（status=busy）", r.stderr)
+        f.write_text(json.dumps(idle))
+        cs = self.d / "rt/claude-state"
+        cs.mkdir(exist_ok=True)
+        (cs / f"{SID_A}.json").write_text(json.dumps({"state": "working"}))
+        r = self.roster("restart", "a", "--allow-bg", ok=(3,))
+        self.assertIn("前面の claude は idle でない（claude-state=working）", r.stderr)
+        (cs / f"{SID_A}.json").unlink()
+        # host の pid をほかのセッションも持っている: 理由に合う文で断る
+        other = self.d / "sessions" / "other.json"
+        other.write_text(json.dumps({"pid": host, "sessionId": SID_D, "procStart": st, "kind": "bg", "jobId": "dddddddd"}))
+        r = self.roster("restart", "a", "--allow-bg", ok=(3,))
+        self.assertIn("ほかのセッションも持っている", r.stderr)
+        self.assertNotIn("--allow-bg を付けたときだけ", r.stderr)
+        other.unlink()
+        # 前面が claude-wait の子でない（ペインの claude-wait が別のプロセス）: 止めない
+        stray = subprocess.Popen(["sleep", "60"]); self.procs.append(stray)
+        self.write_ls([win(1, "lead", []),
+                       win(2, "a", [proc(stray.pid, "python3", "claude-wait", "a", SID_A),
+                                    proc(front, "/bin/bash", str(self.d / "bin/claude"), "--resume", SID_A)])])
+        r = self.roster("restart", "a", "--allow-bg", ok=(3,))
+        self.assertIn("claude-wait から開かれていない", r.stderr)
+        self.assert_untouched(host, front)
 
-    def test_restart_parked_host_does_not_stop(self):
-        p, front, host = self.parked_setup(host_ignores_term=True)
-        r = self.roster("restart", "a", "--allow-bg", "--timeout", "1", ok=(1,))
-        self.assertIn("止まらなかった", r.stderr)
-        self.assertFalse((self.d / "rt/claude-wait" / f"{SID_A}.next").exists())  # 続きの指示は消す
+    def test_restart_parked_recheck_host_pid_replaced(self):
+        p, front, host = self.parked_setup()
+        other = self.detached("sh", "-c", "exec sleep 60")
+        self.wait_until(lambda: Path(f"/proc/{other}/stat").read_text().rsplit(")", 1)[1].split()[0] == "S", what="起動")
+        ost = Path(f"/proc/{other}/stat").read_text().rsplit(")", 1)[1].split()[19]
+        hf = self.d / "sessions" / f"{host}.json"
+        self.recheck_hook(f"""d = json.load(open({str(hf)!r}))
+os.remove({str(hf)!r})
+d.update(pid={other}, procStart={ost!r})
+json.dump(d, open({str(self.d / 'sessions' / f'{other}.json')!r}, "w"))
+""")
+        r = self.roster("restart", "a", "--allow-bg", ok=(3,))
+        self.assertIn("止める直前に状態が変わった", r.stderr)
+        self.assert_untouched(host, front)
+        self.assertFalse(self.gone(other))
+
+    def test_restart_parked_recheck_front_busy(self):
+        p, front, host = self.parked_setup()
+        f = self.d / "sessions" / f"{front}.json"
+        self.recheck_hook(f"""d = json.load(open({str(f)!r}))
+d["status"] = "busy"
+json.dump(d, open({str(f)!r}, "w"))
+""")
+        r = self.roster("restart", "a", "--allow-bg", ok=(3,))
+        self.assertIn("止める直前に状態が変わった", r.stderr)
+        self.assert_untouched(host, front)
+
+    def test_restart_parked_recheck_front_gone(self):
+        p, front, host = self.parked_setup()
+        # 前面が消えた（SIGKILL。記録は残る）。claude-wait は続きの指示を読んで host の終わりを待つが、host は止めない
+        self.recheck_hook(f"os.kill({front}, signal.SIGKILL)\n")
+        r = self.roster("restart", "a", "--allow-bg", ok=(3,))
+        self.assertIn("止める直前に状態が変わった", r.stderr)
+        self.assertEqual(self.stops(), [])
         self.assertFalse(self.gone(host))
-        self.assertEqual(self.lines(), [f"start {SID_A} model=opus cwd={self.d / 'work'}"])  # 前面は止めていない
-        self.assertIsNone(p.poll())
+        self.assertFalse((self.d / "rt/claude-wait" / f"{SID_A}.next").exists())
+
+    def test_restart_parked_claude_stop_fails(self):
+        for mode, msg in (("fail", "終了コード 1: No session matching"), ("hang", "終わらなかった"),
+                          ("nokill", "止まらなかった")):
+            with self.subTest(mode=mode):
+                p, front, host = self.parked_setup(stop_mode=mode)
+                r = self.roster("restart", "a", "--allow-bg", "--timeout", "1", ok=(1,))
+                self.assertIn(msg, r.stderr)
+                self.assertIn("前面は止めていない", r.stderr)
+                self.assertFalse((self.d / "rt/claude-wait" / f"{SID_A}.next").exists())  # 続きの指示は消す
+                self.assertEqual([s["argv"] for s in self.stops()], [["stop", JOB]])
+                self.assertFalse(self.gone(host))
+                self.assertNotIn(f"term {SID_A}", self.lines())  # 前面には合図を送っていない
+                self.assertIsNone(p.poll())
+                p.kill(); p.wait()
+                for pid in (front, host):
+                    subprocess.run(["kill", "-9", str(pid)], capture_output=True)
+                for x in list((self.d / "sessions").glob("*.json")) + [self.stop_log, self.log]:
+                    x.unlink(missing_ok=True)
 
     def test_restart_parked_reopens_new_id_and_save_records_it(self):
         p, front, host = self.parked_setup()
+        (self.d / "name").write_text("a-f9")  # 開き直した会話の名前が変わる（実物で 1 例）
         self.roster("save")
         self.assertEqual(self.saved()["sessions"]["a"]["session_id"], SID_A)  # 保存は前面の古い ID（直す前の穴）
         orig = self.d / "rt/claude-wait" / f"{SID_A}.next"
         out = self.roster("restart", "a", "--allow-bg", "--model", "haiku").stdout
         self.assertIn("続きは bbbbbbbb", out)
         self.assertIn("開き直した", out)
-        self.assertTrue(self.gone(host))  # host と前面の両方に止める合図が行った
+        self.assertIn("名前が a-f9 になった。/rename a を", out)
+        # host は claude stop <jobId> で、前面より先に止めた（呼んだときは前面がまだ生きていた）
+        self.assertEqual(self.stops(), [{"argv": ["stop", JOB], "config_dir": None, "front_alive": True}])
+        self.assertTrue(self.gone(host))
         self.assertIn(f"term {SID_A}", self.lines())
         # claude-wait が、新しい ID を、余計な引数なしで前面に開き直した（.next は読まれて消えている）
         self.assertEqual(self.lines()[-1], f"start {SID_N} model=haiku cwd={self.d / 'work'}")
@@ -1762,14 +1921,37 @@ json.dump({{"waiter_pid": pid, "wait_id": {SID_A!r}, "session_id": {SID_A!r}, "c
         self.roster("save")
         self.assertEqual(self.saved()["sessions"]["a"]["session_id"], SID_N)
 
+    def test_restart_parked_reopened_as_bg_is_not_success(self):
+        # 開き直した記録が kind=bg（背景の job につなぎ直した）なら、前面に開いたことにしない
+        p, front, host = self.parked_setup()
+        (self.d / "kind").write_text("bg")
+        r = self.roster("restart", "a", "--allow-bg", "--timeout", "5", ok=(1,))
+        self.assertIn("開き直したのを確認できない", r.stderr)
+        self.wait_until(lambda: len(self.lines()) == 3, what="開き直し")
+        self.assertEqual(self.lines()[-1], f"start {SID_N} model=opus cwd={self.d / 'work'}")
+        self.assertFalse((self.d / "rt/claude-wait" / f"{SID_A}.next").exists())
+
+    def test_restart_parked_front_with_new_id_is_not_reopened(self):
+        # host を止めたとき、残った前面の記録が新しい ID になっても（前面は TERM で終わらない）、開き直したとは数えない。
+        # 続きの指示は消す（あとで人が前面を終えたときに、勝手に別の ID が開かないように）
+        self.env["FAKE_IGNORE_TERM"] = "1"
+        p, front, host = self.parked_setup(stop_mode="front-json")
+        r = self.roster("restart", "a", "--allow-bg", "--timeout", "3", ok=(1,))
+        self.assertIn("開き直したのを確認できない", r.stderr)
+        self.assertIn(f"ignored {SID_A}", self.lines())  # 前面には合図を送った
+        self.assertTrue(self.gone(host))
+        self.assertFalse((self.d / "rt/claude-wait" / f"{SID_A}.next").exists())
+
     def test_restart_parked_pair_without_live_host_is_ordinary(self):
         # parkedJobId はあるが、組の host が死んでいる: いままでどおり前面を止めて、古い ID を開き直す
         p, front, host = self.parked_setup(host_alive=False)
         out = self.roster("restart", "a").stdout
         self.assertNotIn("背景に移った会話", out)
         self.assertIn("開き直した", out)
+        self.assertIn("/rename a が要るかもしれない", out)  # ふつうのペインの案内は前と同じ
         self.assertEqual(self.lines()[-1], f"start {SID_A} model=opus cwd={self.d / 'work'}")
         self.assertFalse(self.gone(host))  # host の pid には触らない
+        self.assertEqual(self.stops(), [])
 
     # -- sleep / wake --
 

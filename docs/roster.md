@@ -123,22 +123,36 @@ systemctl --user daemon-reload && systemctl --user enable --now claude-roster-sa
 いまの claude の `--model` > claude-wait の既定（いまのモデルのまま）。名簿のモデルは `roster.models` が先なので、`--model` で替えても、
 次の保存の記録は `roster.models` の値になる。
 
-背景セッション（kind=bg）は、`--allow-bg` を付けたときだけ止める。前面ではなく JSON の pid（daemon の中の、そのセッションの host）を止める。同じ pid を他のセッションも
-持っていれば（daemon 本体かもしれない）止めない。host が止まっても前面が残っていれば、前面も止める（claude-wait が続きを開く）。
+背景セッション（kind=bg）は、`--allow-bg` を付けたときだけ止める。前面ではなく JSON の pid（daemon の中の、そのセッションの host）に
+SIGTERM を送る（この形は実物では確認していない）。同じ pid を他のセッションも持っていれば（daemon 本体かもしれない）止めない。
+host が止まっても前面が残っていれば、少し待って前面も止める（claude-wait が続きを開く）。
 
 背景に移った会話（入力欄が空のときの `←` や `/bg`）: 前面の claude は古い ID のまま `kind=interactive`・`status=idle` で残り
 （`parkedJobId` を持つ）、会話の続きは daemon の中の host（`kind=bg`、同じ `jobId`、新しい ID）が持つ。組の引き方は
 `lib/parked.py`（生きている記録どうしで、組が 1 つに決まるときだけ）。組が見つかれば restart は:
 
-- idle は背景の記録の `status` で見る（前面は背景が busy でも idle のまま）。背景の会話には claude-state の記録が無いので、そちらは空で通る。
+- idle は背景の記録の `status` と、前面の記録の `status`・前面（古い ID）の `claude-state get` の両方で見る（前面の記録は背景が
+  busy でも idle のまま。背景の会話には claude-state の記録が無いので、そちらは空で通る）。止める直前にも、host が同じ pid のまま、
+  前面が同じプロセス・同じ会話・claude-wait の子で idle のままかを確認する。
 - 続きの指示（`.next`）の ID は新しい ID。claude-wait は `/clear` のあとと同じ道で、その ID を（host が終わったのを待ってから）前面に開き直す。
-- 背景の host に SIGTERM を送り、止まったのを起動時刻で確認してから、前面（止める前と同じプロセスで claude-wait の子のとき）を止める。
-  host が止まらなければ、続きの指示を消して exit 1。
-- `--allow-bg` が要る（実物では確認していない）。無ければ exit 3。`--dry-run` は止める pid（host と前面）と開き直す ID を出す
-  （`--allow-bg` が無ければ、要ると添える。保護するプロセスが動いていても、`--dry-run` は注意を出して計画を見せる）。
+- host は `claude stop <jobId>` で止める（`$CLAUDE_ROSTER_CLAUDE` で差し替えられる。無ければ設定の `roster.claude` のそのフォルダの
+  コマンド、無ければ `claude`。`CLAUDE_CONFIG_DIR` は前面の claude と同じにする）。止まったのを起動時刻で確認してから、前面
+  （止める前と同じプロセスで claude-wait の子のとき）に SIGTERM を送る。host が止まっても、前面は agent view の画面で残るため。
+  `claude stop` が失敗した（rc≠0・`--timeout` で終わらない）・host が消えないときは、前面には合図を送らず、続きの指示を消して exit 1。
+- 開き直したことは、新しい ID の生きている記録のうち、止めた pid でなく、`kind` が `bg` でないもので判定する（前面に開いたものだけ）。
+  開き直した会話の名前が役割と違えば（実物で 1 例、`<役割>-f9` のような名前になった）、`/rename <役割>` を促す。
+- 実物で確認した（2026-12、linux）: `claude stop <長い sessionId>` は「No session matching」で rc=1、`claude stop <jobId>` は
+  `stopped` で rc=0、host は数秒で消え、supervisor は起動し直さなかった。そのあと前面に SIGTERM を送ると、claude-wait が新しい ID を
+  `kind=interactive` で開いた。それでも `--allow-bg` は要る（背景の会話も止めることを明示する）。無ければ exit 3。
+- `--dry-run` は止めるもの（host の pid と `claude stop` の jobId、前面の pid）と開き直す ID を出す。`--allow-bg` が無ければ、要ると
+  添えて exit 0（計画を見せるのが `--dry-run` の役目で、`--allow-bg` が要るのは実行のときだけ。ふつうの kind=bg の `--dry-run` は、
+  止める pid を決められないので前のまま exit 3）。保護するプロセスが動いていても、`--dry-run` は注意を出して計画を見せる。
 - 名簿の ID は、次の保存で新しい ID になる（保存は前面の claude の記録の ID を読むため）。
 
 組が見つからない（host が死んでいる・`parkedJobId` だけがある）ときは、ふつうのペインとして前面を止め、前面の ID を開き直す。
+
+止めたあと開き直したのを確認できない・前面を止められないときも、続きの指示を消して exit 1（あとで人が前面を終えたときに、
+勝手に別の ID が開かないように）。
 
 ## sleep / wake
 
@@ -376,7 +390,8 @@ env -u DISPLAY XDG_RUNTIME_DIR=$S/rt WAYLAND_DISPLAY=wayland-0 KITTY_CONFIG_DIRE
 
 - 動いている claude-wait は、更新前のものだと続きの指示に対応していない。restart はそれを見分けて断る（一度 `restore` か
   `claude-wait` で開き直せば使える）。
-- 背景セッションの restart は、実物の背景セッションでは確認していない（単体テストだけ）ので、`--allow-bg` が要る。
+- ふつうの背景セッション（kind=bg）の restart（SIGTERM）は、実物では確認していない（単体テストだけ）ので、`--allow-bg` が要る。
+  背景に移った会話の restart（`claude stop <jobId>`）は実物で確認した（2026-12、linux）が、これも `--allow-bg` が要る。
 - idle の判定は Claude Code の status と claude-state で、背景の shell・monitor のタスク（claude-state は数えない）は見ない。
   背景で長いコマンドや Monitor を回している役割は、止める前に確認する。
 - kitty を `claude-roster restore` 以外の方法（ふつうのセッションファイルで新しい claude）で起動し直すと、5 分後の自動の保存で

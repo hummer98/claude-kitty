@@ -782,12 +782,63 @@ def parked_record(pane, session_json, sessions):
     return bg
 
 
+# claude stop に渡す job id（実物では sessionId の頭 8 文字の形）。先頭の - を許さない（オプションと取り違えない）
+JOB_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
+
+
+def parked_stop_argv(claude, bg):
+    """背景に移った会話の host を止めるコマンド（claude stop <jobId>）。jobId の形が違えば None。
+
+    実物（2026-12、linux）で、claude stop <長い sessionId> は「No session matching」で rc=1、
+    claude stop <jobId> は stopped で rc=0 になり、host は数秒で消え、supervisor は起動し直さなかった。"""
+    job = (bg or {}).get("jobId")
+    if not isinstance(job, str) or not JOB_RE.match(job) or not claude:
+        return None
+    return [claude, "stop", job]
+
+
+def parked_front_refusal(role, front_sj, state_word):
+    """背景に移った会話の前面（古い ID の claude）が idle か。だめなら理由、よければ None。
+    前面の記録は背景が busy でも idle のままなので、背景の記録（restart_refusal）と両方を見る。"""
+    status = (front_sj or {}).get("status")
+    if status != "idle":
+        return f"{role} の前面の claude は idle でない（status={status}）"
+    if state_word and state_word not in ("idle", "done"):
+        return f"{role} の前面の claude は idle でない（claude-state={state_word}）"
+    return None
+
+
+def parked_front_same(front_sj, now_sj):
+    """止める直前に読んだ前面の記録が、最初に見たものと同じ会話のままか（同じ ID・同じ parkedJobId）。"""
+    return bool(now_sj) and all(now_sj.get(k) == front_sj.get(k) for k in ("sessionId", "parkedJobId", "kind"))
+
+
+def reopened_record(sessions, sid, stopped):
+    """開き直した claude の記録。sid の生きている記録のうち、止めた pid でなく、前面の会話として開いたもの
+    （kind=bg は daemon の中の背景セッションで、前面に開いたことにならない）。"""
+    for s in sessions:
+        if s.get("sessionId") == sid and s.get("pid") not in stopped and s.get("kind") != "bg":
+            return s
+    return None
+
+
+def reopened_note(role, rec, parked):
+    """開き直したあとの /rename の案内。背景に移った会話を開き直すと、名前が変わることがある（実物で 1 例、
+    <役割>-f9 のような名前になった）。parked のときは、名前が役割と違うときだけ具体的に出す。"""
+    if not parked:
+        return f"/rename {role} が要るかもしれない"
+    name = (rec or {}).get("name")
+    if isinstance(name, str) and name and name != role:
+        return f"名前が {name} になった。/rename {role} を"
+    return None
+
+
 def parked_plan_lines(role, old_sid, bg, host, front, cwd, model):
     """背景に移った会話の restart で、何を止めてどの ID を開き直すか（--dry-run と実行の前に出す 2 行）。"""
     new = bg["sessionId"]
     return [f"{role}: 背景に移った会話（前面は {old_sid[:8]}、続きは {new[:8]}）。{new[:8]} を {cwd} / "
             f"モデル {model or '既定'} で、このペインの前面に開き直す",
-            f"  止める: 背景の host（pid {host}）→ 止まったのを確認してから前面（pid {front}）"]
+            f"  止める: 背景の host（pid {host}。claude stop {bg.get('jobId')}）→ 止まったのを確認してから前面（pid {front}）"]
 
 
 def next_payload(waiter_pid, wait_id, sid, cwd, model, now):
