@@ -595,7 +595,9 @@ def cmd_restart(args, view, conf):
     rost = load_roster()
     entry = (rost or {}).get("sessions", {}).get(args.role) or {}
     if guard_running(view["guard"]):
-        die("保護するプロセス（view.guard。全画面のアプリなど）が動いているので止めない", 2)
+        if not args.dry_run:
+            die("保護するプロセス（view.guard。全画面のアプリなど）が動いているので止めない", 2)
+        print("注意: 保護するプロセス（view.guard）が動いているので、--dry-run でなければ止めない")
     sock, data = find_kitty(args.to, view["left"], (rost or {}).get("sessions", {}).keys())
     note_pane_config_dirs(data)  # まだ名簿に無いプロジェクトのペインでも、その置き場のセッションを読めるように
     if sock is None:
@@ -609,25 +611,46 @@ def cmd_restart(args, view, conf):
     if pane and sj is None and pane.get("session_id"):
         sj = by_sid.get(pane["session_id"])
     sid = (pane or {}).get("session_id")
+    # 背景に移った会話（← や /bg）: 前面の claude は古い ID のまま idle で残り、続きは daemon の中の host（新しい ID）が
+    # 持つ。前面だけを止めて古い ID を開くと、続きが見えなくなり、同じ名前の会話が 2 つ動く。続き（新しい ID）を開き直す
+    bg = R.parked_record(pane, sj, sessions)
+    old_sid = sid
+    if bg:
+        front_sj, sj, sid = sj, bg, bg["sessionId"]  # idle・開き直す ID・止める host は背景の記録で見る
     wait_id = (pane or {}).get("wait_id")  # claude-wait の引数の ID（/clear のあとは sid と違う）
     waiter = read_waiter(wait_id) if wait_id else None
     # 前面の claude の親が、その claude-wait であること（止めたあとに続きを開けるのはそれだけ）
     if pane and pane.get("front_pid") and waiter and ppid_of(pane["front_pid"]) != waiter["pid"]:
         waiter = None
+    # 背景の会話には claude-state の記録が作られない（KITTY_WINDOW_ID が無い）ので、空になり status だけで見る
     why = R.restart_refusal(args.role, pane, sj, state_word(sid) if sid else "", False, waiter)
     if why:
         die(why, 3)
-    target = R.stop_target(pane, sj, sessions, allow_bg=args.allow_bg)
+    # 背景に移った会話では、止める host の pid を計画に出すために引く（止めるのは --allow-bg のときだけ。下で断る）。
+    # 共有の pid（daemon 本体かもしれない）なら止めない
+    target = R.stop_target(pane, sj, sessions, allow_bg=args.allow_bg or bool(bg))
     if not target:
         die("止める pid を決められない（背景セッションは --allow-bg を付けたときだけ。host を他と共有していれば止めない）", 3)
-    # 名簿の値は、名簿のセッションがいまのセッションと同じときだけ使う（保存のあとに入れ替わっていれば、いまの値）
-    same = entry.get("session_id") == sid
-    cwd = args.cwd or (entry.get("cwd") if same else None) or sj.get("cwd")
+    # 名簿の値は、名簿のセッションがいまのセッションと同じときだけ使う（保存のあとに入れ替わっていれば、いまの値）。
+    # 背景に移った会話は、名簿に前面の古い ID が入っているので、どちらの ID でも同じ会話とみなす
+    same = entry.get("session_id") in ({sid, old_sid} if bg else {sid})
+    cwd = args.cwd or (entry.get("cwd") if same else None) or sj.get("cwd") or (front_sj.get("cwd") if bg else None)
     if cwd and not Path(cwd).is_dir():
         die(f"フォルダが無い: {cwd}")
     model = args.model or (entry.get("model") if same else None) or pane.get("argv_model")
-    print(f"{args.role}: {sid[:8]} を止めて、{cwd} / モデル {model or '既定'} で開き直す（pid {target}"
-          f"{'、背景セッションの host' if sj.get('kind') == 'bg' else ''}）")
+    front = pane.get("front_pid")
+    if bg:
+        for line in R.parked_plan_lines(args.role, old_sid, bg, target, front, cwd, model):
+            print(line)
+        if not args.allow_bg:
+            if args.dry_run:
+                print("注意: 背景に移った会話の restart は、--allow-bg を付けたときだけ止める（実物では確認していない）")
+                return 0
+            die(f"{args.role} の会話は背景に移っている（続きは {sid[:8]}）。背景の host も止めるので、"
+                "--allow-bg を付ける（実物では確認していない）", 3)
+    else:
+        print(f"{args.role}: {sid[:8]} を止めて、{cwd} / モデル {model or '既定'} で開き直す（pid {target}"
+              f"{'、背景セッションの host' if sj.get('kind') == 'bg' else ''}）")
     if args.dry_run:
         return 0
     nxt = RT / "claude-wait" / f"{wait_id}.next"
@@ -636,14 +659,14 @@ def cmd_restart(args, view, conf):
     os.replace(tmp, nxt)
     # 止める直前にもう一度: 同じプロセスのまま idle か（確認してから送るまでの間に動き出していないか）
     st = start_time(target)
+    front_st = start_time(front) if bg and front else None  # 前面を、host のあとで同じプロセスか比べる
     again = next((s for s in live_sessions() if s.get("sessionId") == sid), None)
     word = state_word(sid)
     if (st is None or not again or again.get("status") != "idle" or (word and word not in ("idle", "done"))
-            or guard_running(view["guard"])):
+            or (bg and (front_st is None or again.get("pid") != target)) or guard_running(view["guard"])):
         nxt.unlink(missing_ok=True)
         die("止める直前に状態が変わったのでやめた", 3)
     os.kill(target, signal.SIGTERM)
-    front = pane.get("front_pid")
     deadline = time.monotonic() + args.timeout
     while time.monotonic() < deadline and start_time(target) == st:
         time.sleep(0.3)
@@ -652,14 +675,19 @@ def cmd_restart(args, view, conf):
         nxt.unlink(missing_ok=True)
         print(f"claude-roster: {args.timeout:.0f} 秒で止まらなかった（続きの指示は消した。止まればシェルに戻る）", file=sys.stderr)
         return 1
-    if sj.get("kind") == "bg" and front and front != target and start_time(front):
+    if bg:
+        # host が止まったのを確認したので、前面（古い ID）を止める。止める前と同じプロセスで claude-wait の子のときだけ
+        if R.bg_front_stoppable(front_st, start_time(front), ppid_of(front), waiter["pid"]):
+            os.kill(front, signal.SIGTERM)
+    elif sj.get("kind") == "bg" and front and front != target and start_time(front):
         # 背景セッションの前面は host が止まれば終わるはず。残っていれば前面も止める（claude-wait が続きを開く）
         time.sleep(3)
         if start_time(front) and ppid_of(front) == waiter["pid"]:
             os.kill(front, signal.SIGTERM)
+    stopped = {target, front} if bg else {target}
     while time.monotonic() < deadline + 30:
         s = next((s for s in live_sessions() if s.get("sessionId") == sid), None)
-        if s and s["pid"] != target:
+        if s and s["pid"] not in stopped:
             print(f"開き直した: pid {s['pid']}（/rename {args.role} が要るかもしれない）")
             return 0
         time.sleep(0.5)
@@ -1850,7 +1878,8 @@ def main(argv=None):
     p.add_argument("--include-sleeping", action="store_true", help="寝かせた役割も開く")
     p = sub.add_parser("restart", parents=[common]); p.add_argument("role"); p.add_argument("--model"); p.add_argument("--cwd")
     p.add_argument("--timeout", type=float, default=30.0); p.add_argument("--dry-run", action="store_true")
-    p.add_argument("--allow-bg", action="store_true", help="背景セッション（kind=bg）も止める（実物では確認していない）")
+    p.add_argument("--allow-bg", action="store_true",
+                   help="背景セッション（kind=bg。背景に移った会話の host も）も止める（実物では確認していない）")
     p = sub.add_parser("sleep", parents=[common]); p.add_argument("role")
     p.add_argument("--force", action="store_true", help="idle の確認を省く")
     p.add_argument("--timeout", type=float, default=30.0); p.add_argument("--dry-run", action="store_true")

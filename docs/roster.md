@@ -105,7 +105,7 @@ systemctl --user daemon-reload && systemctl --user enable --now claude-roster-sa
 
 1 人を同じペインで開き直す。send-text と send-key は使わず、SIGTERM と claude-wait の「続きの指示」で行う。
 
-1. 設定の `view.guard` のプロセス（全画面のアプリなど）が動いていれば、前面かどうかにかかわらず止めない（exit 2）。
+1. 設定の `view.guard` のプロセス（全画面のアプリなど）が動いていれば、前面かどうかにかかわらず止めない（exit 2。`--dry-run` は注意を出して計画を見せる）。
 2. そのペインの claude が idle であること: `~/.claude/sessions` の `status` が `idle`、かつ `claude-state get` が空・idle・done（exit 3）。
    背景のシェル（終わらない待ちのループなど）が残っていると `status` は `shell` のままになる。そのときは断りの文に
    「claude-roster status で見る」を添える（`status` は 2 時間を超えて続く背景のシェルを pid・経過時間・コマンドの先頭で出す。
@@ -125,6 +125,20 @@ systemctl --user daemon-reload && systemctl --user enable --now claude-roster-sa
 
 背景セッション（kind=bg）は、`--allow-bg` を付けたときだけ止める。前面ではなく JSON の pid（daemon の中の、そのセッションの host）を止める。同じ pid を他のセッションも
 持っていれば（daemon 本体かもしれない）止めない。host が止まっても前面が残っていれば、前面も止める（claude-wait が続きを開く）。
+
+背景に移った会話（入力欄が空のときの `←` や `/bg`）: 前面の claude は古い ID のまま `kind=interactive`・`status=idle` で残り
+（`parkedJobId` を持つ）、会話の続きは daemon の中の host（`kind=bg`、同じ `jobId`、新しい ID）が持つ。組の引き方は
+`lib/parked.py`（生きている記録どうしで、組が 1 つに決まるときだけ）。組が見つかれば restart は:
+
+- idle は背景の記録の `status` で見る（前面は背景が busy でも idle のまま）。背景の会話には claude-state の記録が無いので、そちらは空で通る。
+- 続きの指示（`.next`）の ID は新しい ID。claude-wait は `/clear` のあとと同じ道で、その ID を（host が終わったのを待ってから）前面に開き直す。
+- 背景の host に SIGTERM を送り、止まったのを起動時刻で確認してから、前面（止める前と同じプロセスで claude-wait の子のとき）を止める。
+  host が止まらなければ、続きの指示を消して exit 1。
+- `--allow-bg` が要る（実物では確認していない）。無ければ exit 3。`--dry-run` は止める pid（host と前面）と開き直す ID を出す
+  （`--allow-bg` が無ければ、要ると添える。保護するプロセスが動いていても、`--dry-run` は注意を出して計画を見せる）。
+- 名簿の ID は、次の保存で新しい ID になる（保存は前面の claude の記録の ID を読むため）。
+
+組が見つからない（host が死んでいる・`parkedJobId` だけがある）ときは、ふつうのペインとして前面を止め、前面の ID を開き直す。
 
 ## sleep / wake
 

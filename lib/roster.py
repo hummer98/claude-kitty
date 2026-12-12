@@ -21,6 +21,7 @@ import shlex
 import time
 
 from geometry import left_column_edge
+from parked import parked_bg_record
 from view import WORK_TAB, left_percent, overlay_ids, pin_rows, place_strays, read_rows, split_two
 
 MARK = "● "  # claude-state が待受中のペインのいるタブの題に付ける印（lib/state.py の MARK と同じ）
@@ -765,6 +766,28 @@ def stop_target(pane, session_json, sessions, allow_bg=False):
         return None
     shared = [s for s in sessions if s.get("pid") == pid and s.get("sessionId") != session_json.get("sessionId")]
     return None if shared else pid
+
+
+def parked_record(pane, session_json, sessions):
+    """ペインの会話が背景に移っていれば（← や /bg）、続きを持つ背景セッション（kind=bg）の記録。違えば None。
+
+    前面の claude（kind=interactive、parkedJobId あり）は古い ID のまま idle で残り、会話の続きは daemon の中の host
+    （別の ID）に書かれる。組の引き方は lib/parked.py。sessions は生きている記録だけ（死んだ host とは組にしない）。
+    前面の記録がそのペインの前面の pid のものでなければ（コマンド行の ID で引いた記録など）組にしない。"""
+    if not pane or not session_json or session_json.get("pid") != pane.get("front_pid"):
+        return None
+    bg = parked_bg_record(sessions, session_json)
+    if bg is None or not valid_sid(bg.get("sessionId")) or not isinstance(bg.get("pid"), int):
+        return None
+    return bg
+
+
+def parked_plan_lines(role, old_sid, bg, host, front, cwd, model):
+    """背景に移った会話の restart で、何を止めてどの ID を開き直すか（--dry-run と実行の前に出す 2 行）。"""
+    new = bg["sessionId"]
+    return [f"{role}: 背景に移った会話（前面は {old_sid[:8]}、続きは {new[:8]}）。{new[:8]} を {cwd} / "
+            f"モデル {model or '既定'} で、このペインの前面に開き直す",
+            f"  止める: 背景の host（pid {host}）→ 止まったのを確認してから前面（pid {front}）"]
 
 
 def next_payload(waiter_pid, wait_id, sid, cwd, model, now):

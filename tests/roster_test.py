@@ -29,6 +29,8 @@ SID_A = "aaaaaaaa-0000-0000-0000-000000000002"
 SID_B = "aaaaaaaa-0000-0000-0000-000000000003"
 SID_C = "aaaaaaaa-0000-0000-0000-000000000004"
 SID_D = "aaaaaaaa-0000-0000-0000-000000000005"
+SID_N = "bbbbbbbb-0000-0000-0000-000000000006"  # 背景に移った会話の続き（頭 8 文字が違う）
+JOB = SID_N[:8]
 
 
 def proc(pid, *argv, cwd="/w"):
@@ -688,6 +690,40 @@ class Restart(unittest.TestCase):
         other = {"pid": 900, "sessionId": SID_B, "kind": "bg"}
         self.assertIsNone(R.stop_target(self.pane(), bg, [bg, other], allow_bg=True))  # 共有の pid は止めない
         self.assertIsNone(R.stop_target(self.pane(), {"kind": "bg", "sessionId": SID_A}, [], allow_bg=True))
+
+    def test_parked_record(self):
+        # 背景に移った会話: 前面（古い ID、parkedJobId）と、同じ jobId の背景の記録（新しい ID）の組
+        front = {"pid": 12, "sessionId": SID_A, "kind": "interactive", "status": "idle", "parkedJobId": JOB}
+        bg = {"pid": 900, "sessionId": SID_N, "kind": "bg", "status": "busy", "jobId": JOB}
+        other = {"pid": 15, "sessionId": SID_C, "kind": "interactive", "status": "idle"}
+        self.assertIs(R.parked_record(self.pane(), front, [front, bg, other]), bg)
+        # bg が死んでいる（生きている記録に無い）・parkedJobId だけ・parkedJobId が無い: ふつうのペイン
+        self.assertIsNone(R.parked_record(self.pane(), front, [front, other]))
+        self.assertIsNone(R.parked_record(self.pane(), dict(front, parkedJobId=None), [front, bg]))
+        # 別の jobId の bg とは組にしない。前面がペインの前面の pid の記録でなければ組にしない
+        self.assertIsNone(R.parked_record(self.pane(), front, [front, dict(bg, jobId="cccccccc")]))
+        self.assertIsNone(R.parked_record(self.pane(front_pid=13), front, [front, bg]))
+        # あいまい（同じ jobId の bg が 2 つ・同じ parkedJobId の対話が 2 つ）・bg が前面と同じ ID・形の違う ID
+        self.assertIsNone(R.parked_record(self.pane(), front, [front, bg, dict(bg, pid=901, sessionId=SID_D)]))
+        self.assertIsNone(R.parked_record(self.pane(), front, [front, bg, dict(other, parkedJobId=JOB)]))
+        self.assertIsNone(R.parked_record(self.pane(), front, [front, dict(bg, sessionId=SID_A)]))
+        self.assertIsNone(R.parked_record(self.pane(), front, [front, dict(bg, sessionId="x y")]))
+        self.assertIsNone(R.parked_record(self.pane(), front, [front, dict(bg, pid=None)]))
+        # 前面が kind=bg・JSON が無い・ペインが無い・形の崩れた記録
+        self.assertIsNone(R.parked_record(self.pane(), dict(front, kind="bg"), [front, bg]))
+        self.assertIsNone(R.parked_record(self.pane(), None, [bg]))
+        self.assertIsNone(R.parked_record(None, front, [front, bg]))
+        self.assertIs(R.parked_record(self.pane(), front, [front, bg, {"kind": "bg", "jobId": ["x"]}]), bg)
+
+    def test_parked_plan_lines(self):
+        bg = {"pid": 900, "sessionId": SID_N, "kind": "bg", "jobId": JOB}
+        lines = R.parked_plan_lines("a", SID_A, bg, 900, 12, "/w", None)
+        self.assertEqual(len(lines), 2)
+        self.assertIn("背景に移った会話（前面は aaaaaaaa、続きは bbbbbbbb）", lines[0])
+        self.assertIn("bbbbbbbb を /w / モデル 既定 で", lines[0])
+        self.assertIn("pid 900", lines[1])
+        self.assertIn("pid 12", lines[1])
+        self.assertLess(lines[1].index("pid 900"), lines[1].index("pid 12"))  # host が先
 
     def test_read_next(self):
         good = json.dumps(R.next_payload(42, SID_A, SID_A, "/x", "opus", 1000.0))
@@ -1634,6 +1670,106 @@ json.dump({{"waiter_pid": pid, "wait_id": {SID_A!r}, "session_id": {SID_A!r}, "c
         self.assertIn("claude-wait から開かれていない", r.stderr)
         self.assertEqual(self.lines(), [f"start {SID_A} model=opus cwd={self.d / 'work'}"])  # 一度も止めていない
         self.assertFalse((self.d / "rt/claude-wait" / f"{SID_A}.next").exists())
+
+    # -- 背景に移った会話（← や /bg）の restart --
+
+    def parked_setup(self, bg_status="idle", host_ignores_term=False, host_alive=True):
+        """claude-wait で開いた前面（SID_A、parkedJobId）と、daemon の中の host（SID_N、kind=bg）の組を作る。"""
+        p, front = self.start_pane("a", SID_A, "opus")
+        f = self.d / "sessions" / f"{front}.json"
+        f.write_text(json.dumps(dict(json.loads(f.read_text()), parkedJobId=JOB)))
+        cmd = "trap '' TERM; exec sleep 60" if host_ignores_term else "exec sleep 60"
+        host = self.detached("sh", "-c", cmd)
+        st = self.wait_until(lambda: (lambda t: t if t.split()[0] == "S" else None)(
+            Path(f"/proc/{host}/stat").read_text().rsplit(")", 1)[1]), what="host の起動").split()[19]
+        if not host_alive:
+            st = str(int(st) + 1)  # procStart が合わない = 死んだ host の古い記録（pid の再利用）
+        (self.d / "sessions" / f"{host}.json").write_text(json.dumps(
+            {"pid": host, "sessionId": SID_N, "procStart": st, "status": bg_status, "kind": "bg", "jobId": JOB,
+             "cwd": str(self.d / "work")}))
+        self.pane_ls(p, front)
+        return p, front, host
+
+    def gone(self, pid):
+        stat = Path(f"/proc/{pid}/stat")
+        try:
+            return stat.read_text().rsplit(")", 1)[1].split()[0] in ("Z", "X")
+        except (OSError, IndexError):
+            return True
+
+    def test_restart_parked_dry_run(self):
+        p, front, host = self.parked_setup()
+        for extra in ((), ("--allow-bg",)):
+            with self.subTest(extra=extra):
+                out = self.roster("restart", "a", "--dry-run", *extra).stdout
+                self.assertIn("背景に移った会話（前面は aaaaaaaa、続きは bbbbbbbb）", out)
+                self.assertIn(f"host（pid {host}）", out)
+                self.assertIn(f"前面（pid {front}）", out)
+                self.assertEqual("--allow-bg" in out, not extra)  # 付けていなければ、実行に要ると添える
+        self.assertFalse((self.d / "rt/claude-wait" / f"{SID_A}.next").exists())
+        self.assertFalse(self.gone(host))
+        self.assertEqual(self.lines(), [f"start {SID_A} model=opus cwd={self.d / 'work'}"])  # 何も止めていない
+        # 保護するプロセスが動いていても、--dry-run は断らずに注意を出して計画を見せる（実行は断る）
+        guarded = subprocess.Popen(["sleep", "61.345"]); self.procs.append(guarded)
+        (self.d / "config.json").write_text(json.dumps({"view": {"left": "lead", "guard": ["^sleep 61\\.345"]}}))
+        out = self.roster("restart", "a", "--dry-run", "--allow-bg").stdout
+        self.assertIn("注意: 保護するプロセス", out)
+        self.assertIn("続きは bbbbbbbb", out)
+        r = self.roster("restart", "a", "--allow-bg", ok=(2,))
+        self.assertIn("保護するプロセス", r.stderr)
+
+    def test_restart_parked_needs_allow_bg_and_idle_host(self):
+        p, front, host = self.parked_setup(bg_status="busy")
+        # 前面の JSON は idle でも、背景の host が busy なら断る
+        r = self.roster("restart", "a", "--allow-bg", ok=(3,))
+        self.assertIn("idle でない（status=busy）", r.stderr)
+        hf = self.d / "sessions" / f"{host}.json"
+        hf.write_text(json.dumps(dict(json.loads(hf.read_text()), status="idle")))
+        r = self.roster("restart", "a", ok=(3,))
+        self.assertIn("--allow-bg を付ける", r.stderr)
+        self.assertFalse((self.d / "rt/claude-wait" / f"{SID_A}.next").exists())
+        self.assertFalse(self.gone(host))
+        self.assertEqual(self.lines(), [f"start {SID_A} model=opus cwd={self.d / 'work'}"])
+
+    def test_restart_parked_host_does_not_stop(self):
+        p, front, host = self.parked_setup(host_ignores_term=True)
+        r = self.roster("restart", "a", "--allow-bg", "--timeout", "1", ok=(1,))
+        self.assertIn("止まらなかった", r.stderr)
+        self.assertFalse((self.d / "rt/claude-wait" / f"{SID_A}.next").exists())  # 続きの指示は消す
+        self.assertFalse(self.gone(host))
+        self.assertEqual(self.lines(), [f"start {SID_A} model=opus cwd={self.d / 'work'}"])  # 前面は止めていない
+        self.assertIsNone(p.poll())
+
+    def test_restart_parked_reopens_new_id_and_save_records_it(self):
+        p, front, host = self.parked_setup()
+        self.roster("save")
+        self.assertEqual(self.saved()["sessions"]["a"]["session_id"], SID_A)  # 保存は前面の古い ID（直す前の穴）
+        orig = self.d / "rt/claude-wait" / f"{SID_A}.next"
+        out = self.roster("restart", "a", "--allow-bg", "--model", "haiku").stdout
+        self.assertIn("続きは bbbbbbbb", out)
+        self.assertIn("開き直した", out)
+        self.assertTrue(self.gone(host))  # host と前面の両方に止める合図が行った
+        self.assertIn(f"term {SID_A}", self.lines())
+        # claude-wait が、新しい ID を、余計な引数なしで前面に開き直した（.next は読まれて消えている）
+        self.assertEqual(self.lines()[-1], f"start {SID_N} model=haiku cwd={self.d / 'work'}")
+        self.assertFalse(orig.exists())
+        self.assertIsNone(p.poll())  # claude-wait は同じまま
+        (self.d / "sessions" / f"{host}.json").unlink()  # 止めた host の古い記録（restart は procStart で除いている）
+        js = self.session_json(SID_N)
+        self.assertNotIn(js["pid"], (front, host))
+        # 次の保存で、名簿の ID は新しい ID になる
+        self.pane_ls(p, js["pid"], sid=SID_N)
+        self.roster("save")
+        self.assertEqual(self.saved()["sessions"]["a"]["session_id"], SID_N)
+
+    def test_restart_parked_pair_without_live_host_is_ordinary(self):
+        # parkedJobId はあるが、組の host が死んでいる: いままでどおり前面を止めて、古い ID を開き直す
+        p, front, host = self.parked_setup(host_alive=False)
+        out = self.roster("restart", "a").stdout
+        self.assertNotIn("背景に移った会話", out)
+        self.assertIn("開き直した", out)
+        self.assertEqual(self.lines()[-1], f"start {SID_A} model=opus cwd={self.d / 'work'}")
+        self.assertFalse(self.gone(host))  # host の pid には触らない
 
     # -- sleep / wake --
 
