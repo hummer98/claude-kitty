@@ -151,6 +151,11 @@ claude-browser shot /tmp/shot.png && claude-browser close
 
 - 5〜6 は example.session のように `role` の付いたペインが要る（claude3.session には `slot` しか無いので、並べ替えの対象外。`status` は role が無ければ window id を出す）。
 - 環境変数（`CLAUDE_VIEW_*` など）は、シェルの rc か設定ファイルで与える。`claude-kitty` は `CLAUDE_KITTY_*` と `CLAUDE_VIEW_*` 以外の `CLAUDE_*` を消して kitty を起動する。
+- タブごとの統括（1 つの kitty にプロジェクトごとのタブがあり、それぞれに統括がいる使い方。設定は `view.leads`、[docs/config.md](docs/config.md)）の起動のしかた:
+  - session ファイルでは、そのタブの統括のペインを `launch --title proj-main --var role=proj-main bash -lic 'claude-wait proj-main <SESSION-ID>'` のように `role` を付けて起動し、その役割を `view.leads` に並べる（例は `kitty/example.session` の末尾）。`claude-view` は役割の名前で並べるので、そのタブのほかのペインにも `role` を付ける（`role` の無いペインがあると `equalize --window` は止まる）。`--var slot=left` は付けなくてよい（`role` があれば `slot` は使わない）。
+  - キーから呼ぶ `equalize --window` と `hot` は、`view.leads` だけで、押したタブの統括を見つける。
+  - コマンドでそのタブを並べ替えるときは `claude-view --left proj-main rows …` のように `--left` を付ける。
+  - 統括のペインに `--env CLAUDE_VIEW_LEFT=proj-main` を付けると、そのペインから呼ぶ `claude-view`（`--left` なし）と `claude-browser --mode show` が、そのタブの統括を左の列として扱う。ただし、そのペインの `claude-state`（hook）も「統括のタブ」をそのタブとみなすので、待受中の印「●」を付けるタブの判定が、ほかのペインの hook と食い違う（`view.left` のタブに印が付いたり、このタブの印が外れたりする）。印をそろえたいなら、環境変数は付けずに `--left` を使う。
 - `claude-wait` の確認のしかた: 別の端末で `claude` を開き、そのセッション ID で `claude-wait test <ID>` を kitty のペインで実行する。元の端末で `/exit` すると、kitty 側で resume される。
 
 ## 5. 状態の色（claude-state）

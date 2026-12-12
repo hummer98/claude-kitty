@@ -18,3 +18,11 @@ cd ~
 launch --title dev-c --var role=dev-c --var slot=standby-1 bash -lic 'claude-wait dev-c <SESSION-ID-C>'
 launch --title dev-d --var role=dev-d --var slot=standby-2 --location=hsplit --bias=67 bash -lic 'claude-wait dev-d <SESSION-ID-D>'
 launch --title dev-e --var role=dev-e --var slot=standby-3 --location=hsplit bash -lic 'claude-wait dev-e <SESSION-ID-E>'
+
+# タブごとの統括（設定の view.leads に "proj-main" を並べる。SETUP.md の 4.）。
+# プロジェクトごとのタブに、そのタブの統括と担当を置く。どのペインにも role を付ける。
+# new_tab proj
+# layout splits
+# cd ~/proj
+# launch --title proj-main --var role=proj-main bash -lic 'claude-wait proj-main <SESSION-ID-PROJ-MAIN>'
+# launch --title proj-a --var role=proj-a --location=vsplit bash -lic 'claude-wait proj-a <SESSION-ID-PROJ-A>'
