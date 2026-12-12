@@ -13,6 +13,7 @@ import py_compile
 import subprocess
 import sys
 import tempfile
+from unittest import mock
 import unittest
 from pathlib import Path
 
@@ -1020,6 +1021,30 @@ class ResponseTime(unittest.TestCase):
         for bad in (None, "", 3, str(Path(self.tmp.name) / "gone.jsonl"), self.tmp.name):
             with self.subTest(bad=bad):
                 self.assertIsNone(TU.last_response_at(bad))
+
+    def test_reads_z_like_python_3_9(self):
+        """Python 3.9・3.10 の fromisoformat（末尾の Z を読めない。小数は 3 桁か 6 桁だけ）に見立てても読める。"""
+        real = TU.datetime
+
+        class Old(real):
+            @classmethod
+            def fromisoformat(cls, s):
+                frac = s.split(".", 1)[1][:-6] if "." in s and s[-6] in "+-" else None
+                if s.endswith(("Z", "z")) or (frac is not None and len(frac) not in (3, 6)):
+                    raise ValueError(s)
+                return real.fromisoformat(s)
+
+        p = self.put(response(NOW + 0.302), {"type": "user"})
+        self.assertTrue(json.loads(Path(p).read_text().split("\n")[0])["timestamp"].endswith(".302Z"))
+        with mock.patch.object(TU, "datetime", Old):
+            self.assertAlmostEqual(TU.last_response_at(p), NOW + 0.302, places=3)
+            self.assertIsNone(TU.last_response_at(self.put(response(NOW, timestamp="2026-12-13T00:00:00.3Z"))))
+
+    def test_default_tails_read_up_to_1mb(self):
+        """既定: 末尾 64 KB に無ければ 1 MB まで読む（大きなツールの結果が後ろに続く記録）。1 MB の外なら分からない。"""
+        big = {"type": "user", "pad": "x" * (100 * 1024)}
+        self.assertEqual(TU.last_response_at(self.put(response(NOW), *[big] * 3)), NOW)  # 300 KB 後ろ
+        self.assertIsNone(TU.last_response_at(self.put(response(NOW), *[big] * 11)))  # 1.1 MB 後ろ
 
     def test_file_mtime_is_not_used(self):
         p = self.put(response(NOW))

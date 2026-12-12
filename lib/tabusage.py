@@ -262,10 +262,12 @@ def _is_response(rec):
 
 
 def _timestamp(x):
-    if not isinstance(x, str):
+    """記録の timestamp（"2026-12-12T16:14:38.302Z"）を epoch 秒に。読めなければ None。
+    読み方は active.parse_ts と同じ（active は proc・presence を読み込むので、kitty の中で読み込まれるここからは使わない）。"""
+    if not isinstance(x, str) or not x:
         return None
     try:
-        t = datetime.fromisoformat(x)
+        t = datetime.fromisoformat(x[:-1] + "+00:00" if x.endswith("Z") else x)  # 3.9・3.10 は末尾の Z を読めない
     except ValueError:
         return None
     if t.tzinfo is None:
