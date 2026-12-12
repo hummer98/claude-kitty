@@ -83,6 +83,18 @@ class Env(unittest.TestCase):
     def read(self):
         return json.loads(self.path.read_text())
 
+    def transcript(self, name, *owners, filler=0):
+        """会話の記録（jsonl）。owners の順に session-owner の行を書き、間に本文の行を filler 行はさむ。"""
+        p = self.d / f"{name}.jsonl"
+        with open(p, "w") as f:
+            for u in owners:
+                for _ in range(filler):
+                    f.write(json.dumps({"type": "assistant", "message": {"content": "x" * 500}}) + "\n")
+                f.write(json.dumps({"type": "session-owner", "accountUuid": u, "organizationUuid": UB,
+                                    "sessionId": "s-1"}) + "\n")
+            f.write(json.dumps({"type": "last-prompt"}) + "\n")
+        return p
+
     def write(self, data, now=NOW, env=None, c=None):
         return TU.write_accounts(data, env or self.env, now, c or conf())
 
@@ -96,7 +108,6 @@ class Record(Env):
         got = self.read()
         self.assertEqual(got["current"], UB)
         self.assertEqual(got["order"], [UA, UB])
-        self.assertEqual(got["switched_at"], NOW + 100)
         self.assertEqual(got["accounts"][UA], {"seven_day": 41.2, "seven_day_resets_at": NOW + LEFT, "five_hour": 3,
                                                "five_hour_resets_at": NOW + 600, "written_at": NOW})
         self.assertEqual(got["accounts"][UB], {"seven_day": 90, "seven_day_resets_at": NOW + 5 * 86400, "written_at": NOW + 100})
@@ -127,6 +138,8 @@ class Record(Env):
             "bad uuid": json.dumps({"oauthAccount": {"accountUuid": "../../x"}}),
             "uuid not str": json.dumps({"oauthAccount": {"accountUuid": 12}}),
         }
+        nobody = self.d / "nobody.jsonl"
+        nobody.write_text(json.dumps({"type": "session-owner", "accountUuid": "../x"}) + "\n{broken\n")
         for name, content in cases.items():
             with self.subTest(name=name):
                 f = self.home / ".claude.json"
@@ -136,7 +149,14 @@ class Record(Env):
                     f.write_text(content)
                 self.assertIsNone(TU.account_uuid(self.env))
                 self.assertIsNone(self.write(limits(10, NOW + LEFT)))
+                self.assertIsNone(self.write(limits(10, NOW + LEFT, transcript=nobody)))  # 記録にも読める持ち主が無い
                 self.assertFalse(self.path.exists())
+
+    def test_session_owner_without_claude_json(self):
+        t = self.transcript("t", UA)
+        self.assertEqual(self.write(limits(10, NOW + LEFT, transcript=t)), self.path)
+        got = self.read()
+        self.assertEqual((got["current"], got["order"], got["accounts"][UA]["seven_day"]), (None, [UA], 10))
 
     def test_claude_config_dir_is_read_and_file_is_shared(self):
         acc = self.d / "acc"
@@ -162,20 +182,74 @@ class Record(Env):
         self.assertEqual(got["accounts"][UB], {})
         self.assertEqual(got["accounts"][UA]["seven_day"], 30)
 
-    def test_stale_session_after_switch_is_ignored(self):
-        old_t, new_t = self.d / "old.jsonl", self.d / "new.jsonl"
-        old_t.write_text("")
-        new_t.write_text("")
-        os.utime(old_t, (NOW + 50, NOW + 50))   # 切り替えより前に最後の応答
-        os.utime(new_t, (NOW + 150, NOW + 150))
-        self.login(UA)
-        self.write(limits(30, NOW + LEFT, transcript=old_t), now=NOW)
+    def test_value_goes_to_session_owner_not_last_login(self):
+        """レビューの再現: B 20% → A に切り替え → B に戻す → 止まっていた A のセッションが A の 70%・6 日後を送る。"""
+        ta, tb = self.transcript("a", UA), self.transcript("b", UB)
         self.login(UB)
-        self.write(limits(30, NOW + LEFT, transcript=old_t), now=NOW + 100)  # 止まっているセッションは A の値を送り続ける
-        self.assertEqual(self.read()["accounts"][UB], {})
-        self.write(limits(5, NOW + 6 * 86400, transcript=new_t), now=NOW + 160)  # 切り替えのあとに応答のあったセッション
+        self.write(limits(20, NOW + LEFT, transcript=tb), now=NOW)
+        self.login(UA)
+        self.write(limits(70, NOW + 6 * 86400, transcript=ta), now=NOW + 100)
+        self.login(UB)
+        self.write(limits(70, NOW + 6 * 86400, transcript=ta), now=NOW + 200)  # 会話の記録はユーザーの入力で更新済み
+        os.utime(ta, (NOW + 300, NOW + 300))
+        self.write(limits(70, NOW + 6 * 86400, transcript=ta), now=NOW + 300)
+        got = self.read()
+        self.assertEqual(got["current"], UB)
+        self.assertEqual(got["accounts"][UB]["seven_day"], 20)
+        self.assertEqual(got["accounts"][UB]["seven_day_resets_at"], NOW + LEFT)
+        self.assertEqual(got["accounts"][UA]["seven_day"], 70)
+        # B の本当の値は、そのまま入る
+        self.write(limits(22, NOW + LEFT, transcript=tb), now=NOW + 400)
+        self.assertEqual(self.read()["accounts"][UB]["seven_day"], 22)
+
+    def test_first_response_after_switch_is_kept(self):
+        self.login(UA)
+        self.write(limits(30, NOW + LEFT, transcript=self.transcript("a", UA)), now=NOW)
+        self.login(UB)
+        tb = self.transcript("b", UB)
+        os.utime(tb, (NOW - 1000, NOW - 1000))  # 記録の更新時刻には頼らない
+        self.write(limits(5, NOW + 6 * 86400, transcript=tb), now=NOW + 10)
         self.assertEqual(self.read()["accounts"][UB]["seven_day"], 5)
-        self.assertEqual(self.read()["accounts"][UA]["seven_day"], 30)
+
+    def test_last_owner_line_wins_and_far_tail(self):
+        t = self.transcript("t", UB, UA, filler=200)  # 前の持ち主の行より、最後の行が勝つ
+        self.assertEqual(TU.session_owner(str(t)), UA)
+        # 最後の持ち主の行が末尾の 64 KB より前でも、1 MB の末尾で見つける
+        big = self.d / "big.jsonl"
+        with open(big, "w") as f:
+            f.write(json.dumps({"type": "session-owner", "accountUuid": UB}) + "\n")
+            f.write(json.dumps({"type": "assistant", "message": {"content": "x" * (200 * 1024)}}) + "\n")
+        self.assertEqual(TU.session_owner(str(big)), UB)
+        self.assertIsNone(TU.session_owner(str(self.d / "none.jsonl")))
+        self.assertIsNone(TU.session_owner(None))
+
+    def test_fallback_drops_copy_of_other_account(self):
+        """記録の持ち主が分からないとき（.claude.json で決める）: ほかのアカウントと同じ窓・同じ % の値は採らない。"""
+        self.login(UA)
+        self.write(limits(70, NOW + 6 * 86400, 12, NOW + 600), now=NOW)
+        self.login(UB)
+        self.write(limits(20, NOW + LEFT), now=NOW + 50)
+        self.write(limits(70, NOW + 6 * 86400 + 5, 12, NOW + 600), now=NOW + 100)  # A の値（秒のずれ）が B に来た
+        got = self.read()["accounts"][UB]
+        self.assertEqual((got["seven_day"], got["seven_day_resets_at"]), (20, NOW + LEFT))
+        self.assertNotIn("five_hour", got)
+        # 違う % なら採る（同じ窓のなかでは大きい方）
+        self.write(limits(71, NOW + 6 * 86400, transcript=None), now=NOW + 200)
+        self.assertEqual(self.read()["accounts"][UB]["seven_day"], 71)
+
+    def test_wrong_window_does_not_stick(self):
+        """誤って入った値（戻る時刻の遅い別の窓）は、同じアカウントの次の値で置き換わる（usage.json とは違う）。"""
+        d = TU.update_accounts({}, UB, UB, {"seven_day": 70, "seven_day_resets_at": NOW + 6 * 86400}, NOW)
+        d = TU.update_accounts(d, UB, UB, {"seven_day": 21, "seven_day_resets_at": NOW + LEFT}, NOW + 100)
+        self.assertEqual(d["accounts"][UB]["seven_day"], 21)
+        self.assertEqual(d["accounts"][UB]["seven_day_resets_at"], NOW + LEFT)
+        # 同じ窓（差 1 時間未満）の中では大きい方
+        self.assertEqual(TU.merge_account({"seven_day": 30, "seven_day_resets_at": NOW + 100},
+                                          {"seven_day": 25, "seven_day_resets_at": NOW + 130}, NOW),
+                         {"seven_day": 30, "seven_day_resets_at": NOW + 100})
+        # 過ぎた窓は採らない
+        self.assertIsNone(TU.merge_account({}, {"seven_day": 25, "seven_day_resets_at": NOW - 1}, NOW))
+        self.assertIsNone(TU.merge_account({}, {"seven_day": 25, "seven_day_resets_at": float("inf")}, NOW))
 
     def test_same_content_not_rewritten_within_60s(self):
         self.login(UA)
@@ -188,7 +262,8 @@ class Record(Env):
         self.login(UA)
         self.path.parent.mkdir(parents=True)
         for old in ("{broken", "[1]", json.dumps({"version": 0, "accounts": {}}),
-                    json.dumps({"version": 1, "current": UA, "order": "x", "accounts": {}})):
+                    json.dumps({"version": 2, "current": UA, "order": "x", "accounts": {}}),
+                    json.dumps({"version": 1, "current": UA, "order": [UA], "accounts": {}})):
             with self.subTest(old=old):
                 self.path.write_text(old)
                 self.assertEqual(self.write(limits(30, NOW + LEFT)), self.path)
@@ -198,17 +273,17 @@ class Record(Env):
         self.login(UA)
         for v in (False, None):
             with self.subTest(v=v):
-                self.assertIsNone(self.write(limits(30), c=conf(accounts_file=v)))
+                self.assertIsNone(self.write(limits(30), c=conf(usage_accounts_file=v)))
         self.assertFalse(self.path.exists())
-        self.assertEqual(self.write(limits(30), c=conf(accounts_file="~/a/acc.json")), self.home / "a" / "acc.json")
+        self.assertEqual(self.write(limits(30), c=conf(usage_accounts_file="~/a/acc.json")), self.home / "a" / "acc.json")
 
     def test_unwritable_place_does_not_raise(self):
         self.login(UA)
         blocker = self.d / "file"
         blocker.write_text("")
-        self.assertIsNone(self.write(limits(30), c=conf(accounts_file=str(blocker / "x.json"))))
+        self.assertIsNone(self.write(limits(30), c=conf(usage_accounts_file=str(blocker / "x.json"))))
         log = self.d / "run" / "claude-statusline" / "errors.log"
-        self.assertIn("accounts_file", log.read_text())
+        self.assertIn("usage_accounts_file", log.read_text())
 
 
 class Cli(Env):
@@ -247,8 +322,14 @@ class Render(unittest.TestCase):
         d = doc(UB, (UA, 41.23, NOW + LEFT), (UB, 12, NOW + 6 * 86400 + 3600))
         ps = self.r(d)
         self.assertEqual(TU.plain(ps), "A 2d4h 41.2%  B 6d1h 12%")
-        # A は最後に見た値: 全体が薄い（2）。B はいまのアカウント: ラベルが太字（1）、薄くしない
-        self.assertEqual(ps, [("A", "0;2"), (" 2d4h 41.2%", "0;2"), ("  ", "0"), ("B", "0;1"), (" 6d1h 12%", "0")])
+        # A は最後に見た値: 灰（244）。B はいまのアカウント: kitty の foreground でラベルが太字。SGR 2（薄く）には頼らない
+        G, FG = TU.STALE_COLOR, TU.FG
+        self.assertEqual(G, 244)
+        self.assertEqual(ps, [("A", (False, G)), (" 2d4h 41.2%", (False, G)), ("  ", (False, None)),
+                              ("B", (True, FG)), (" 6d1h 12%", (False, FG))])
+        self.assertEqual([TU.sgr(st, "38;2;1;2;3") for _, st in ps],
+                         ["0;38;5;244", "0;38;5;244", "0", "0;1;38;2;1;2;3", "0;38;2;1;2;3"])
+        self.assertNotIn(";2m", TU.as_ansi(ps))
         self.assertTrue(TU.as_ansi(ps).endswith("\033[0m"))
 
     def test_same_text_as_statusline_weekly(self):
@@ -261,16 +342,17 @@ class Render(unittest.TestCase):
         d = doc(UA, (UA, None, None), (UB, 99, NOW - 1))
         self.assertEqual(TU.plain(self.r(d)), "A -  B reset")
         self.assertNotIn("99", TU.plain(self.r(d)))
-        self.assertNotIn("38;5", TU.as_ansi(self.r(d)))  # 戻った窓の古い % で色を付けない
+        self.assertEqual([st for _, st in self.r(d)][-1], (False, TU.STALE_COLOR))  # 戻った窓の古い % で色を付けない
 
     def test_high_percent_colors_follow_weekly_thresholds(self):
         d = doc(UA, (UA, 96, NOW + LEFT), (UB, 86, NOW + LEFT))
         ps = self.r(d)
-        self.assertEqual(ps[1][1], "0;38;5;196")
-        self.assertEqual(ps[4][1], "0;2;38;5;208")  # 薄いまま色を付ける
+        self.assertEqual(ps[1][1], (False, 196))
+        self.assertEqual(ps[4][1], (False, 208))  # ほかの側も同じ警告の色（ラベルは灰のまま）
+        self.assertEqual(ps[3][1], (False, TU.STALE_COLOR))
         ps = self.r(d, weekly_thresholds=[90], weekly_colors=[160])
-        self.assertEqual((ps[1][1], ps[4][1]), ("0;38;5;160", "0;2"))
-        self.assertEqual(self.r(doc(UA, (UA, 85.9, NOW + LEFT)))[1][1], "0")  # 整数部が 85 を「超え」たら（週の使用量と同じ）
+        self.assertEqual((ps[1][1], ps[4][1]), ((False, 160), (False, TU.STALE_COLOR)))
+        self.assertEqual(self.r(doc(UA, (UA, 85.9, NOW + LEFT)))[1][1], (False, TU.FG))  # 整数部が 85 を「超え」たら
 
     def test_labels_from_config_and_fixed_order(self):
         d = doc(UA, (UA, 10, NOW + LEFT), (UB, 20, NOW + LEFT))
@@ -307,11 +389,11 @@ class Render(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         p = Path(tmp.name) / "a.json"
         self.assertIsNone(TU.load_doc(p))
-        bad = ["{broken", "[]", json.dumps({"version": 2, "order": [], "accounts": {}}),
-               json.dumps({"version": 1, "order": [UA], "accounts": {UB: {}}, "current": UA}),
-               json.dumps({"version": 1, "order": [UA], "accounts": {}, "current": UB}),
-               json.dumps({"version": 1, "order": [UA, UA], "accounts": {}, "current": None}),
-               json.dumps({"version": 1, "order": [UA], "accounts": {UA: []}, "current": None})]
+        bad = ["{broken", "[]", json.dumps({"version": 1, "order": [], "accounts": {}}),
+               json.dumps({"version": 2, "order": [UA], "accounts": {UB: {}}, "current": UA}),
+               json.dumps({"version": 2, "order": [UA], "accounts": {}, "current": UB}),
+               json.dumps({"version": 2, "order": [UA, UA], "accounts": {}, "current": None}),
+               json.dumps({"version": 2, "order": [UA], "accounts": {UA: []}, "current": None})]
         for b in bad:
             with self.subTest(b=b):
                 p.write_text(b)
@@ -330,22 +412,22 @@ class Render(unittest.TestCase):
 class Config(Env):
     def test_values(self):
         self.cfg.write_text(json.dumps({"statusline": {"account_labels": {"0A0A0A0A": " main "}, "tabbar_window": "five_hour",
-                                                       "accounts_file": "~/x.json"}}))
+                                                       "usage_accounts_file": "~/x.json"}}))
         c = load_statusline_config(self.env)
-        self.assertEqual((c["account_labels"], c["tabbar_window"], c["accounts_file"]),
+        self.assertEqual((c["account_labels"], c["tabbar_window"], c["usage_accounts_file"]),
                          ({"0a0a0a0a": "main"}, "five_hour", "~/x.json"))
         self.cfg.write_text(json.dumps({"statusline": {"account_labels": None}}))
         self.assertEqual(load_statusline_config(self.env)["account_labels"], {})
         self.cfg.write_text("{}")
         c = load_statusline_config(self.env)
-        self.assertEqual((c["account_labels"], c["tabbar_window"], c["accounts_file"]), ({}, "seven_day", True))
+        self.assertEqual((c["account_labels"], c["tabbar_window"], c["usage_accounts_file"]), ({}, "seven_day", True))
 
     def test_errors(self):
         bad = [{"account_labels": []}, {"account_labels": {"0a0": "x"}}, {"account_labels": {"zzzz": "x"}},
                {"account_labels": {"0a0a": ""}}, {"account_labels": {"0a0a": "  "}}, {"account_labels": {"0a0a": "x" * 17}},
                {"account_labels": {"0a0a": "a\nb"}}, {"account_labels": {"0a0a": 1}},
                {"account_labels": {"0a0a": "x", "0A0A": "y"}},
-               {"tabbar_window": "week"}, {"accounts_file": "rel.json"}, {"accounts_file": 1}]
+               {"tabbar_window": "week"}, {"usage_accounts_file": "rel.json"}, {"usage_accounts_file": 1}]
         for sl in bad:
             with self.subTest(sl=sl):
                 self.cfg.write_text(json.dumps({"statusline": sl}))
@@ -365,13 +447,16 @@ class FakeCursor:
 
 
 class FakeScreen:
-    def __init__(self, columns):
+    def __init__(self, columns, fail_after=None):
         self.columns = columns
         self.cursor = FakeCursor()
         self.cells = [" "] * columns
         self.sgr = []
+        self.fail_after = fail_after  # この桁より右に描こうとしたら例外（描いている途中の失敗）
 
     def draw(self, text):
+        if self.fail_after is not None and self.cursor.x > self.fail_after:
+            raise RuntimeError("draw")
         for ch in text:
             if self.cursor.x >= self.columns:
                 raise AssertionError("右端を越えて描いた")
@@ -386,19 +471,33 @@ class FakeScreen:
 
 
 class FakeDrawData:
-    def __init__(self, edge="top"):
+    def __init__(self, edge="top", os_window_id=1):
         self.tab_bar_edge = edge
+        self.os_window_id = os_window_id
 
 
 class FakeOpts:
     def __init__(self, align="start", style="custom"):
         self.tab_bar_align = align
         self.tab_bar_style = style
+        self.foreground = 0xFCFCFC  # kitty の Color は int() で 0xRRGGBB
 
 
 class Extra:
     def __init__(self, for_layout=False):
         self.for_layout = for_layout
+
+
+class OldExtra:
+    """for_layout の無い古い kitty の ExtraData。"""
+
+
+class TM:
+    def __init__(self, wid, marked):
+        self.os_window_id, self.marked = wid, marked
+
+    def mark_tab_bar_dirty(self):
+        self.marked.append(self.os_window_id)
 
 
 class TabBarSkin(Env):
@@ -422,15 +521,18 @@ class TabBarSkin(Env):
         self.m.get_options = lambda: self.opts
         self.m.add_timer = lambda cb, iv, rep: self.timers.append((cb, iv, rep)) or 7
         self.m.remove_timer = lambda tid: self.timers.clear()
+        self.logged = []
+        self.m.log_error = self.logged.append
         old = dict(os.environ)
         self.addCleanup(lambda: (os.environ.clear(), os.environ.update(old)))
         os.environ.update(self.env)
         self.path.parent.mkdir(parents=True)
         self.path.write_text(json.dumps(doc(UB, (UA, 41.23, 4102444800), (UB, 12, 4102444800))))
 
-    def draw(self, columns=60, tabs=("t1", "t2"), edge="top", for_layout=False):
-        s = FakeScreen(columns)
-        ends = [self.m.draw_tab(FakeDrawData(edge), s, t, s.cursor.x, 99, i + 1, i == len(tabs) - 1, Extra(for_layout))
+    def draw(self, columns=60, tabs=("t1", "t2"), edge="top", for_layout=False, wid=1, extra=None, fail_after=None):
+        s = FakeScreen(columns, fail_after)
+        ends = [self.m.draw_tab(FakeDrawData(edge, wid), s, t, s.cursor.x, 99, i + 1, i == len(tabs) - 1,
+                                extra or Extra(for_layout))
                 for i, t in enumerate(tabs)]
         return s, ends
 
@@ -442,6 +544,9 @@ class TabBarSkin(Env):
         self.assertEqual(s.cursor.x, 59)  # kitty はカーソルの桁から右を消す: 空けた最後の桁だけ
         self.assertEqual(ends, [4, 9])    # タブの範囲（クリックの当たり）は右の文字を含めない
         self.assertEqual(s.sgr[-1], "0")
+        # 色: いまの側（B）は kitty の foreground で太字、ほかの側（A）は灰 244
+        self.assertIn("0;1;38;2;252;252;252", s.sgr)
+        self.assertIn("0;38;5;244", s.sgr)
         self.assertEqual(len(self.timers), 1)
         self.assertEqual(self.timers[0][1:], (self.m.REFRESH_SEC, True))
         self.draw()
@@ -491,6 +596,20 @@ class TabBarSkin(Env):
         self.assertEqual(len(calls), 2)
         self.assertIn("A 50%", s.line())
 
+    def test_old_kitty_extra_data_without_for_layout(self):
+        s, _ = self.draw(extra=OldExtra())
+        self.assertIn("B ", s.line())
+        self.assertEqual(self.logged, [])
+
+    def test_exception_while_drawing_restores_cursor_and_logs_once(self):
+        s, ends = self.draw(fail_after=40)  # 右の文字の途中（カーソルを右へ動かしたあと）で失敗
+        self.assertEqual(ends, [4, 9])
+        self.assertEqual(s.cursor.x, 10)  # kitty がここから右を消すので、描きかけは残らない
+        self.assertEqual(s.sgr[-1], "0")
+        self.draw(fail_after=40)
+        self.assertEqual(len(self.logged), 1)
+        self.assertIn("RuntimeError", self.logged[0])
+
     def test_exception_keeps_tabs(self):
         def boom(*a):
             raise RuntimeError("x")
@@ -504,24 +623,64 @@ class TabBarSkin(Env):
 
     def test_timer_marks_dirty_only_when_text_changes(self):
         marked = []
-
-        class TM:
-            def mark_tab_bar_dirty(self):
-                marked.append(1)
+        tms = [TM(1, marked), TM(2, marked), TM(3, marked)]
 
         class Boss:
-            all_tab_managers = [TM(), TM()]
+            all_tab_managers = tms
         self.m.get_boss = lambda: Boss()
-        self.draw()
-        self.m._tick(7)
+        self.draw(wid=1)
+        self.draw(columns=36, wid=2)  # 窓ごとに空きが違う（2 は短い形）。3 はまだ描いていない
+        self.m.tick(7)
         self.assertEqual(marked, [])
-        self.path.write_text(json.dumps(doc(UA, (UA, 77, None))))
+        self.path.write_text(json.dumps(doc(UB, (UA, 41.23, 4102444800), (UB, 13, 4102444800))))
         os.utime(self.path, ns=(2, 2))
-        self.m._tick(7)
-        self.assertEqual(marked, [1, 1])
+        self.m.tick(7)
+        self.assertEqual(marked, [1, 2])  # 描いていない窓は触らない
+        marked.clear()
+        self.draw(wid=1)
+        self.m.tick(7)
+        self.assertEqual(marked, [2])  # 描き直した窓 1 は同じ文字、窓 2 は古いまま
         self.opts = FakeOpts(style="fade")  # custom をやめたらタイマーを止める
-        self.m._tick(7)
+        self.m.tick(7)
         self.assertEqual(self.timers, [])
+
+    def test_tick_does_nothing_before_first_draw(self):
+        calls = []
+        self.m.get_boss = lambda: calls.append(1)
+        self.m.tick(7)
+        self.assertEqual(calls, [])
+        self.assertEqual(self.logged, [])
+
+    def test_timer_calls_latest_code(self):
+        self.draw()
+        cb = self.timers[0][0]
+        got = []
+        self.m._state().tick = got.append  # 設定の読み直しでこのファイルが読み直されたときの差し替え
+        cb(7)
+        self.assertEqual(got, [7])
+        loader = importlib.machinery.SourceFileLoader("claude_kitty_tab_bar_again", str(TAB_BAR))
+        m2 = importlib.util.module_from_spec(importlib.util.spec_from_loader("claude_kitty_tab_bar_again", loader))
+        loader.exec_module(m2)
+        self.assertIs(self.m._state().tick, m2.tick)  # 読み直すだけで、動いているタイマーの先が新しいコードになる
+
+    def test_name_clash_disables_lib(self):
+        import types
+        fake = types.ModuleType("config")
+        fake.__file__ = str(self.d / "other" / "config.py")
+        real = sys.modules["config"]
+        self.addCleanup(sys.modules.__setitem__, "config", real)
+        sys.modules["config"] = fake
+        self.assertIsNone(self.m._lib())
+        self.assertEqual(self.m._pieces(80), [])
+        self.assertEqual(len(self.logged), 1)
+        self.assertIn("config", self.logged[0])
+        s, _ = self.draw()
+        self.assertEqual(s.line().rstrip(), " t1   t2")
+
+    def test_sys_path_restored_after_import(self):
+        before = list(sys.path)
+        self.assertIs(self.m._lib(), TU)
+        self.assertEqual(sys.path, before)
 
     def test_lib_not_found_when_copied(self):
         tmp = tempfile.TemporaryDirectory()

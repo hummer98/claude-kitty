@@ -433,7 +433,7 @@ def load_disk_watch_config(env, path=None):
 DEFAULT_STATUSLINE = {"context": True, "context_thresholds": [200000, 400000], "context_colors": [186, 173],
                       "weekly_roles": ["left"], "weekly_thresholds": [85, 95], "weekly_colors": [208, 196],
                       "waits": True, "usage_file": True, "usage_warn_percent": 96,
-                      "accounts_file": True, "account_labels": {}, "tabbar_window": "seven_day"}
+                      "usage_accounts_file": True, "account_labels": {}, "tabbar_window": "seven_day"}
 USAGE_WINDOWS = ("seven_day", "five_hour")
 ACCOUNT_LABEL_MAX = 16  # タブバーの右の余白は狭いので、名前は短く（2 アカウントで 40 桁ほどに収めたい）
 
@@ -453,7 +453,7 @@ def _color_steps(sl, key, lo, hi, path):
 
 def load_statusline_config(env, path=None):
     """claude-statusline の設定 {"context", "context_thresholds", "context_colors", "weekly_roles",
-    "weekly_thresholds", "weekly_colors", "waits", "usage_file", "usage_warn_percent", "accounts_file", "account_labels",
+    "weekly_thresholds", "weekly_colors", "waits", "usage_file", "usage_warn_percent", "usage_accounts_file", "account_labels",
     "tabbar_window"} を返す（weekly_roles の "left" は view.left に置き換える。account_labels の鍵は小文字にそろえる）。
 
       {"statusline": {"weekly_roles": ["left", "ops"], "context_thresholds": [150000, 300000]}}
@@ -497,9 +497,9 @@ def load_statusline_config(env, path=None):
     uf = sl.get("usage_file", True)
     if not file_ok(uf):
         raise ValueError(f"{path} の statusline.usage_file は絶対パスか ~/…、true（既定の置き場）、false / null（書かない）: {uf!r}")
-    af = sl.get("accounts_file", True)
+    af = sl.get("usage_accounts_file", True)
     if not file_ok(af):
-        raise ValueError(f"{path} の statusline.accounts_file は絶対パスか ~/…、true（既定の置き場）、false / null（書かない）: {af!r}")
+        raise ValueError(f"{path} の statusline.usage_accounts_file は絶対パスか ~/…、true（既定の置き場）、false / null（書かない）: {af!r}")
     labels = sl.get("account_labels", {})
     if labels is None:
         labels = {}
@@ -522,7 +522,7 @@ def load_statusline_config(env, path=None):
     if not (pct_ok(wp) or (isinstance(wp, dict) and set(wp) <= set(USAGE_WINDOWS) and all(map(pct_ok, wp.values())))):
         raise ValueError(f"{path} の statusline.usage_warn_percent は 0〜100 の数か、"
                          f"{{\"seven_day\": 96, \"five_hour\": 90}} の形: {wp!r}")
-    out.update(accounts_file=af, account_labels={k.lower(): v.strip() for k, v in labels.items()}, tabbar_window=tw)
+    out.update(usage_accounts_file=af, account_labels={k.lower(): v.strip() for k, v in labels.items()}, tabbar_window=tw)
     out.update(usage_warn_percent=dict(wp) if isinstance(wp, dict) else wp, usage_file=uf, context=c, context_thresholds=ct, context_colors=cc, weekly_thresholds=wt, weekly_colors=wc, waits=wa,
                weekly_roles=list(dict.fromkeys(left if x == "left" else x for x in roles)))
     return out

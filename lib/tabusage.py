@@ -4,50 +4,55 @@
 
   A 2d4h 41.2%  B 6d1h 88%
 
-記録（write_accounts。設定 statusline.accounts_file、既定 $XDG_STATE_HOME/claude-kitty/usage-accounts.json）:
-  claude-statusline が動くたびに、いまログインしているアカウント（<CLAUDE_CONFIG_DIR か HOME>/.claude.json の
-  oauthAccount.accountUuid。ステータス行の入力の JSON にはアカウントの情報が無い）の rate_limits を、アカウントごとに残す。
-  アカウントが分からない（.claude.json が読めない・API キーでの利用など）ときは何も書かない。
-  メールアドレス・氏名は書かない（見分けは accountUuid だけ）。
+記録（write_accounts。設定 statusline.usage_accounts_file、既定 $XDG_STATE_HOME/claude-kitty/usage-accounts.json）:
 
-    {"version": 1, "current": "<uuid>", "switched_at": 1800000000, "order": ["<uuid>", ...],
+    {"version": 2, "current": "<uuid>", "order": ["<uuid>", ...],
      "accounts": {"<uuid>": {"seven_day": 41.2, "seven_day_resets_at": 1800100000,
                             "five_hour": 3, "five_hour_resets_at": 1800010000, "written_at": 1800000000}}}
 
-  - current: 最後に見た、いまログインしているアカウント。switched_at: current が変わった時刻（初めては null）。
+  - 値がどのアカウントのものか: そのセッションの会話の記録（transcript_path の jsonl）の最後の
+    {"type": "session-owner", "accountUuid": …} の行。Claude Code はこの行を応答のたびに書き、動いている
+    セッションは起動したときのアカウントのまま動き続ける（別のセッションで /login しても変わらない）ので、
+    .claude.json（最後にログインしたアカウント）より確かである。記録が読めない・行が無いときだけ .claude.json を使う。
+  - current: .claude.json の accountUuid（最後にログインしたアカウント = 表示の「いまの側」）。読めなければ前の値のまま。
   - order: 初めて見た順（設定に名前の無いアカウントの「A」「B」… はこの順。入れ替わらないように残す）。
-  - 窓ごとの合わせ方は usage.json と同じ（statusline.merge_usage）。
-  - 切り替えのあと、止まっているセッションは前のアカウントの rate_limits を送り続ける。会話の記録（transcript_path）の
-    更新が switched_at より前のセッションの値は、いまのアカウントのものとは限らないので採らない。
+  - アカウントがどちらからも分からなければ何も書かない。メールアドレス・氏名は書かない（見分けは accountUuid だけ）。
+  - 窓ごとの合わせ方（merge_account）: 戻る時刻を過ぎた値は採らない／同じ窓（戻る時刻の差が SAME_WINDOW_SEC 未満）は
+    % の大きい方／違う窓なら入ってきた方（usage.json の「戻る時刻の新しい方」と違い、誤って入った値が居座らない）。
+  - 入ってきた値が、ほかのアカウントの同じ窓の値と同じ % なら採らない（アカウントを取り違えた値の写りを防ぐ）。
 
 表示（render。kitty/tab_bar.py が描く）:
   - アカウントごとに「ラベル 残り時間 %」（statusline.usage_text と同じ形）。窓は設定 statusline.tabbar_window（既定 7 日）。
-  - 並びはラベルの順で固定。いまのアカウントはラベルを太字、ほかは「最後に見た値」なので全体を薄く（SGR 2）。
+  - 並びはラベルの順で固定。いまの側は明るい色（kitty の foreground）でラベルを太字、ほかは「最後に見た値」なので灰（244）。
   - 戻る時刻を過ぎた窓は、古い % を出さずに「reset」。値がまだ無いアカウントは「-」。
-  - % の色は週の使用量と同じ（statusline.usage_color = weekly_thresholds / weekly_colors）。
+  - % の色は週の使用量と同じ（statusline.usage_color = weekly_thresholds / weekly_colors。ほかの側も同じ色）。
   - 幅が足りなければ、残り時間を省いた短い形（「A 41%」）、それでも入らなければ何も出さない（タブを優先）。
 """
 import json
+import math
 import os
 import unicodedata
 from pathlib import Path
 
-from config import DEFAULT_STATUSLINE, load_statusline_config
-from statusline import (USAGE_KEEP_SEC, _epoch, _pct, _read_old, log_error, merge_usage, state_file, usage_color,
-                        usage_record, usage_text, write_json)
+from config import DEFAULT_STATUSLINE, config_path, load_statusline_config  # noqa: F401 — config_path は kitty/tab_bar.py が使う
+from statusline import (SAME_WINDOW_SEC, USAGE_KEEP_SEC, USAGE_WINDOWS, _epoch, _pct, _read_old, log_error, state_file,
+                        usage_color, usage_record, usage_text, write_json)
 
-VERSION = 1
+VERSION = 2
 ACCOUNTS_NAME = "usage-accounts.json"
 SEP = "  "
 RESET_MARK = "reset"   # 戻る時刻を過ぎた（正確な値は次の応答まで分からないので、0% とは書かない）
 NONE_MARK = "-"        # まだ値を見ていない
+STALE_COLOR = 244      # ほかの側（最後に見た値）の灰。SGR 2（薄く）は描き方しだいで見えないので、色で指す
+FG = "fg"              # いまの側: kitty の foreground（タブバーの既定の前景 inactive_tab_foreground は暗い背景に溶けるため）
+OWNER_TAILS = (64 * 1024, 1024 * 1024)  # session-owner の行を探す末尾の大きさ（ふつうは最初の 64 KB で見つかる）
 
 
 # ---- 記録 ---------------------------------------------------------------------------
 
 def accounts_path(env, conf):
     """usage-accounts.json の場所（書かない設定なら None）。CLAUDE_CONFIG_DIR に関わらず 1 つ（アカウントで分けるので）。"""
-    return state_file(env, conf.get("accounts_file", True), ACCOUNTS_NAME)
+    return state_file(env, conf.get("usage_accounts_file", True), ACCOUNTS_NAME)
 
 
 def claude_json_path(env):
@@ -62,7 +67,7 @@ def _valid_uuid(u):
 
 
 def account_uuid(env):
-    """いまログインしているアカウントの accountUuid（小文字）。分からなければ None（例外は投げない）。"""
+    """最後にログインしたアカウントの accountUuid（小文字）。分からなければ None（例外は投げない）。"""
     try:
         data = json.loads(claude_json_path(env).read_text())
     except (OSError, ValueError):
@@ -72,8 +77,38 @@ def account_uuid(env):
     return u.lower() if _valid_uuid(u) else None
 
 
+def session_owner(path, tails=OWNER_TAILS):
+    """会話の記録の最後の session-owner の accountUuid（小文字）。読めない・無ければ None。本文は解かない
+    （session-owner を含む行だけを JSON として読む）。"""
+    if not isinstance(path, str) or not path:
+        return None
+    try:
+        with open(os.path.expanduser(path), "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            for tail in tails:
+                f.seek(max(0, size - tail))
+                lines = f.read().split(b"\n")
+                if size > tail:
+                    lines = lines[1:]  # 途中から読んだ最初の行は欠けている
+                for raw in reversed(lines):
+                    if b'"session-owner"' not in raw:
+                        continue
+                    try:
+                        rec = json.loads(raw)
+                    except ValueError:
+                        continue
+                    if isinstance(rec, dict) and rec.get("type") == "session-owner" and _valid_uuid(rec.get("accountUuid")):
+                        return rec["accountUuid"].lower()
+                if size <= tail:
+                    break
+    except OSError:
+        return None
+    return None
+
+
 def empty_doc():
-    return {"version": VERSION, "current": None, "switched_at": None, "order": [], "accounts": {}}
+    return {"version": VERSION, "current": None, "order": [], "accounts": {}}
 
 
 def valid_doc(doc):
@@ -86,49 +121,88 @@ def valid_doc(doc):
     if not (isinstance(accts, dict) and all(_valid_uuid(u) and isinstance(e, dict) for u, e in accts.items())
             and set(accts) <= set(order)):
         return False
-    cur, sw = doc.get("current"), doc.get("switched_at")
-    if not (cur is None or (_valid_uuid(cur) and cur in order)):
-        return False
-    return sw is None or (isinstance(sw, (int, float)) and not isinstance(sw, bool))
+    cur = doc.get("current")
+    return cur is None or (_valid_uuid(cur) and cur in order)
 
 
 def _values(entry):
     return {k: v for k, v in entry.items() if k != "written_at"}
 
 
-def update_accounts(old, uuid, rec, now, transcript_mtime=None):
-    """前の記録 old に、いまのアカウント uuid と入力の値 rec（statusline.usage_record の形か None）を合わせた新しい記録。
+def merge_account(old, rec, now):
+    """1 つのアカウントの前の値 old と入ってきた値 rec を窓ごとに合わせる（何も無ければ None）。
 
-    old が壊れていれば作り直す。transcript_mtime はこのセッションの会話の記録の更新時刻（分からなければ None）。"""
+    statusline.merge_usage と違い、違う窓なら入ってきた方を採る: usage.json はどのアカウントの値も 1 つに混ぜるので
+    「戻る時刻の新しい方」で前の窓を退けるが、ここはアカウントごとなので、同じアカウントの値が違う窓を言ってきたら
+    そちらが新しい（前の窓の値は、戻る時刻を過ぎて採られない）。誤って入った値も、次の本当の値で置き換わる。"""
+    out = {}
+    for key in USAGE_WINDOWS:
+        rk = f"{key}_resets_at"
+        cands = []
+        for src in (old, rec):
+            pct = _pct(src.get(key))
+            if pct is None:
+                continue
+            reset = _epoch(src.get(rk))
+            if reset is not None and not (isinstance(reset, (int, float)) and math.isfinite(reset) and reset >= now):
+                continue  # 過ぎた（か読めない）窓
+            cands.append((pct, reset, src.get(rk)))
+        if not cands:
+            continue
+        pick = cands[-1]
+        if len(cands) == 2:
+            (op, orr, _), (np_, nr, _) = cands
+            if orr is not None and nr is not None and abs(orr - nr) < SAME_WINDOW_SEC and op > np_:
+                pick = cands[0]  # 同じ窓の中では % は減らない
+        out[key] = pick[0]
+        if pick[2] is not None and pick[1] is not None:
+            out[rk] = pick[2]
+    return out or None
+
+
+def drop_copies(rec, doc, uuid):
+    """rec から、ほかのアカウントの同じ窓（戻る時刻の差が SAME_WINDOW_SEC 未満）と同じ % の窓を除く（何も残らなければ None）。"""
+    if not rec:
+        return rec
+    out = dict(rec)
+    for key in USAGE_WINDOWS:
+        if key not in out:
+            continue
+        r = _epoch(out.get(f"{key}_resets_at"))
+        for u, e in doc["accounts"].items():
+            if u == uuid or _pct(e.get(key)) != out[key]:
+                continue
+            er = _epoch(e.get(f"{key}_resets_at"))
+            if r is not None and er is not None and isinstance(r, (int, float)) and isinstance(er, (int, float)) \
+                    and abs(r - er) < SAME_WINDOW_SEC:
+                out.pop(key)
+                out.pop(f"{key}_resets_at", None)
+                break
+    return out or None
+
+
+def update_accounts(old, owner, current, rec, now):
+    """前の記録 old に、値の持ち主 owner（session-owner か .claude.json）の値 rec（statusline.usage_record の形か None）と、
+    最後にログインしたアカウント current（None なら前のまま）を合わせた新しい記録。old が壊れていれば作り直す。"""
     doc = json.loads(json.dumps(old)) if valid_doc(old) else empty_doc()
-    if doc["current"] != uuid:
-        if doc["current"] is not None:
-            doc["switched_at"] = int(now)
-        doc["current"] = uuid
-    if uuid not in doc["order"]:
-        doc["order"].append(uuid)
-    entry = doc["accounts"].get(uuid, {})
-    sw = doc["switched_at"]
-    from_before_switch = sw is not None and transcript_mtime is not None and transcript_mtime < sw
-    if rec and not from_before_switch:
+    for u in (current, owner):
+        if u is not None and u not in doc["order"]:
+            doc["order"].append(u)
+    if current is not None:
+        doc["current"] = current
+    if owner is None:
+        return doc
+    entry = doc["accounts"].get(owner, {})
+    rec = drop_copies(rec, doc, owner)
+    if rec:
         before = _values(entry)
-        merged = merge_usage(before, rec, now)
+        merged = merge_account(before, rec, now)
         at = entry.get("written_at")
         recent = isinstance(at, (int, float)) and not isinstance(at, bool) and 0 <= now - at < USAGE_KEEP_SEC
         if merged is not None and (merged != before or not recent):
             entry = dict(merged, written_at=int(now))
-    doc["accounts"][uuid] = entry
+    doc["accounts"][owner] = entry
     return doc
-
-
-def _transcript_mtime(data):
-    p = data.get("transcript_path")
-    if not isinstance(p, str) or not p:
-        return None
-    try:
-        return os.stat(os.path.expanduser(p)).st_mtime
-    except OSError:
-        return None
 
 
 def write_accounts(data, env, now, conf):
@@ -137,17 +211,18 @@ def write_accounts(data, env, now, conf):
         path = accounts_path(env, conf)
         if path is None:
             return None
-        uuid = account_uuid(env)
-        if uuid is None:
+        current = account_uuid(env)
+        owner = session_owner(data.get("transcript_path")) or current
+        if owner is None and current is None:
             return None
         old = _read_old(path)
-        doc = update_accounts(old, uuid, usage_record(data), now, _transcript_mtime(data))
+        doc = update_accounts(old, owner, current, usage_record(data), now)
         if doc == old:
             return None
         write_json(path, doc)
         return path
     except Exception as e:  # noqa: BLE001 — 書けなくてもステータス行は変えない
-        log_error(env, " ".join(f"accounts_file: {type(e).__name__}: {e}".split()))
+        log_error(env, " ".join(f"usage_accounts_file: {type(e).__name__}: {e}".split()))
         return None
 
 
@@ -215,29 +290,26 @@ def items(doc, conf, now):
 
 
 def pieces(doc, conf, now, short=False):
-    """[(文字, SGR)] の並び（SGR は ESC[ と m を除いた中身。"0" で始めて前の色を持ち越さない）。"""
+    """[(文字, (太字か, 色))] の並び。色は FG（kitty の foreground）か 256 色の番号か None（区切りの空白）。"""
     out = []
     for n, it in enumerate(items(doc, conf, now)):
         if n:
-            out.append((SEP, "0"))
-        dim = "" if it["current"] else ";2"
-        out.append((it["label"], ("0;1" if it["current"] else "0;2")))
+            out.append((SEP, (False, None)))
+        base = FG if it["current"] else STALE_COLOR
+        out.append((it["label"], (it["current"], base)))
+        color = base
         if it["state"] == "value":
-            if short:
-                body = f"{int(round(it['pct']))}%"
-            else:
-                body = usage_text(it["pct"], it["reset"], now)
-            c = usage_color(it["pct"], conf)
-            sgr = "0" + dim + (f";38;5;{c}" if c is not None else "")
+            body = f"{int(round(it['pct']))}%" if short else usage_text(it["pct"], it["reset"], now)
+            warn = usage_color(it["pct"], conf)
+            color = warn if warn is not None else base  # 高い % は、ほかの側でも同じ色（見落とさないことを先に）
         else:
             body = RESET_MARK if it["state"] == "reset" else NONE_MARK
-            sgr = "0" + dim
-        out.append((" " + body, sgr))
+        out.append((" " + body, (False, color)))
     return out
 
 
 def render(doc, conf, now, avail, width=text_width):
-    """幅 avail に入る形の [(文字, SGR)]。入らない・記録が無ければ []。まず長い形、次に短い形。"""
+    """幅 avail に入る形の [(文字, (太字か, 色))]。入らない・記録が無ければ []。まず長い形、次に短い形。"""
     if doc is None or avail <= 0:
         return []
     for short in (False, True):
@@ -251,5 +323,16 @@ def plain(ps):
     return "".join(t for t, _ in ps)
 
 
-def as_ansi(ps):
-    return "".join(f"\033[{s}m{t}" for t, s in ps) + ("\033[0m" if ps else "")
+def sgr(style, fg_sgr="39"):
+    """style を SGR の中身に（ESC[ と m を除く。"0" で始めて前の色を持ち越さない）。FG は fg_sgr（kitty では foreground の色）。"""
+    bold, color = style
+    parts = ["0"] + (["1"] if bold else [])
+    if color == FG:
+        parts.append(fg_sgr)
+    elif isinstance(color, int):
+        parts.append(f"38;5;{color}")
+    return ";".join(parts)
+
+
+def as_ansi(ps, fg_sgr="39"):
+    return "".join(f"\033[{sgr(st, fg_sgr)}m{t}" for t, st in ps) + ("\033[0m" if ps else "")

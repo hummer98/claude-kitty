@@ -237,9 +237,9 @@ hook は `tools/install.sh --hooks=lang` と明示したときだけ入ります
 | `waits` | `true` | `false` で自分の役割の claude-waits の待ちの数（`wait: N`。0 なら出さない）を出さない（[waits.md](waits.md)） |
 | `usage_file` | `true` | `rate_limits` の 7 日・5 時間の % と戻る時刻を書き出す場所（[statusline.md の「使用量のファイル」](statusline.md#使用量のファイルusagejson)）。`true` は既定の置き場（`$XDG_STATE_HOME/claude-kitty/usage.json`。`CLAUDE_CONFIG_DIR` が `~/.claude` 以外なら `usage-<8 桁>.json`）。絶対パスか `~/…` で変える（どの `CLAUDE_CONFIG_DIR` のセッションもそこに書く）。`false` / `null` で書かない。相対パスと `~` だけは誤り |
 | `usage_warn_percent` | `96` | `claude-statusline usage` が「以上」と判定する %（0〜100）。1 つの数なら両方の窓に、`{"seven_day": 96, "five_hour": 90}` の形なら窓ごと（書かない窓は 96）。`--over N` が優先 |
-| `accounts_file` | `true` | アカウントごとの使用量の記録（kitty のタブバーの右に出す。[statusline.md の「タブバーの使用量」](statusline.md#タブバーの使用量アカウントごと)）の置き場。`true` は `$XDG_STATE_HOME/claude-kitty/usage-accounts.json`（`CLAUDE_CONFIG_DIR` で分けない）。書き方は `usage_file` と同じ（絶対パスか `~/…`、`false` / `null` で書かない） |
+| `usage_accounts_file` | `true` | アカウントごとの使用量の記録（kitty のタブバーの右に出す。[statusline.md の「タブバーの使用量」](statusline.md#タブバーの使用量アカウントごと)）の置き場。`true` は `$XDG_STATE_HOME/claude-kitty/usage-accounts.json`（`CLAUDE_CONFIG_DIR` で分けない）。書き方は `usage_file` と同じ（絶対パスか `~/…`、`false` / `null` で書かない） |
 | `account_labels` | `{}` | タブバーに出すアカウントの名前。`{"<accountUuid の頭 4 文字以上>": "名前"}`（名前は 16 文字まで。大文字小文字は区別しない。いくつも合えば長い方）。書かないアカウントは、初めて見た順に `A`・`B`… |
-| `tabbar_window` | `"seven_day"` | タブバーに出す窓（`"seven_day"` か `"five_hour"`）。色は `weekly_thresholds` / `weekly_colors` を使う |
+| `tabbar_window` | `"seven_day"` | タブバーに出す窓（`"seven_day"` か `"five_hour"`）。% の色は `weekly_thresholds` / `weekly_colors` を使う（文字の色そのものは変えられない） |
 
 - 設定が壊れていれば、既定で出したうえで、行の末尾に「設定の誤り（claude-kitty doctor）」と出す（`claude-kitty doctor` の「設定: statusline」が NG）。`state` が壊れていても同じ（名前の色は既定に戻す）。
 - 名前の色は `state.colors.<状態>.name`、`sub: N` の色は `state.subagent_colors.running`（claude-state と同じ設定）。
