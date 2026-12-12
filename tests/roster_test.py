@@ -717,7 +717,7 @@ class Restart(unittest.TestCase):
 
     def test_parked_helpers(self):
         self.assertEqual(R.parked_stop_argv("claude", {"jobId": JOB}), ["claude", "stop", JOB])
-        for bad in ({}, {"jobId": None}, {"jobId": "-rf"}, {"jobId": "a b"}, {"jobId": ["x"]}, None):
+        for bad in ({}, {"jobId": None}, {"jobId": "-rf"}, {"jobId": "a b"}, {"jobId": ["x"]}, None, {"jobId": JOB + "\n"}):
             self.assertIsNone(R.parked_stop_argv("claude", bad), bad)
         front = {"status": "idle", "sessionId": SID_A, "parkedJobId": JOB, "kind": "interactive"}
         self.assertIsNone(R.parked_front_refusal("a", front, ""))
@@ -1207,11 +1207,12 @@ sleep 120 & while :; do wait && break; done
 FAKE_CLAUDE_STOP = r"""#!/usr/bin/env python3
 # 偽の claude stop <jobId>: 引数と、そのときの CLAUDE_CONFIG_DIR・前面が生きていたかを記録する。
 # FAKE_STOP_MODE: ok（host に SIGTERM）/ fail（rc=1）/ hang（終わらない）/ nokill（rc=0 だが host は残る）/
-# front-json（ok に加えて、前面の記録を新しい ID の対話セッションに書き換える）
+# front-json（ok に加えて、前面の記録を新しい ID の対話セッションに書き換える）/
+# orphan-front（ok に加えて claude-wait を消す。前面は claude-wait の子でなくなる）
 import json, os, signal, sys, time
 front = os.environ.get("FAKE_STOP_FRONT")
 with open(os.environ["FAKE_STOP_LOG"], "a") as f:
-    f.write(json.dumps({"argv": sys.argv[1:], "config_dir": os.environ.get("CLAUDE_CONFIG_DIR"),
+    f.write(json.dumps({"argv": sys.argv[1:], "config_dir": os.environ.get("CLAUDE_CONFIG_DIR"), "cwd": os.getcwd(),
                         "front_alive": bool(front) and os.path.exists(f"/proc/{front}")}) + "\n")
 mode = os.environ.get("FAKE_STOP_MODE", "ok")
 if mode == "hang":
@@ -1219,8 +1220,10 @@ if mode == "hang":
 if mode == "fail":
     print("No session matching", file=sys.stderr)
     sys.exit(1)
-if mode in ("ok", "front-json"):
+if mode in ("ok", "front-json", "orphan-front"):
     os.kill(int(os.environ["FAKE_STOP_HOST"]), signal.SIGTERM)
+if mode == "orphan-front":
+    os.kill(int(os.environ["FAKE_STOP_WAITER"]), signal.SIGKILL)
 if mode == "front-json":
     fj = os.environ["FAKE_STOP_FRONT_JSON"]
     d = json.load(open(fj))
@@ -1747,7 +1750,7 @@ json.dump({{"waiter_pid": pid, "wait_id": {SID_A!r}, "session_id": {SID_A!r}, "c
         self.stop_log = self.d / "stop.log"
         self.env.update(CLAUDE_ROSTER_CLAUDE=str(stop), FAKE_STOP_LOG=str(self.stop_log), FAKE_STOP_MODE=stop_mode,
                         FAKE_STOP_HOST=str(host), FAKE_STOP_FRONT=str(front), FAKE_STOP_FRONT_JSON=str(f),
-                        FAKE_STOP_NEW=SID_N, CLAUDE_ROSTER_RESTART_REOPEN_WAIT="2")
+                        FAKE_STOP_NEW=SID_N, FAKE_STOP_WAITER=str(p.pid), CLAUDE_ROSTER_RESTART_REOPEN_WAIT="2")
         self.pane_ls(p, front)
         return p, front, host
 
@@ -1906,7 +1909,9 @@ json.dump(d, open({str(f)!r}, "w"))
         self.assertIn("開き直した", out)
         self.assertIn("名前が a-f9 になった。/rename a を", out)
         # host は claude stop <jobId> で、前面より先に止めた（呼んだときは前面がまだ生きていた）
-        self.assertEqual(self.stops(), [{"argv": ["stop", JOB], "config_dir": None, "front_alive": True}])
+        # 開き直すフォルダで動かした
+        self.assertEqual(self.stops(), [{"argv": ["stop", JOB], "config_dir": None, "cwd": str(self.d / "work"),
+                                         "front_alive": True}])
         self.assertTrue(self.gone(host))
         self.assertIn(f"term {SID_A}", self.lines())
         # claude-wait が、新しい ID を、余計な引数なしで前面に開き直した（.next は読まれて消えている）
@@ -1920,6 +1925,28 @@ json.dump(d, open({str(f)!r}, "w"))
         self.pane_ls(p, js["pid"], sid=SID_N)
         self.roster("save")
         self.assertEqual(self.saved()["sessions"]["a"]["session_id"], SID_N)
+
+    def test_restart_parked_claude_stop_gets_front_config_dir(self):
+        # 前面の claude が CLAUDE_CONFIG_DIR を持つ（プロジェクトごとの置き場）: claude stop にも同じ値を渡す。
+        # roster 自身の環境には無いので、渡し忘れると偽の claude stop には届かない
+        cfg = self.d / "cfg"
+        cfg.mkdir()
+        self.env["CLAUDE_CONFIG_DIR"] = str(cfg)
+        p, front, host = self.parked_setup()
+        self.env.pop("CLAUDE_CONFIG_DIR")
+        self.roster("restart", "a", "--allow-bg")
+        self.assertEqual([s["config_dir"] for s in self.stops()], [str(cfg)])
+
+    def test_restart_parked_front_not_child_after_host_stop(self):
+        # host を止めたあと、前面が claude-wait の子でなくなっていた: 前面には合図を送らず、続きの指示を消して 1
+        p, front, host = self.parked_setup(stop_mode="orphan-front")
+        r = self.roster("restart", "a", "--allow-bg", "--timeout", "3", ok=(1,))
+        self.assertIn("claude-wait の子でないので止めない", r.stderr)
+        self.assertIn("続きの指示は消した", r.stderr)
+        self.assertTrue(self.gone(host))
+        self.assertFalse(self.gone(front))
+        self.assertNotIn(f"term {SID_A}", self.lines())
+        self.assertFalse((self.d / "rt/claude-wait" / f"{SID_A}.next").exists())
 
     def test_restart_parked_reopened_as_bg_is_not_success(self):
         # 開き直した記録が kind=bg（背景の job につなぎ直した）なら、前面に開いたことにしない

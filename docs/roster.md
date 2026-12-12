@@ -136,9 +136,9 @@ host が止まっても前面が残っていれば、少し待って前面も止
   前面が同じプロセス・同じ会話・claude-wait の子で idle のままかを確認する。
 - 続きの指示（`.next`）の ID は新しい ID。claude-wait は `/clear` のあとと同じ道で、その ID を（host が終わったのを待ってから）前面に開き直す。
 - host は `claude stop <jobId>` で止める（`$CLAUDE_ROSTER_CLAUDE` で差し替えられる。無ければ設定の `roster.claude` のそのフォルダの
-  コマンド、無ければ `claude`。`CLAUDE_CONFIG_DIR` は前面の claude と同じにする）。止まったのを起動時刻で確認してから、前面
+  コマンド、無ければ `claude`。`CLAUDE_CONFIG_DIR` は前面の claude と同じにし、開き直すフォルダで動かす）。止まったのを起動時刻で確認してから、前面
   （止める前と同じプロセスで claude-wait の子のとき）に SIGTERM を送る。host が止まっても、前面は agent view の画面で残るため。
-  `claude stop` が失敗した（rc≠0・`--timeout` で終わらない）・host が消えないときは、前面には合図を送らず、続きの指示を消して exit 1。
+  `claude stop` が失敗した（rc≠0・`--timeout` で終わらない）・host が消えない（`claude stop` が返ってから `--timeout` 秒）ときは、前面には合図を送らず、続きの指示を消して exit 1。
 - 開き直したことは、新しい ID の生きている記録のうち、止めた pid でなく、`kind` が `bg` でないもので判定する（前面に開いたものだけ）。
   開き直した会話の名前が役割と違えば（実物で 1 例、`<役割>-f9` のような名前になった）、`/rename <役割>` を促す。
 - 実物で確認した（2026-12、linux）: `claude stop <長い sessionId>` は「No session matching」で rc=1、`claude stop <jobId>` は
@@ -365,6 +365,9 @@ reboot: `CLAUDE_ROSTER_DETACH`（`systemd-run`・`double-fork`・`none`。既定
 `CLAUDE_ROSTER_REBOOT_CALLER_WAIT`（呼んだ claude を待つ秒、既定 600）、`CLAUDE_ROSTER_REBOOT_STOP_TIMEOUT`（30）、
 `CLAUDE_ROSTER_REBOOT_KITTY_TIMEOUT`（20）、`CLAUDE_ROSTER_REBOOT_VERIFY_WAIT`（30）、`CLAUDE_ROSTER_KITTY_WAIT`（restore が新しい kitty を待つ秒、20）。
 ほかの `CLAUDE_ROSTER_REBOOT_*`・`CLAUDE_ROSTER_SYSTEMD_RUN` は試験用（`CLAUDE_ROSTER_REBOOT_TEST_HOOK` は段階の名前で呼ぶ差し込み。本番では設定しない）。
+restart: `CLAUDE_ROSTER_CLAUDE`（背景に移った会話の host を止める `claude stop` のコマンド。既定は設定の `roster.claude`、無ければ `claude`）。
+試験用: `CLAUDE_ROSTER_RESTART_TEST_HOOK`（止める直前の確認の前に `before-recheck` で呼ぶ差し込み。本番では設定しない）、
+`CLAUDE_ROSTER_RESTART_REOPEN_WAIT`（止めたあと開き直しを待つ秒、既定 30）。
 `claude-kitty` は `CLAUDE_KITTY_CLASS`（窓のクラス。`kitty-claude` 以外のときは KWin で動かさない）と `CLAUDE_KITTY_START_AS` で、
 試験用の kitty を別に起動できる。claude-wait は `CLAUDE_WAIT_CLAUDE`（試験用の偽の claude）。
 

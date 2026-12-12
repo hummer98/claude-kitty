@@ -598,8 +598,9 @@ def restart_test_point(name):
         subprocess.run([hook, name])
 
 
-def claude_stop(argv, config_dir, timeout):
-    """claude stop <jobId> を動かす。(成功したか, 説明)。設定の置き場はその claude と同じにする（daemon は置き場ごと）。"""
+def claude_stop(argv, config_dir, timeout, cwd=None):
+    """claude stop <jobId> を動かす。(成功したか, 説明)。設定の置き場はその claude と同じにする（daemon は置き場ごと）。
+    cwd（開き直すフォルダ）があれば、そこで動かす（手で打ったときの条件に近づける）。"""
     env = dict(ENV)
     if config_dir:
         env["CLAUDE_CONFIG_DIR"] = config_dir
@@ -607,7 +608,7 @@ def claude_stop(argv, config_dir, timeout):
         env.pop("CLAUDE_CONFIG_DIR", None)
     try:
         r = subprocess.run(argv, capture_output=True, text=True, timeout=max(timeout, 0.1), env=env,
-                           stdin=subprocess.DEVNULL)
+                           stdin=subprocess.DEVNULL, cwd=cwd if cwd and Path(cwd).is_dir() else None)
     except subprocess.TimeoutExpired:
         return False, f"{timeout:.0f} 秒で終わらなかった"
     except OSError as e:
@@ -693,9 +694,14 @@ def cmd_restart(args, view, conf):
     nxt = RT / "claude-wait" / f"{wait_id}.next"
 
     def give_up(msg, code=1):
-        # 後で人が前面を終えたときに、勝手に開き直さない（別の ID が開かない）よう、続きの指示は消す
-        nxt.unlink(missing_ok=True)
-        print(f"claude-roster: {msg}（続きの指示は消した）", file=sys.stderr)
+        # 後で人が前面を終えたときに、勝手に開き直さない（別の ID が開かない）よう、続きの指示は消す。
+        # たいていは claude-wait が先に読んで消しているので、「消した」は実際に消したときだけ出す
+        try:
+            nxt.unlink()
+            msg += "（続きの指示は消した）"
+        except FileNotFoundError:
+            pass
+        print(f"claude-roster: {msg}", file=sys.stderr)
         return code
 
     tmp = nxt.with_name(f".{nxt.name}.{os.getpid()}.tmp")
@@ -722,9 +728,11 @@ def cmd_restart(args, view, conf):
     deadline = time.monotonic() + args.timeout
     if bg:
         # host は claude stop <jobId> で止める（実物で通った道。SIGTERM は実物で試していない）
-        ok, said = claude_stop(stop_argv, config_dir, args.timeout)
+        ok, said = claude_stop(stop_argv, config_dir, args.timeout, cwd)
         if not ok:
             return give_up(f"{shlex.join(stop_argv)} が失敗した: {said}。前面は止めていない")
+        # host が消えるのを待つ時間は、claude stop が返ってから数え直す（stop が遅くても待つ時間が減らない。合計は --timeout の 2 倍まで）
+        deadline = time.monotonic() + args.timeout
     else:
         os.kill(target, signal.SIGTERM)
     while time.monotonic() < deadline and start_time(target) == st:

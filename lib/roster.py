@@ -783,7 +783,7 @@ def parked_record(pane, session_json, sessions):
 
 
 # claude stop に渡す job id（実物では sessionId の頭 8 文字の形）。先頭の - を許さない（オプションと取り違えない）
-JOB_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
+JOB_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")  # fullmatch で当てる（$ は末尾の改行を通す）
 
 
 def parked_stop_argv(claude, bg):
@@ -792,7 +792,7 @@ def parked_stop_argv(claude, bg):
     実物（2026-12、linux）で、claude stop <長い sessionId> は「No session matching」で rc=1、
     claude stop <jobId> は stopped で rc=0 になり、host は数秒で消え、supervisor は起動し直さなかった。"""
     job = (bg or {}).get("jobId")
-    if not isinstance(job, str) or not JOB_RE.match(job) or not claude:
+    if not isinstance(job, str) or not JOB_RE.fullmatch(job) or not claude:
         return None
     return [claude, "stop", job]
 
