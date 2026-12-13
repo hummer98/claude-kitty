@@ -67,6 +67,26 @@ MANUAL_TAG = re.compile(r"[a-z0-9_-]{1,32}")
 # manual-clear と SessionStart の掃除だけ。claude-browser login wait（上限つきで必ず終わり、終わりに外す）の印で、
 # 待っている間にほかのセッションからのメッセージや人の入力でターンが始まっても、ログインを頼んだ印を消さないため
 HELD_TAGS = ("login",)
+HOLD_DEFAULT_SECONDS = 31 * 60  # 期限を渡されなかったときの印の期限（login wait の既定の上限 30 分 + 余裕）
+
+
+def stale_holds(prev, now, alive):
+    """印（hold）のうち、もう効かないものの鍵の一覧: 期限（expires）が無い・過ぎた、または付けたプロセス（pid と
+    起動時刻 pstart）がもういない。alive(pid, pstart) は呼ぶ側が渡す（このモジュールは純粋に保つ）。
+    印を付けた login wait が SIGKILL・OOM で落ちた、終わりの --clear が捨てられた、などで印が残り続けないため。"""
+    waits = (prev or {}).get("waits")
+    if not isinstance(waits, dict):
+        return []
+    out = []
+    for k, w in waits.items():
+        if not isinstance(w, dict) or not w.get("hold"):
+            continue
+        exp = w.get("expires")
+        if not isinstance(exp, (int, float)) or isinstance(exp, bool) or exp < now:
+            out.append(k)
+        elif isinstance(w.get("pid"), int) and not alive(w["pid"], w.get("pstart")):
+            out.append(k)
+    return out
 
 
 def manual_key(tag):
@@ -252,6 +272,12 @@ def transition(prev, event, payload, now):
     rec = normalize(prev)
     a = _agent(payload)
     waits, agents = rec["waits"], rec["agents"]
+    for k in payload.get("_stale_holds") or []:
+        # もう効かない印（呼ぶ側が stale_holds で調べた）: ふつうの手の待ちに戻す（このあとの規則で外れる）
+        w = waits.get(k)
+        if isinstance(w, dict):
+            for f in ("hold", "expires", "pid", "pstart"):
+                w.pop(f, None)
     tuid = payload.get("tool_use_id") if isinstance(payload.get("tool_use_id"), str) else None
     tool = payload.get("tool_name")
 
@@ -409,7 +435,13 @@ def transition(prev, event, payload, now):
         # 自分で付けた手の待ちまで外さないため。外れ方（人が打てば外れる・次のターンの Stop で外れる）は同じ
         waits[manual_key(payload.get("tag"))] = {"kind": "manual", "agent": None, "at": now}
         if payload.get("tag") in HELD_TAGS:
-            waits[manual_key(payload.get("tag"))]["hold"] = True
+            exp = payload.get("expires")
+            w = waits[manual_key(payload.get("tag"))]
+            w.update(hold=True, expires=exp if isinstance(exp, (int, float)) and not isinstance(exp, bool)
+                     else now + HOLD_DEFAULT_SECONDS)
+            if isinstance(payload.get("pid"), int) and not isinstance(payload.get("pid"), bool):
+                w["pid"] = payload["pid"]
+                w["pstart"] = payload.get("pstart")
     elif event == "manual-clear":
         if waits.pop(manual_key(payload.get("tag")), None) is None:
             return None

@@ -634,6 +634,16 @@ class Aborted(Exception):
     """待っている途中で止められた（SIGTERM・SIGHUP・SIGINT）。"""
 
 
+def login_history(port, target_id):
+    """ログインのタブの戻る履歴のホスト（入力した URL のホストも）。読めなければ空。頼む時点で 1 回だけ呼ぶ。"""
+    try:
+        r = node(port, "history", str(target_id), check=False)
+        hosts = json.loads(r.stdout) if not r.returncode else []
+    except (OSError, ValueError):
+        return []
+    return [h for h in hosts if isinstance(h, str)] if isinstance(hosts, list) else []
+
+
 def login_pages(port):
     """タブの一覧 [{"id", "url", "probe"}]（最近使った順）。Chrome に届かなければ None。"""
     try:
@@ -711,14 +721,26 @@ if (w && a && a !== w && a.resourceClass === {json.dumps(cls)}) workspace.active
 @@OUT@@"END");""")
 
 
-def mark_waiting(on, env=None):
-    """自分のペインを待受中にする・戻す（claude-state waiting --tag login。音・通知は鳴らさない）。失敗しても止めない。"""
-    argv = [sys.executable, str(HERE / "bin" / "claude-state"), "waiting", "--tag", "login"] + ([] if on else ["--clear"])
-    try:
-        subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=15,
-                       env=dict(os.environ if env is None else env))
-    except (OSError, subprocess.SubprocessError) as e:
-        warn(f"ペインの待受中の印を{'付け' if on else '外せ'}なかった（{e}）")
+def mark_waiting(on, env=None, until=None, retry_sleep=0.5):
+    """自分のペインを待受中にする・戻す（claude-state waiting --tag login。音・通知は鳴らさない）。失敗しても止めない。
+    付けるときは、期限（until、UNIX 時刻）と自分の pid を渡す: この待ちが SIGKILL などで落ちて外せなくても、
+    期限を過ぎるか、このプロセスがいなくなれば、印はふつうの手の待ちとして外れる（lib/state.py の stale_holds）。
+    claude-state がほかの書き込みと重なって "busy" を返したら、1 回だけやり直す。"""
+    argv = [sys.executable, str(HERE / "bin" / "claude-state"), "waiting", "--tag", "login"]
+    if on:
+        argv += ["--pid", str(os.getpid())] + (["--until", f"{until:.0f}"] if until is not None else [])
+    else:
+        argv += ["--clear"]
+    for attempt in range(2):
+        try:
+            r = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15,
+                               env=dict(os.environ if env is None else env))
+        except (OSError, subprocess.SubprocessError) as e:
+            warn(f"ペインの待受中の印を{'付け' if on else '外せ'}なかった（{e}）")
+            return
+        if (r.stdout or "").strip() != "busy" or attempt:
+            return
+        time.sleep(retry_sleep)
 
 
 def bring_to_front(key, st, target, coop):
@@ -755,6 +777,7 @@ def bring_to_front(key, st, target, coop):
 
 PLACE_STATE = ("mode", "area", "over", "ratio")
 ACTIVATE_SETTLE = 0.3
+HOLD_SLACK = 120.0  # 印の期限 = 頼んだ時刻 + wait の上限 + これ（後片付けで外す前に切れないため）
 GUARD_RECHECK = 20.0  # 柵で出せない間は、柵の確認だけこの秒数ごと（pgrep と KWin を 2 秒ごとに呼ばない）
 
 
@@ -809,16 +832,46 @@ def claude_ancestor():
     return None
 
 
-def caller_alive_check():
-    """呼んだ側が生きているかを返す関数。祖先の claude が見つかれば、その pid がまだ claude で動いているか
-    （直接の親のシェルが残っていても、セッションが終わったら止まる）。見つからなければ直接の親が替わっていないか。"""
+PARENT_GRACE = 3.0  # 起動からこの秒数の間に親が替わったのは、( … & ) の中の殻が抜けただけとみなす
+
+
+def caller_alive_check(now=time.monotonic):
+    """呼んだ側が生きているかを返す関数。次のどちらかで「終わった」:
+    - 祖先の claude（pid と起動時刻の組で覚える。pid の使い回しを見分ける）がいなくなった・claude でなくなった
+    - 直接の親（背景のシェル）が終わった（親が替わった）。ただし、切り離して起動したもの（nohup で SIGHUP を
+      無視している・setsid で親と別のセッション）と、起動から PARENT_GRACE 秒の間に親が替わったもの
+      （( … & ) の殻が抜けた）は、親を見ない
+    起動の時点で親が init・systemd（launchd）に替わっていれば、祖先の claude も無いものとして、時間切れだけで止まる。"""
     from state import is_claude_argv
-    hit = claude_ancestor()
-    if hit:
-        pid = hit[0]
-        return lambda: is_claude_argv(proc.argv(pid))
     ppid = os.getppid()
-    return lambda: ppid <= 1 or os.getppid() == ppid
+    pargv = proc.argv(ppid) if ppid > 1 else None
+    if ppid <= 1 or (pargv and os.path.basename(pargv[0]) in ("systemd", "init", "launchd")):
+        return lambda: True
+    try:
+        other_session = os.getsid(0) != os.getsid(ppid)
+    except OSError:
+        other_session = False
+    detached = signal.getsignal(signal.SIGHUP) == signal.SIG_IGN or other_session
+    hit = claude_ancestor()
+    anc = (hit[0], proc.start_time(hit[0])) if hit else None
+    t0 = now()
+    watch = {"parent": not detached}
+
+    def alive():
+        if anc is not None:
+            pid, start = anc
+            if not is_claude_argv(proc.argv(pid)):
+                return False
+            if start is not None and proc.start_time(pid) not in (None, start):
+                return False  # 同じ pid の別のプロセス
+        if watch["parent"] and os.getppid() != ppid:
+            if now() - t0 < PARENT_GRACE:
+                watch["parent"] = False  # ( … & ): 殻はすぐ抜ける。以後は祖先の claude と時間切れだけで見る
+            else:
+                return False
+        return True
+
+    return alive
 
 
 def login_wait_lock(key):
@@ -893,9 +946,9 @@ def _login_wait(args, key, port, now, sleep):
             return False
         fresh_state(key, st)
         ctx.update(prev=place_of(st), coop=coop)  # 「頼む前の置き方」は頼んだ時点で取る
+        asked.append(target["host"])  # 印・窓より先に: この先で止められても、後片付けが印を外し窓を戻す
         ctx["placed"] = bring_to_front(key, st, target, coop)
-        mark_waiting(True)
-        asked.append(target["host"])
+        mark_waiting(True, until=time.time() + args.timeout * 60 + HOLD_SLACK)
         print(f"ask: {target['host']} にログインしてください", flush=True)
         return True
 
@@ -917,7 +970,8 @@ def _login_wait(args, key, port, now, sleep):
     try:
         code, hosts = L.wait(poll, show, now, sleep, args.timeout * 60,
                              parent_alive=parent_alive, extra_hosts=login_extra_hosts(),
-                             say=lambda line: print(line, flush=True))
+                             say=lambda line: print(line, flush=True),
+                             history=lambda target_id: login_history(port, target_id))
     except Aborted:
         print("aborted: 止められたので待つのをやめた", flush=True)
         code, hosts = L.ABORTED, []

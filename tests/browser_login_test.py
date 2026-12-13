@@ -10,9 +10,12 @@ import importlib.machinery
 import importlib.util
 import io
 import json
+import os
+import shutil
 import signal
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 
@@ -333,7 +336,8 @@ class Cli(BrowserTmp):
         super().setUp()
         self.marks, self.fronts = [], []
         self.b.chrome_port = lambda key: 9222
-        self.b.mark_waiting = lambda on, env=None: self.marks.append(on)
+        self.b.mark_waiting = lambda on, env=None, **kw: self.marks.append(on)
+        self.b.login_history = lambda port, target_id: []  # 本物の node・CDP に届かないように
         self.b.bring_to_front = lambda key, st, target, coop: (self.fronts.append((target["id"], coop)), None)[1]
         self.b.show_allowed = lambda env: (True, None, None)
         self.b.caller_alive_check = lambda: (lambda: True)
@@ -784,12 +788,16 @@ class ManualTag(unittest.TestCase):
 class LoginFollowups(unittest.TestCase):
     """2 回目のレビューの指摘（Keycloak のような /auth/ のサイト・関係の無いサイトへの移動・パスの伏せ字）。"""
 
-    def run_(self, polls, timeout=600):
+    def run_(self, polls, timeout=600, hist=(), extra_hosts=()):
         seq = list(polls)
         clock = Clock()
-        self.lines = []
+        self.lines, self.hist_calls = [], []
+
+        def history(tid):
+            self.hist_calls.append(tid)
+            return list(hist)
         code = L.wait(lambda: seq.pop(0) if len(seq) > 1 else seq[0], lambda t: True, clock.now, clock.sleep,
-                      timeout, say=self.lines.append, interval=2)
+                      timeout, say=self.lines.append, interval=2, history=history, extra_hosts=extra_hosts)
         return code
 
     def test_auth_prefixed_app_is_done(self):
@@ -800,10 +808,10 @@ class LoginFollowups(unittest.TestCase):
         self.assertEqual((code, hosts), (L.NONE, ["kc.example.com"]))
 
     def test_mfa_sticky_has_a_limit(self):
-        # 2 段階認証の語がパスに残っても、欄の無い画面が 30 秒ほど続いたら抜けたとみなす
+        # 2 段階認証の語がパスに残っても、欄の無い画面が 5 分ほど続いたら抜けたとみなす（プッシュ型の承認を待つ）
         login = page("T", "https://app.example.com/login", probe(pw=1))
         verify = page("T", "https://app.example.com/account/verify")
-        seq = [[login]] + [[verify]] * 40
+        seq = [[login]] + [[verify]] * 200
         polls = []
 
         def poll():
@@ -812,8 +820,9 @@ class LoginFollowups(unittest.TestCase):
         clock = Clock()
         code, _ = L.wait(poll, lambda t: True, clock.now, clock.sleep, 600, interval=2)
         self.assertEqual(code, L.NONE)
-        # 最初の 1 回 + 粘る STICKY_POLLS 回 + 抜けたと数える 2 回目まで（2 秒ごとで約 30 秒）
-        self.assertEqual(len(polls), 1 + L.STICKY_POLLS + 1)
+        # 最初の 1 回 + 粘る STICKY_MFA_POLLS 回 + 抜けたと数える 2 回目まで（2 秒ごとで約 5 分）
+        self.assertEqual(len(polls), 1 + L.STICKY_MFA_POLLS + 1)
+        self.assertGreaterEqual(L.STICKY_MFA_POLLS * L.POLL_SECONDS, 300)
 
     def test_unrelated_site_is_left(self):
         login = page("T", "https://app.example.com/login", probe(pw=1))
@@ -827,9 +836,10 @@ class LoginFollowups(unittest.TestCase):
         mail = page("T", "https://mail.google.com/")
         self.assertEqual(self.run_([[login], [mail], [mail]])[0], L.NONE)  # 登録できるドメインの仲間
         # IdP から元のサイトへ戻る（元のサイトはログインのタブの戻る履歴か、ほかのタブにある）
-        idp = dict(page("T", "https://corp.idp.example/login", probe(pw=1)), hist=["app.example.com"])
+        idp = page("T", "https://corp.idp.example/login", probe(pw=1))
         app = page("T", "https://app.example.com/home")
-        code, hosts = self.run_([[idp], [app], [app]])
+        code, hosts = self.run_([[idp], [app], [app]], hist=["app.example.com"])
+        self.assertEqual(self.hist_calls, ["T"])  # 履歴は頼む時点で 1 回だけ読む
         self.assertEqual((code, hosts), (L.NONE, ["corp.idp.example", "app.example.com"]))
         other_tab = page("O", "https://tool.example.net/")
         idp2 = page("T", "https://corp.idp.example/login", probe(pw=1))
@@ -871,7 +881,9 @@ class WaitControl(BrowserTmp):
                 code = self.b.cmd_login_wait(argparse.Namespace(timeout=1.0), "role-a")
             self.assertEqual(code, L.BUSY)
             self.assertTrue(out.getvalue().startswith("busy:"))
-            self.assertIsNotNone(self.b.login_wait_lock("role-b"))  # ほかのプロファイルは別
+            other = self.b.login_wait_lock("role-b")  # ほかのプロファイルは別
+            self.assertIsNotNone(other)
+            other.close()
         finally:
             first.close()
         again = self.b.login_wait_lock("role-a")
@@ -886,7 +898,8 @@ class WaitControl(BrowserTmp):
             if pid == 50 and not alive["claude"]:
                 return None
             return tree.get(pid, (None, None))[1]
-        self.b.proc = type("P", (), {"argv": staticmethod(argv), "ppid": staticmethod(lambda pid: tree[pid][0])})
+        self.b.proc = type("P", (), {"argv": staticmethod(argv), "ppid": staticmethod(lambda pid: tree[pid][0]),
+                                     "start_time": staticmethod(lambda pid: "s%d" % pid)})
         real = self.b.os.getppid
         self.b.os.getppid = lambda: 100
         try:
@@ -901,14 +914,21 @@ class WaitControl(BrowserTmp):
     def test_caller_falls_back_to_parent(self):
         tree = {100: (10, ["bash"]), 10: (1, ["sh"])}
         self.b.proc = type("P", (), {"argv": staticmethod(lambda pid: tree.get(pid, (None, None))[1]),
-                                     "ppid": staticmethod(lambda pid: tree[pid][0])})
+                                     "ppid": staticmethod(lambda pid: tree[pid][0]),
+                                     "start_time": staticmethod(lambda pid: "s%d" % pid)})
         pp = [100]
         real = self.b.os.getppid
         self.b.os.getppid = lambda: pp[0]
+        clock = Clock()
+        real_sid, hup = self.b.os.getsid, signal.getsignal(signal.SIGHUP)
+        self.b.os.getsid = lambda pid: 7  # 親と同じセッション（setsid でない）
+        signal.signal(signal.SIGHUP, signal.SIG_DFL)  # nohup でない
+        self.addCleanup(lambda: (setattr(self.b.os, "getsid", real_sid), signal.signal(signal.SIGHUP, hup)))
         try:
             self.assertIsNone(self.b.claude_ancestor())
-            check = self.b.caller_alive_check()
+            check = self.b.caller_alive_check(now=clock.now)
             self.assertTrue(check())
+            clock.t = 10.0
             pp[0] = 1  # 親が替わった
             self.assertFalse(check())
         finally:
@@ -917,7 +937,8 @@ class WaitControl(BrowserTmp):
     def test_guard_rechecked_at_intervals(self):
         self.b.chrome_port = lambda key: 9222
         self.b.caller_alive_check = lambda: (lambda: True)
-        self.b.mark_waiting = lambda on, env=None: None
+        self.b.mark_waiting = lambda on, env=None, **kw: None
+        self.b.login_history = lambda port, target_id: []
         calls = []
         self.b.show_allowed = lambda env: (calls.append(1), (False, "保護する窓（view.guard）が前面にある", None))[1]
         self.b.login_pages = lambda port: [page("T", "https://app.example.com/login", probe(pw=1))]
@@ -979,6 +1000,38 @@ class StateCliTag(unittest.TestCase):
         self.b.mark_waiting(False, env=self.env)
         self.assertNotIn("manual:login", self.record()["waits"])
 
+    def test_mark_carries_expiry_and_pid(self):
+        self.put(self.SID, 1)
+        self.b.mark_waiting(True, env=self.env, until=4102444800)
+        w = self.record()["waits"]["manual:login"]
+        self.assertEqual((w["expires"], w["pid"]), (4102444800, os.getpid()))
+
+    def test_hold_of_dead_process_drops_on_prompt(self):
+        import subprocess
+        dead = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead.wait()
+        self.put(self.SID, 1)
+        r = subprocess.run([sys.executable, str(ROOT / "bin" / "claude-state"), "waiting", "--tag", "login",
+                            "--pid", str(dead.pid), "--until", "4102444800"], env=self.env, capture_output=True,
+                           text=True, timeout=20)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(self.record()["waits"]["manual:login"]["hold"])
+        r = subprocess.run([sys.executable, str(ROOT / "bin" / "claude-state"), "hook", "UserPromptSubmit"],
+                           input=json.dumps({"session_id": self.SID, "prompt": "hi"}), env=self.env,
+                           capture_output=True, text=True, timeout=20)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("manual:login", self.record()["waits"])
+
+    def test_live_hold_survives_prompt(self):
+        import subprocess
+        self.put(self.SID, 1)
+        self.b.mark_waiting(True, env=self.env, until=4102444800)
+        r = subprocess.run([sys.executable, str(ROOT / "bin" / "claude-state"), "hook", "UserPromptSubmit"],
+                           input=json.dumps({"session_id": self.SID, "prompt": "hi"}), env=self.env,
+                           capture_output=True, text=True, timeout=20)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("manual:login", self.record()["waits"])
+
     def test_no_record_is_not_created(self):
         self.b.mark_waiting(True, env=self.env)
         self.assertIsNone(self.record())
@@ -991,6 +1044,304 @@ class StateCliTag(unittest.TestCase):
         self.assertEqual(self.record()["waits"], {})
         self.assertEqual(self.record("sess-new")["waits"], {})
         self.assertIsNotNone(self.record())  # 古い記録も消さない
+
+
+class ThirdRound(unittest.TestCase):
+    """3 回目のレビュー（SSO の戻り先・粘りの上限・空のページ・間借りのドメイン・最初の確認）。"""
+
+    run_ = LoginFollowups.run_
+
+    def test_idp_login_any_destination_is_done(self):
+        # A: ふつうの SSO（アプリ → 302 → IdP → アプリ）。戻る履歴に IdP しか無くても done
+        g = page("T", "https://accounts.google.com/v3/signin/identifier", probe(user=1))
+        app = page("T", "https://app.unrelated-saas.example/dashboard")
+        code, hosts = self.run_([[g], [app], [app]], hist=["accounts.google.com"])
+        self.assertEqual((code, hosts), (L.NONE, ["accounts.google.com", "app.unrelated-saas.example"]))
+        # login_hosts に足した IdP も同じ
+        sso = page("T", "https://sso.corp.example/login", probe(pw=1))
+        code, hosts = self.run_([[sso], [app], [app]], hist=["sso.corp.example"], extra_hosts=["sso.corp.example"])
+        self.assertEqual(code, L.NONE)
+        # IdP でないログイン画面からの関係の無いサイトは、これまでどおり left
+        own = page("T", "https://shop.example.com/login", probe(pw=1))
+        self.assertEqual(self.run_([[own], [app], [app]])[0], L.LEFT)
+
+    def test_history_failure_does_not_stop_wait(self):
+        login = page("T", "https://app.example.com/login", probe(pw=1))
+        home = page("T", "https://app.example.com/")
+        clock = Clock()
+
+        def boom(tid):
+            raise RuntimeError("x")
+        seq = [[login], [home], [home]]
+        code, _ = L.wait(lambda: seq.pop(0) if len(seq) > 1 else seq[0], lambda t: True, clock.now, clock.sleep,
+                         600, interval=2, history=boom)
+        self.assertEqual(code, L.NONE)
+
+    def test_password_shown_as_text_stays_for_login_limit(self):
+        # C: パスワードの「表示」で欄が text になり、判定が外れても、ログインの語のパスなら約 30 秒は粘る
+        login = page("T", "https://app.example.com/login", probe(pw=1))
+        shown = page("T", "https://app.example.com/login", probe())  # 欄が text になり、何も数えられない
+        polls = []
+        seq = [[login]] + [[shown]] * 40
+
+        def poll():
+            polls.append(1)
+            return seq.pop(0)
+        clock = Clock()
+        code, _ = L.wait(poll, lambda t: True, clock.now, clock.sleep, 600, interval=2)
+        self.assertEqual(code, L.NONE)
+        self.assertEqual(len(polls), 1 + L.STICKY_LOGIN_POLLS + 1)
+        self.assertGreaterEqual(L.STICKY_LOGIN_POLLS * L.POLL_SECONDS, 30)
+
+    def test_still_logging_in_kinds(self):
+        r = {"host": "a.example"}
+        self.assertEqual(L.still_logging_in(r, "https://a.example/auth/x", ["a.example"]), "login")
+        self.assertEqual(L.still_logging_in(r, "https://a.example/mfa", ["a.example"]), "mfa")
+        self.assertIsNone(L.still_logging_in(r, "https://a.example/home", ["a.example"]))
+        self.assertIsNone(L.still_logging_in(r, "https://a.example/login", ["b.example"]))
+
+    def test_blank_or_error_page_is_left(self):
+        # E: about:blank・新しいタブ・chrome-error へ移ったら、台帳に書かず left
+        login = page("T", "https://app.example.com/login", probe(pw=1))
+        for url in ("about:blank", "chrome://newtab/", "chrome-error://chromewebdata/"):
+            blank = page("T", url)
+            code, hosts = self.run_([[login], [blank], [blank]])
+            self.assertEqual((code, hosts), (L.LEFT, []), url)
+            self.assertIn("空のページ", self.lines[-1])
+
+    def test_ip_and_shared_hosting_are_not_kin(self):
+        # F: IP は丸めない・間借りのドメインの下は別の人のサイト
+        self.assertEqual(L.site_of("192.168.1.10"), "192.168.1.10")
+        self.assertEqual(L.site_of("[::1]"), "::1")
+        self.assertEqual(L.site_of("alice.github.io"), "alice.github.io")
+        self.assertEqual(L.site_of("x.y.amazonaws.com"), "x.y.amazonaws.com")
+        self.assertFalse(L.related("bob.github.io", ["alice.github.io"], []))
+        self.assertFalse(L.related("10.0.0.6", ["10.0.0.5"], []))
+        self.assertTrue(L.related("10.0.0.5", ["10.0.0.5"], []))
+        self.assertTrue(L.related("www.example.com", ["login.example.com"], []))
+        login = page("T", "https://alice.github.io/login", probe(pw=1))
+        other = page("T", "https://bob.github.io/")
+        self.assertEqual(self.run_([[login], [other], [other]])[0], L.LEFT)
+
+    def test_first_poll_unreadable_retries_then_fails(self):
+        # H: 最初の確認が「動いているが読めない」なら、gone（5）でなく、やり直してから失敗（1）
+        clock = Clock()
+        lines = []
+        polls = []
+
+        def poll():
+            polls.append(1)
+            return L.SKIP
+        code, _ = L.wait(poll, lambda t: True, clock.now, clock.sleep, 600, say=lines.append, interval=2)
+        self.assertEqual(code, L.ERROR)
+        self.assertEqual(len(polls), L.FIRST_POLL_TRIES)
+        self.assertTrue(lines[-1].startswith("error: "))
+        # 途中で読めれば、ふつうに続く
+        login = page("T", "https://app.example.com/login", probe(pw=1))
+        home = page("T", "https://app.example.com/")
+        seq = [L.SKIP, [login], [home], [home]]
+        code, _ = L.wait(lambda: seq.pop(0) if len(seq) > 1 else seq[0], lambda t: True, clock.now, clock.sleep,
+                         600, interval=2)
+        self.assertEqual(code, L.NONE)
+
+
+class ProbeScriptThird(unittest.TestCase):
+    SRC = (ROOT / "lib" / "cdp.mjs").read_text()
+
+    def test_history_only_in_history_command(self):
+        # F: 戻る履歴は history の命令だけが読む（login-probe は毎回の確認で全部のタブに呼ばない）
+        probe_part = self.SRC.split('cmd === "login-probe"', 1)[1].split("} else if (cmd ===", 1)[0]
+        self.assertNotIn("getNavigationHistory", probe_part)
+        hist_part = self.SRC.split('cmd === "history"', 1)[1].split("} else if (cmd ===", 1)[0]
+        self.assertIn("getNavigationHistory", hist_part)
+        self.assertIn("userTypedURL", hist_part)  # A: 入力した URL のホストも拾う
+        self.assertIn("hostname", hist_part)
+
+    @unittest.skipUnless(shutil.which("node"), "node が無い")
+    def test_text_password_fields_counted(self):
+        # C: type=text でも、名前・id に password・autocomplete が current-password ならパスワード欄（値は読まない）
+        js = r"""
+const src = require("fs").readFileSync(process.argv[1], "utf8");
+const body = src.split("const LOGIN_PROBE = `", 2)[1].split("`;", 1)[0];
+const expr = eval("`" + body + "`");
+function inp(a) { return { disabled: false, getAttribute: (k) => (k in a ? a[k] : null),
+  getBoundingClientRect: () => ({ width: 100, height: 20 }), get value() { throw new Error("value"); } }; }
+global.getComputedStyle = () => ({ visibility: "visible", display: "block", opacity: "1" });
+const out = [];
+for (const set of [[{ type: "text", name: "password" }], [{ type: "text", autocomplete: "current-password" }],
+                   [{ type: "text", id: "user_passwd" }], [{ type: "text", name: "q" }]]) {
+  global.document = { visibilityState: "visible", querySelectorAll: () => set.map(inp) };
+  out.push(eval(expr).pw);
+}
+console.log(JSON.stringify(out));
+"""
+        import subprocess
+        r = subprocess.run(["node", "-e", js, str(ROOT / "lib" / "cdp.mjs")], capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout), [1, 1, 1, 0])
+
+
+class HoldExpiry(unittest.TestCase):
+    """B: tag login の印の期限と、付けたプロセス。"""
+
+    def rec(self, **w):
+        return {"state": "waiting", "main": False, "waits": {"manual:login": dict({"kind": "manual", "hold": True}, **w)}}
+
+    def test_stale_holds(self):
+        from state import stale_holds
+        alive = lambda pid, start: pid == 10 and start == "s"
+        self.assertEqual(stale_holds(self.rec(expires=100, pid=10, pstart="s"), 50, alive), [])
+        self.assertEqual(stale_holds(self.rec(expires=100, pid=10, pstart="s"), 101, alive), ["manual:login"])
+        self.assertEqual(stale_holds(self.rec(expires=100, pid=11, pstart="s"), 50, alive), ["manual:login"])
+        self.assertEqual(stale_holds(self.rec(expires=100, pid=10, pstart="other"), 50, alive), ["manual:login"])
+        self.assertEqual(stale_holds(self.rec(), 50, alive), ["manual:login"])  # 期限の無い古い印
+        self.assertEqual(stale_holds(self.rec(expires=100), 50, alive), [])  # pid が無ければ期限だけで見る
+        self.assertEqual(stale_holds({"waits": {"manual": {"kind": "manual"}}}, 50, alive), [])  # 印でない待ち
+        self.assertEqual(stale_holds(None, 50, alive), [])
+
+    def test_mark_records_expiry_and_pid(self):
+        rec = transition({"state": "working", "main": True}, "manual-waiting",
+                         {"tag": "login", "expires": 500, "pid": 42, "pstart": "x"}, 1)
+        w = rec["waits"]["manual:login"]
+        self.assertEqual((w["hold"], w["expires"], w["pid"], w["pstart"]), (True, 500, 42, "x"))
+        rec = transition({"state": "working", "main": True}, "manual-waiting", {"tag": "login"}, 1)
+        self.assertGreater(rec["waits"]["manual:login"]["expires"], 1)  # 渡されなくても期限は付く
+
+    def test_stale_hold_drops_like_manual_wait(self):
+        rec = transition({"state": "working", "main": True}, "manual-waiting", {"tag": "login", "expires": 10}, 1)
+        rec = transition(rec, "Stop", {}, 2)
+        # 生きている印は人の入力でも残る
+        kept = transition(rec, "UserPromptSubmit", {"prompt": "hi"}, 3)
+        self.assertIn("manual:login", kept["waits"])
+        # 期限切れの印は、ふつうの手の待ちと同じ規則で外れる
+        gone = transition(rec, "UserPromptSubmit", {"prompt": "hi", "_stale_holds": ["manual:login"]}, 30)
+        self.assertNotIn("manual:login", gone["waits"])
+
+    def test_permission_wait_unchanged(self):
+        rec = transition({"state": "working", "main": True}, "Notification", {"notification_type": "permission_prompt"}, 1)
+        rec2 = transition(rec, "UserPromptSubmit", {"prompt": "hi", "_stale_holds": ["manual:login"]}, 2)
+        self.assertEqual(rec2, transition(rec, "UserPromptSubmit", {"prompt": "hi"}, 2))
+
+
+class MarkWaitingRetry(unittest.TestCase):
+    def setUp(self):
+        self.b = load_browser()
+        self.calls = []
+
+    def fake(self, outs):
+        outs = list(outs)
+
+        def run(argv, **kw):
+            self.calls.append(argv)
+            return types.SimpleNamespace(returncode=0, stdout=outs.pop(0) if outs else "ok\n")
+        self.b.subprocess = types.SimpleNamespace(run=run, DEVNULL=None, SubprocessError=Exception)
+
+    def test_busy_retried_once(self):
+        self.fake(["busy\n", "ok\n"])
+        self.b.mark_waiting(True, env={}, until=1000, retry_sleep=0)
+        self.assertEqual(len(self.calls), 2)
+        self.assertIn("--until", self.calls[0])
+        self.assertEqual(self.calls[0][self.calls[0].index("--pid") + 1], str(os.getpid()))
+
+    def test_busy_twice_gives_up(self):
+        self.fake(["busy\n", "busy\n", "busy\n"])
+        self.b.mark_waiting(False, env={}, retry_sleep=0)
+        self.assertEqual(len(self.calls), 2)
+        self.assertIn("--clear", self.calls[0])
+        self.assertNotIn("--pid", self.calls[0])
+
+    def test_not_busy_once(self):
+        self.fake(["updated\n"])
+        self.b.mark_waiting(True, env={}, retry_sleep=0)
+        self.assertEqual(len(self.calls), 1)
+
+
+class AskOrder(Cli):
+    def test_abort_during_bring_to_front_still_cleans_up(self):
+        # B: 頼んだ印（asked）は、窓を出す・印を付けるより前に立つ。その間に止められても後片付けが走る
+        restored = []
+
+        def bring(key, st, target, coop):
+            raise self.b.Aborted()
+        self.b.bring_to_front = bring
+        self.b.restore_place = lambda *a: restored.append(a)
+        self.pages([page("T", "https://app.example.com/login", probe(pw=1))])
+        code, out = self.wait()
+        self.assertEqual(code, L.ABORTED)
+        self.assertEqual(self.marks, [False])
+        self.assertEqual(len(restored), 1)
+
+
+class CallerThird(BrowserTmp):
+    """G: 祖先の claude は pid と起動時刻の組・直接の親の終わり・切り離しての起動。"""
+
+    def setUp(self):
+        super().setUp()
+        self.real_getppid = self.b.os.getppid
+        self.real_getsid = self.b.os.getsid
+        self.saved_hup = signal.getsignal(signal.SIGHUP)
+        signal.signal(signal.SIGHUP, signal.SIG_DFL)
+        self.pp = [100]
+        self.b.os.getppid = lambda: self.pp[0]
+        self.b.os.getsid = lambda pid: 7
+        self.starts = {50: "s50", 100: "s100"}
+        self.tree = {100: (50, ["bash", "-c", "x"]), 50: (10, ["node", "/opt/claude-code/cli.js"]), 10: (1, ["kitty"]),
+                     1: (0, ["/usr/lib/systemd/systemd"]), 900: (1, ["/usr/lib/systemd/systemd", "--user"])}
+        t, st = self.tree, self.starts
+        self.b.proc = type("P", (), {"argv": staticmethod(lambda pid: t.get(pid, (None, None))[1]),
+                                     "ppid": staticmethod(lambda pid: t[pid][0]),
+                                     "start_time": staticmethod(lambda pid: st.get(pid))})
+        self.clock = Clock()
+
+    def tearDown(self):
+        self.b.os.getppid = self.real_getppid
+        self.b.os.getsid = self.real_getsid
+        signal.signal(signal.SIGHUP, self.saved_hup)
+        super().tearDown()
+
+    def test_ancestor_pid_reuse(self):
+        check = self.b.caller_alive_check(now=self.clock.now)
+        self.assertTrue(check())
+        self.starts[50] = "other"  # 同じ pid の別の claude
+        self.assertFalse(check())
+
+    def test_parent_shell_killed(self):
+        check = self.b.caller_alive_check(now=self.clock.now)
+        self.clock.t = 60
+        self.pp[0] = 900  # 背景のシェルだけが止められた（claude は生きている）
+        self.assertFalse(check())
+
+    def test_subshell_exit_within_grace(self):
+        # ( … & ): 起動の直後に殻が抜けて親が替わる。止めない（以後は祖先の claude だけで見る）
+        check = self.b.caller_alive_check(now=self.clock.now)
+        self.clock.t = 0.1
+        self.pp[0] = 900
+        self.assertTrue(check())
+        self.clock.t = 60
+        self.assertTrue(check())
+        del self.tree[50]  # claude が終わった
+        self.assertFalse(check())
+
+    def test_nohup_and_setsid_do_not_watch_parent(self):
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)  # nohup
+        check = self.b.caller_alive_check(now=self.clock.now)
+        self.clock.t = 60
+        self.pp[0] = 900
+        self.assertTrue(check())
+        signal.signal(signal.SIGHUP, signal.SIG_DFL)
+        self.pp[0] = 100
+        self.b.os.getsid = lambda pid: 7 if pid == 100 else 8  # setsid: 親と別のセッション
+        check = self.b.caller_alive_check(now=self.clock.now)
+        self.pp[0] = 900
+        self.assertTrue(check())
+
+    def test_parent_already_init_means_timeout_only(self):
+        for parent in (1, 900):
+            self.pp[0] = parent
+            check = self.b.caller_alive_check(now=self.clock.now)
+            del_claude = self.tree.pop(50)
+            self.assertTrue(check())
+            self.tree[50] = del_claude
 
 
 if __name__ == "__main__":
