@@ -40,6 +40,7 @@ claude-kitty のツールは、1 つの設定ファイルの節（`view`・`kitt
 | `enabled` | `true` | `false` でブラウザの機能を止める（ブラウザの使い方を自分で決めているとき）。`claude-browser` は `close` のほか（`open`・`move`・`shot`・`url`・`status`・`list`・`profiles`・`note`）を何もしないで、stderr に「browser.enabled が false なのでオフ」と 1 行出し、**終了コード 3** で終わる（`--help`・`--version` は今まで通り）。`close` だけは、前に開いた claude-browser の Chrome を片づけられるよう動く（Chrome を探し、動いていれば CDP で閉じる・応答しなければそのプロファイルのプロセスに SIGTERM。新しく起動はしない）。`claude-show` は HTML・画像・URL（ほかの種類のファイルも、kitty の外と同じく）を OS の既定のアプリ（`xdg-open`、macOS は `open`）で開き、結果の JSON の `shown` がそのコマンド、`via` が `"browser.enabled: false"` になる。`claude-kitty doctor` は Chrome を探さず「browser: オフ（browser.enabled: false）」と出す（node も調べない）。`true` / `false` 以外は設定の誤り（`claude-kitty doctor` の「設定: browser」が NG。claude-browser の `open`・`move` は止まり、ほかは今まで通り知らせて既定で続ける） |
 | `command` | `null`（自動で探す） | Chrome（Chromium）の起動のコマンド。文字列のリストで、引数も足せる（`["google-chrome", "--ozone-platform=wayland"]`、`["flatpak", "run", "com.google.Chrome"]` など）。プロファイル・CDP のポート・`--class` などの引数は claude-browser が後ろに足す |
 | `profile_root` | `null`（下の置き場） | プロファイルと台帳（`ledger.json`）を置くフォルダ。`~` を使える |
+| `login_hosts` | `[]` | `claude-browser login` がログイン画面とみなすホストを足す（手元の SSO・IdP。`"sso.example.com"` と書けば、その下のホストも当たる。`*.` は付けても付けなくてもよい）。よく知られた IdP のホストは既定で入っている。ログインのあとに使うページが同じホストにあるものは書かない（ログイン済みの画面もログイン画面と数えてしまう）。ホスト名の文字列のリストか `null`（`/` を含むものは誤り。誤りのときは `claude-browser login` が stderr に知らせて、足したホストなしで続ける。`open`・`move` は止めない）。[docs/browser-login.md](browser-login.md) |
 
 `command` が `null` のときに探す順（最初に見つかったもの）:
 

@@ -9,6 +9,8 @@
   claude-browser status | list
   claude-browser profiles         プロファイル台帳（用途・最終利用・ログイン済みのメモ）
   claude-browser note TEXT        台帳にメモを残す（例: "github: passkey でログイン済み"）
+  claude-browser login check [--json]        タブがログイン画面かを 1 行で出す（ある: 終了コード 4）
+  claude-browser login wait [--timeout 分]   ログイン画面なら人の前に出して頼み、抜けるまで待つ（docs/browser-login.md）
   共通: --key NAME でプロファイル名を明示する
 
 mode self（既定）: 自分だけで確認する。自分のペイン全体（他のペインの邪魔をしない）。
@@ -38,7 +40,7 @@ HERE = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(HERE / "lib"))
 import proc  # noqa: E402
 from browser import SEARCHED, find_browser  # noqa: E402
-from config import config_path, kitten_path, load_browser_config, load_view_config  # noqa: E402
+from config import config_path, kitten_path, load_browser_config, load_login_hosts, load_view_config  # noqa: E402
 from core import (choose_key, kitty_pid_from_socket, ledger_touch,  # noqa: E402
                   parse_journal, profile_processes, resolve_pane, resolve_place_opts)
 from geometry import (fit_correction, others_area_fraction, right_area_fraction,  # noqa: E402
@@ -179,7 +181,18 @@ def update_ledger(key, **kw):
             fcntl.flock(lock, fcntl.LOCK_EX)
             try:
                 cur = json.loads(LEDGER.read_text())
-            except (OSError, ValueError):
+            except FileNotFoundError:
+                cur = {}
+            except ValueError:
+                cur = None  # 中身が JSON でない（壊れた）
+            if not isinstance(cur, dict):
+                # 壊れた台帳は黙って上書きしない（ほかのプロファイルの行や人のメモが入っている）。写しを残して作り直す
+                keep = PROFILE_ROOT / f"ledger.broken-{time.strftime('%Y%m%d%H%M%S')}.json"
+                try:
+                    os.replace(LEDGER, keep)
+                    print(f"claude-browser: 台帳が読めないので作り直す（前の中身: {keep}）", file=sys.stderr)
+                except OSError:
+                    pass
                 cur = {}
             new = ledger_touch(cur, key, time.strftime("%Y-%m-%d %H:%M"),
                                session=os.environ.get("CLAUDE_CODE_SESSION_ID"), **kw)
@@ -611,6 +624,239 @@ def cmd_list():
                           "mode": st.get("mode"), "area": st.get("area"), "over": st.get("over")}))
 
 
+# ---------- login（ログイン画面を人の前に出して、抜けるまで待つ。判定と待ちの手順は lib/login.py）----------
+import login as L  # noqa: E402
+
+_SHOW = None
+
+
+class Aborted(Exception):
+    """待っている途中で止められた（SIGTERM・SIGHUP・SIGINT）。"""
+
+
+def login_pages(port):
+    """タブの一覧 [{"id", "url", "probe"}]（最近使った順）。Chrome に届かなければ None。"""
+    try:
+        r = node(port, "login-probe", check=False)
+    except OSError as e:
+        die(f"node を動かせない（{e}）。CDP に Node 22 以降が要る")
+    if r.returncode:
+        return None
+    try:
+        pages = json.loads(r.stdout)
+    except ValueError:
+        return None
+    return [p for p in pages if isinstance(p, dict)] if isinstance(pages, list) else None
+
+
+def chrome_port(key):
+    """このプロファイルの Chrome の CDP のポート。動いていない・応答しなければ None。"""
+    pids, port = running(PROFILE_ROOT / key)
+    return port if pids and port and http_ok(port) else None
+
+
+def login_extra_hosts():
+    try:
+        return load_login_hosts(os.environ)
+    except ValueError as e:
+        warn(f"{e}（足したホストを使わずに続ける）")
+        return []
+
+
+def show_rules():
+    """claude-show の「出してよいか」の判定（テストプレイ中・共同作業・保護する窓）を、claude-show から借りる
+    （同じ柵を 2 か所に書かないため）。"""
+    global _SHOW
+    if _SHOW is None:
+        import importlib.machinery
+        import importlib.util
+        loader = importlib.machinery.SourceFileLoader("claude_show_rules", str(HERE / "bin" / "claude-show"))
+        mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("claude_show_rules", loader))
+        loader.exec_module(mod)
+        _SHOW = mod
+    return _SHOW
+
+
+def show_allowed(env):
+    """(出してよいか, 出さない理由, 共同作業のガード名)。claude-show の HTML と同じ柵: 人がテストプレイ中・共同作業で
+    ゲームの窓が前面・保護する窓（view.guard）が前面なら出さない。"""
+    s = show_rules()
+    playing, why, _note, coop = s.playtesting(env)
+    if playing:
+        return False, f"人がテストプレイ中（{why}）", None
+    if coop and s.game_in_front(env, coop):
+        return False, "ゲームの窓が前面にある", coop
+    guarded, gwhy = s.is_guarded(env)
+    if guarded:
+        return False, gwhy, coop
+    return True, None, coop
+
+
+def kwin_active_window():
+    """KWin でいま入力先の窓の id（読めなければ None）。"""
+    out = kwin("""
+const a = workspace.activeWindow;
+@@OUT@@JSON.stringify(a ? String(a.internalId) : null));
+@@OUT@@"END");""")
+    return json.loads(out[0]) if out else None
+
+
+def kwin_restore_active(wid, cls):
+    """入力先が、このプロファイルの Chrome（窓のクラス cls）に移っていたときだけ wid に戻す（タブを前に出すと Chrome が
+    窓を前に出そうとするため。人が自分でほかの窓へ移した入力先は巻き戻さない）。"""
+    kwin(f"""
+const w = workspace.windowList().find(w => String(w.internalId) === {json.dumps(wid)});
+const a = workspace.activeWindow;
+if (w && a && a !== w && a.resourceClass === {json.dumps(cls)}) workspace.activeWindow = w;
+@@OUT@@"END");""")
+
+
+def mark_waiting(on, env=None):
+    """自分のペインを待受中にする・戻す（claude-state waiting --tag login。音・通知は鳴らさない）。失敗しても止めない。"""
+    argv = [sys.executable, str(HERE / "bin" / "claude-state"), "waiting", "--tag", "login"] + ([] if on else ["--clear"])
+    try:
+        subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=15,
+                       env=dict(os.environ if env is None else env))
+    except (OSError, subprocess.SubprocessError) as e:
+        warn(f"ペインの待受中の印を{'付け' if on else '外せ'}なかった（{e}）")
+
+
+def bring_to_front(key, st, target, coop):
+    """ログイン画面のタブを、その窓の前面のタブにし、窓を人に見せる場所（--mode show --area others --focus none）に置く。
+    入力先は動かさない（KWin: タブを前に出したあと、入力先が動いていれば元の窓に戻す）。"""
+    before = None
+    if not target.get("front"):
+        if not is_mac():
+            try:
+                before = kwin_active_window()
+            except SystemExit:
+                before = None
+        else:
+            warn("macOS: タブを前に出すと、入力先が Chrome に移ることがある")
+        node(st["port"], "activate", str(target["id"]), check=False)
+        if before:
+            time.sleep(ACTIVATE_SETTLE)  # Chrome が窓を前に出す要求を処理し終えるのを待ってから、すぐ戻す
+            try:
+                kwin_restore_active(before, st.get("class") or f"claude-browser-{key}")
+            except SystemExit:
+                pass
+    if own_window_id() is not None:
+        args = argparse.Namespace(mode="show", area="others", focus="none", ratio=None, over=None, no_above=bool(coop))
+        try:
+            placement(st, *prepare(args, st, move=True))
+            save_state(key, st)
+        except SystemExit:
+            warn("窓を人に見せる場所に置けなかった（理由は上の行）。タブは前に出した")
+
+
+PLACE_STATE = ("mode", "area", "over", "ratio")
+ACTIVATE_SETTLE = 0.3
+
+
+def restore_place(key, st, prev):
+    """頼む前の置き方（prev の mode・area・over・ratio）に戻す（ログインのあと、ほかのペインの上に Chrome を
+    最前面で残さないため）。前に置いたことが無ければ（prev の mode が無い）そのまま。入力先は動かさない。"""
+    if not prev.get("mode") or own_window_id() is None:
+        return
+    args = argparse.Namespace(mode=prev["mode"], area=prev.get("area"), focus="none", ratio=prev.get("ratio"),
+                              over=prev.get("over") or "self", no_above=False)
+    try:
+        placement(st, *prepare(args, st, move=True))
+        save_state(key, st)
+    except SystemExit:
+        warn("窓を頼む前の置き方に戻せなかった（理由は上の行）")
+
+
+def cmd_login_check(args, key):
+    port = chrome_port(key)
+    pages = login_pages(port) if port else None
+    if port and pages is None:
+        die("Chrome は動いているが、CDP でタブを読めない（もう一度呼ぶ。続くなら claude-browser close で止めて open し直す）")
+    if pages is None:
+        if args.json:
+            print(json.dumps({"key": key, "running": False}))
+        else:
+            print("login: このプロファイルの Chrome が動いていない（open で起動する）")
+        return L.NOT_RUNNING
+    results = L.scan(pages, login_extra_hosts())
+    hit = L.first_login(results)
+    if args.json:
+        print(json.dumps({"key": key, "running": True, "tabs": len(results), "login": hit,
+                          "results": results}, ensure_ascii=False))
+    else:
+        print(L.check_line(results))
+    return L.FOUND if hit else L.NONE
+
+
+def cmd_login_wait(args, key, now=time.monotonic, sleep=time.sleep):
+    import math
+    if not (math.isfinite(args.timeout) and args.timeout > 0):
+        die("--timeout は 0 より大きい有限の分の数")
+    port = chrome_port(key)
+    if port is None:
+        print("gone: このプロファイルの Chrome が動いていない（open で起動する）", flush=True)
+        return L.NOT_RUNNING
+    st = load_state(key) or {"class": f"claude-browser-{key}", "profile": str(PROFILE_ROOT / key)}
+    st["port"] = port
+    prev = {k: st.get(k) for k in PLACE_STATE}
+    asked, held = [], []
+
+    def show(target):
+        ok, why, coop = show_allowed(os.environ)
+        if not ok:
+            if why not in held:  # 同じ理由は 1 回だけ知らせる。呼んだ AI が人に伝えられるよう stdout に出す
+                held.append(why)
+                print(f"held: {target['host']} のログイン画面がある。{why}ので、まだ窓を出さない（出せるようになったら"
+                      "出して ask を出す。ログイン画面を抜ければそのまま終わる）", flush=True)
+            return False
+        bring_to_front(key, st, target, coop)
+        mark_waiting(True)
+        asked.append(target["host"])
+        print(f"ask: {target['host']} にログインしてください", flush=True)
+        return True
+
+    ppid = os.getppid()
+
+    def parent_alive():
+        # 呼んだシェル（Claude Code の背景のコマンドなど）が終わると、親が付け替わる
+        return ppid <= 1 or os.getppid() == ppid
+
+    def on_signal(signum, frame):
+        raise Aborted()
+
+    def poll():
+        pages = login_pages(port)
+        if pages is None and chrome_port(key) == port:
+            return L.SKIP  # Chrome は動いている: この回だけ読めなかった（Chrome が消えたとは数えない）
+        return pages
+
+    sigs = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
+    saved = {sig: signal.getsignal(sig) for sig in sigs}
+    for sig in sigs:
+        signal.signal(sig, on_signal)
+    try:
+        code, hosts = L.wait(poll, show, now, sleep, args.timeout * 60,
+                             parent_alive=parent_alive, extra_hosts=login_extra_hosts(),
+                             say=lambda line: print(line, flush=True))
+    except Aborted:
+        print("aborted: 止められたので待つのをやめた", flush=True)
+        code, hosts = L.ABORTED, []
+    finally:
+        # 後片付けの間に止められても途中で切れないよう、シグナルの手当てを先に戻す（後片付けは数秒で終わる）
+        for sig in sigs:
+            signal.signal(sig, signal.SIG_IGN)
+        try:
+            if asked:
+                mark_waiting(False)
+                restore_place(key, st, prev)
+        finally:
+            for sig, h in saved.items():
+                signal.signal(sig, h)
+    if code == L.NONE and hosts:
+        update_ledger(key, logins=hosts)
+    return code
+
+
 def main(argv=None):
     if (sys.argv[1:] if argv is None else argv) == ["--version"]:  # 版の表示だけは設定や kitty を読まずに返す
         from version import handle_version
@@ -642,6 +888,14 @@ def main(argv=None):
     sub.add_parser("profiles")
     p = sub.add_parser("note"); p.add_argument("text")
     p = sub.add_parser("shot"); p.add_argument("file")
+    p = sub.add_parser("login", help="ログイン画面の判定と、人がログインするまでの待ち（docs/browser-login.md）")
+    lsub = p.add_subparsers(dest="login_cmd", required=True)
+    q = lsub.add_parser("check", help="タブがログイン画面かを 1 行で出す（なし 0・あり 4・Chrome が動いていない 5）")
+    q.add_argument("--json", action="store_true")
+    q = lsub.add_parser("wait", help="ログイン画面なら人の前に出して頼み、抜けるまで待つ（抜けた 0・動いていない 5・"
+                                     "時間切れ 6・タブが閉じられた 7・止められた 8）")
+    q.add_argument("--timeout", type=float, default=L.DEFAULT_TIMEOUT_MIN,
+                   help=f"待つ上限（分、既定 {L.DEFAULT_TIMEOUT_MIN}）")
     args = ap.parse_args(argv)
     # オフでも close だけは通す: 前に開いた Chrome（claude-browser のプロファイルのものだけ）を、オンに戻さずに
     # 片づけられるように。新しく起動することはない
@@ -678,6 +932,8 @@ def main(argv=None):
         print(f"noted: {key}")
     elif args.cmd == "url":
         print(node(need_running(key)["port"], "url").stdout.strip())
+    elif args.cmd == "login":
+        return cmd_login_check(args, key) if args.login_cmd == "check" else cmd_login_wait(args, key)
     elif args.cmd == "status":
         pids, port = running(PROFILE_ROOT / key)
         print(json.dumps({"key": key, "running": bool(pids), "port": port, "browser": CHROME,
@@ -685,4 +941,4 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

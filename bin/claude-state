@@ -3,6 +3,8 @@
 
   claude-state hook EVENT        Claude Code の hook から呼ぶ（stdin に hook の JSON）。決して失敗しない
   claude-state waiting           「ふつうの文で問いを残した」と手で付ける（人が打てば working に戻り、次のターンで呼び直さなければその終わりで消える）
+  claude-state waiting --tag T [--clear]   名前つきの手の待ちを付ける・外す（claude-browser login wait が tag login で使う。
+                                 外れ方は手の待ちと同じ。--clear は同じ tag のものだけ外す。tag を省いた --clear は手の待ちを外す）
   claude-state get [SESSION_ID]  状態を 1 語で出す（記録が無ければ空）
   claude-state paint SESSION_ID TEXT   TEXT を状態の色で出す（ステータス行用）
   claude-state list [--json] [--all]   統括用。1 行 1 セッションで role・状態・続いている時間
@@ -117,7 +119,7 @@ def apply(event, payload, env, now=None):
     wid, sock = p
     d = state_dir(env)
     sid = payload.get("session_id")
-    if not sid and event == "manual-waiting":
+    if not sid and event in ("manual-waiting", "manual-clear"):
         sid = env.get("CLAUDE_CODE_SESSION_ID") or session_for_window(d, wid, sock)
     if not valid_session_id(sid):
         return "no session id"
@@ -545,7 +547,9 @@ def main(argv=None):
     ap = argparse.ArgumentParser(prog="claude-state")
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("hook"); p.add_argument("event")
-    sub.add_parser("waiting")
+    p = sub.add_parser("waiting")
+    p.add_argument("--tag", help="名前つきの手の待ち（英小文字・数字・- _）。外すときに、ほかの手の待ちを外さない")
+    p.add_argument("--clear", action="store_true", help="付けた手の待ち（--tag ならその tag のもの）を外す")
     p = sub.add_parser("get"); p.add_argument("session", nargs="?")
     p = sub.add_parser("paint"); p.add_argument("session"); p.add_argument("text")
     p = sub.add_parser("list"); p.add_argument("--json", action="store_true")
@@ -563,7 +567,14 @@ def main(argv=None):
     if args.cmd == "hook":
         return cmd_hook(args.event, env)
     if args.cmd == "waiting":
-        r = apply("manual-waiting", {}, env)
+        from state import manual_key
+        try:
+            manual_key(args.tag)
+        except ValueError as e:
+            print(f"claude-state: {e}", file=sys.stderr)
+            return 1
+        payload = {"tag": args.tag} if args.tag else {}
+        r = apply("manual-clear" if args.clear else "manual-waiting", payload, env)
         print(r)
         return 0
     if args.cmd == "get":

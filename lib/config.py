@@ -262,8 +262,35 @@ def load_browser_config(env, path=None):
     r = b.get("profile_root")
     if r is not None and not (isinstance(r, str) and r):
         raise ValueError(f"{path} の browser.profile_root はフォルダのパスの文字列か null: {r!r}")
+    # login_hosts（load_login_hosts）はここでは見ない: 使う Chrome・プロファイルに関わらないので、書き間違いで
+    # open・move（と claude-show）を止めない。claude-browser login が知らせて、足したホストなしで続ける
     out.update(enabled=e, command=list(c) if c else None, profile_root=r)
     return out
+
+
+def _login_hosts(b, path):
+    h = b.get("login_hosts")
+    if h is None:
+        return []
+    if not (isinstance(h, list) and all(isinstance(x, str) and x.strip() and "/" not in x for x in h)):
+        raise ValueError(f"{path} の browser.login_hosts はホスト名の文字列のリスト（[\"sso.example.com\"] など）か null: {h!r}")
+    return [x.strip() for x in h]
+
+
+def load_login_hosts(env, path=None):
+    """設定の browser.login_hosts（claude-browser login が IdP のホストとして足すもの。lib/login.py）。既定は []。
+    設定ファイルが無ければ []、壊れている・形が違えば ValueError。"""
+    path = Path(path) if path else config_path(env)
+    try:
+        data = json.loads(path.read_text())
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError) as e:
+        raise ValueError(f"設定ファイルを読めない: {path}: {e}")
+    b = data.get("browser", {}) if isinstance(data, dict) else {}
+    if not isinstance(b, dict):
+        raise ValueError(f"{path} の browser がオブジェクトでない")
+    return _login_hosts(b, path)
 
 
 DEFAULT_KITTY = {"desktop": None, "maximize": False}

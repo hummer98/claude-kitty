@@ -26,7 +26,8 @@
   "browser": {
     "enabled": true,
     "command": null,
-    "profile_root": null
+    "profile_root": null,
+    "login_hosts": []
   },
   "lang": {
     "enabled": true,

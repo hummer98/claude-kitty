@@ -62,6 +62,18 @@ def valid_session_id(sid):
     return isinstance(sid, str) and bool(re.fullmatch(r"[A-Za-z0-9_-]{1,128}", sid))
 
 
+MANUAL_TAG = re.compile(r"[a-z0-9_-]{1,32}")
+
+
+def manual_key(tag):
+    """手の待ちの鍵: tag が無ければ "manual"、あれば "manual:<tag>"（tag は英小文字・数字・- _ の 32 文字まで）。"""
+    if tag is None or tag == "":
+        return "manual"
+    if not isinstance(tag, str) or not MANUAL_TAG.fullmatch(tag):
+        raise ValueError(f"待ちの tag は英小文字・数字・- _ の 32 文字まで: {tag!r}")
+    return f"manual:{tag}"
+
+
 def _agent(payload):
     a = payload.get("agent_id")
     return a if isinstance(a, str) and a else None
@@ -336,8 +348,10 @@ def transition(prev, event, payload, now):
     elif event == "PreToolUse":
         busy()
         # armed は PR #1 の版が書いた印（前の版の記録を読んだときのため。今の版は書かない）
-        if a is None and ((waits.get("manual") or {}).get("older") or (waits.get("manual") or {}).get("armed")):
-            del waits["manual"]  # 手の待ちを付けたターンの後で、本体が動き始めた
+        # 手の待ちを付けたターンの後で、本体が動き始めた（名前つきの手の待ち manual:<tag> も同じ）
+        if a is None:
+            drop(lambda k, w: w.get("agent") is None and w.get("kind") == "manual"
+                 and (w.get("older") or w.get("armed")))
         key = _perm_key(a, payload)
         # 許可を待っていたエージェントが別のツールを呼び始めた = その許可は片付いた（断られたなど）
         drop(lambda k, w: w.get("agent") == a and w.get("kind") in ("permission", "notify") and k != key
@@ -377,7 +391,7 @@ def transition(prev, event, payload, now):
         elif nt is None or nt == "permission_prompt":
             # matcher で絞って登録するので、種類が書かれていない通知は許可の待ちと見なす。
             # PermissionRequest で既に数えている（約 6 秒前に来る）か、より強い理由があれば足さない
-            if any(w.get("kind") in ("permission", "ask") or k == "manual" for k, w in waits.items()):
+            if any(w.get("kind") in ("permission", "ask", "manual") for k, w in waits.items()):
                 return None
             waits[f"permnote:{a or 'main'}"] = {"kind": "permission", "agent": a, "at": now}
         elif nt in WAIT_NOTIFICATIONS:
@@ -385,7 +399,12 @@ def transition(prev, event, payload, now):
         else:
             return None
     elif event == "manual-waiting":
-        waits["manual"] = {"kind": "manual", "agent": None, "at": now}
+        # tag つき（claude-state waiting --tag login など）は別の鍵に持つ: 外すとき（manual-clear）に、担当が
+        # 自分で付けた手の待ちまで外さないため。外れ方（人が打てば外れる・次のターンの Stop で外れる）は同じ
+        waits[manual_key(payload.get("tag"))] = {"kind": "manual", "agent": None, "at": now}
+    elif event == "manual-clear":
+        if waits.pop(manual_key(payload.get("tag")), None) is None:
+            return None
     elif event == "seen":
         # ユーザーがペインを見た（フォーカスを移した）。done だけが idle になる
         if derive(rec) != "done":
