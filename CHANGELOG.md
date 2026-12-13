@@ -6,6 +6,15 @@
 
 ## [Unreleased]
 
+### 追加
+
+- 開発の流れの手引き（推奨のワークフロー）: `contrib/skills/dev-workflow/SKILL.md`。コードを変える仕事を、重さで経路（通常・軽量・簡易・直行・試し）に分け、通常はゴールの承認から、ゴールと照らした完了の報告まで通す。複数のセッションで開発を回すときの、ゴールの取り違えと、決まったことの取りこぼしを防ぐため。要約は [PRACTICES.md](PRACTICES.md) の 4.、入れ方は SETUP.md（claude-waits の skill と同じく `~/.claude/skills/` へ symlink）。
+- `claude-mode hook SessionStart`: dev-workflow のスキルを入れた端末で、会話の要約（compact）・起動し直し（resume）・会話を分けての起動し直し（fork）のあとに、手引きを読み直す知らせを 1 回会話に渡す。要約で手引きを読んだことが消え、起動し直しで途中の仕事の経路を取りこぼすため。startup・clear では出さず、スキルが無ければ何も出さない。全部のセッションに出す（設定 `mode` の節は要らない）。モードの文と重なるときは 1 つの `additionalContext` にまとめる（[docs/mode.md](docs/mode.md#開発の流れの知らせdev-workflow)）。
+
+### 上げるときに手で行うこと
+
+- 使うなら skill を入れる: `ln -s "$REPO/contrib/skills/dev-workflow" ~/.claude/skills/dev-workflow`。知らせは `--hooks=mode` の SessionStart の hook から出るので、入れていなければ `tools/install.sh --hooks=mode` も要る（設定 `mode` の節が無ければ、モードについては何もしない）。
+
 ## [0.9.16] - 2026-12-12
 
 ### 変更

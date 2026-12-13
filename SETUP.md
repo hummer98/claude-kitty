@@ -225,6 +225,7 @@ PR のレビュー・返事・CI の終わりや、毎朝の定例を、セッ�
 - 常駐: `tools/install.sh --systemd`（macOS は `--launchd`）で `claude-waits.service`（`claude-kitty.waits`）が入る。台帳が空なら何もしない。
 - hook: `tools/install.sh --hooks=waits`（`--all` には入らない）。届いた知らせをセッションに渡すのは claude-relay の hook なので、受け取る役割には `--hooks=relay` と設定の `relay.receivers` も要る（7.）。
 - skill: `ln -s "$REPO/contrib/skills/claude-waits" ~/.claude/skills/claude-waits`（待ちを登録するときの振り分けの決まり）。
+- 開発の流れの skill（任意）: `ln -s "$REPO/contrib/skills/dev-workflow" ~/.claude/skills/dev-workflow`（コードを変える仕事の経路・ゴール・完了の報告の手引き。[PRACTICES.md](PRACTICES.md) の 4.）。`--hooks=mode` を入れていれば、会話の要約・起動し直しのあとに読み直しの知らせが 1 回出る（[docs/mode.md](docs/mode.md#開発の流れの知らせdev-workflow)）。
 
 ### 文の最後の略号を効かせる claude-prompt-suffix（任意）
 

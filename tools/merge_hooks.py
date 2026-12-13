@@ -48,7 +48,8 @@ PARTS = {
     # 待ちと定例の台帳の、その役割の登録中の待ちを見せる（docs/waits.md。--hooks=waits と明示したときだけ）
     "waits": [("SessionStart", None, "claude-waits", ["hook", "SessionStart"]),
               ("UserPromptSubmit", None, "claude-waits", ["hook", "UserPromptSubmit"])],
-    # ユーザーの活動のモード（active / sleep）の合図と、要約・起動し直しのあとの受け渡し（docs/mode.md。--hooks=mode と明示したときだけ）
+    # ユーザーの活動のモード（active / sleep）の合図と、要約・起動し直しのあとの受け渡し（docs/mode.md。--hooks=mode と明示したときだけ）。
+    # SessionStart は、dev-workflow のスキルを入れた端末で、要約・起動し直しのあとの開発の流れの知らせも出す
     "mode": [("UserPromptSubmit", None, "claude-mode", ["hook", "UserPromptSubmit"]),
              ("SessionStart", None, "claude-mode", ["hook", "SessionStart"])],
 }

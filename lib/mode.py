@@ -557,15 +557,8 @@ def _own_pane(env):
     return (sock, wid) if sock else None
 
 
-def hook_output(event, stdin_text, env, now=None, role_of=None, kitten=None):
-    """hook の stdout に出す JSON（dict）か None。例外は呼ぶ側が捕まえる。"""
-    if event not in ("UserPromptSubmit", "SessionStart"):
-        return None
-    cfg, problems = load_config(env)
-    if not cfg["on"]:
-        return None  # 設定の無い環境（別の端末など）: 何も読まず、何も書かない
-    for p in problems:
-        log_error(env, f"設定: {p}")
+def _payload(stdin_text, event):
+    """hook の入力の dict か None（壊れている・空・別のイベント・サブエージェントの入力）。"""
     try:
         payload = json.loads(stdin_text) if stdin_text and stdin_text.strip() else None
     except ValueError:
@@ -573,30 +566,73 @@ def hook_output(event, stdin_text, env, now=None, role_of=None, kitten=None):
     if not isinstance(payload, dict):
         return None
     if payload.get("hook_event_name", event) != event or payload.get("agent_id"):
-        return None  # サブエージェントの入力に hook が呼ばれる版があっても、それはユーザーの発言ではない
+        return None  # サブエージェントの入力に hook が呼ばれる版があっても、それはユーザーのセッションではない
+    return payload
+
+
+def _session_start(stdin_text, env, now, role_of, kitten):
+    """SessionStart: mode.role のペインには、いまのモードと指示（設定 mode があるときだけ）。全部のセッションに、要約・
+    起動し直しのあとの開発の流れの知らせ（dev-workflow のスキルを入れているときだけ。lib/devworkflow.py）。
+
+    両方あれば 1 つの additionalContext にまとめる（hook の stdout に JSON は 1 つだけ）。片方が例外で落ちても、
+    もう片方は出す（例外は errors.log に残す）。"""
+    texts = []
+    cfg, problems = load_config(env)
+    if cfg["on"]:
+        for p in problems:
+            log_error(env, f"設定: {p}")
+    payload = _payload(stdin_text, "SessionStart")
+    if payload is None:
+        return None
+    if cfg["on"]:
+        try:
+            if (role_of or default_role_of)(env, payload.get("session_id")) == cfg["role"]:
+                mode = current(env, cfg)
+                try:
+                    paint(env, cfg, own=_own_pane(env), kitten=kitten)
+                except Exception as e:  # noqa: BLE001
+                    log_error(env, f"paint: {type(e).__name__}: {e}")
+                texts.append(session_text(cfg, mode, read_state(env), env))
+        except Exception as e:  # noqa: BLE001 — モードの文が出せなくても、知らせは出す
+            log_error(env, f"hook SessionStart: {type(e).__name__}: {e}")
+    try:
+        import devworkflow
+        note = devworkflow.notice(payload.get("source"), env)
+        if note:
+            texts.append(note)
+    except Exception as e:  # noqa: BLE001 — 知らせが出せなくても、モードの文は出す
+        log_error(env, f"hook SessionStart dev-workflow: {type(e).__name__}: {e}")
+    if not texts:
+        return None
+    return {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": "\n\n".join(texts)}}
+
+
+def hook_output(event, stdin_text, env, now=None, role_of=None, kitten=None):
+    """hook の stdout に出す JSON（dict）か None。例外は呼ぶ側が捕まえる。"""
+    if event not in ("UserPromptSubmit", "SessionStart"):
+        return None
+    if event == "SessionStart":
+        return _session_start(stdin_text, env, now, role_of, kitten)
+    cfg, problems = load_config(env)
+    if not cfg["on"]:
+        return None  # 設定の無い環境（別の端末など）: 何も読まず、何も書かない
+    for p in problems:
+        log_error(env, f"設定: {p}")
+    payload = _payload(stdin_text, event)
+    if payload is None:
+        return None
     sid = payload.get("session_id")
     role_of = role_of or default_role_of
-    if event == "UserPromptSubmit":
-        hit = match_signal(payload.get("prompt"), cfg)
-        if hit is None:
-            return None  # 合図でない発言は、役割も調べずに帰る（毎ターン走るので速く）
-        if role_of(env, sid) != cfg["role"]:
-            return None
-        own = _own_pane(env)
-        r = switch(env, cfg, hit[0], hit[2], "UserPromptSubmit", now=now, word=hit[1], session_id=sid,
-                   window=own[1] if own else None, own=own, kitten=kitten)
-        return {"systemMessage": r["notice"],
-                "hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": r["text"]}}
-    # SessionStart（startup / resume / clear / compact のどれでも）: いまのモードと指示を渡し、色を当て直す
+    hit = match_signal(payload.get("prompt"), cfg)
+    if hit is None:
+        return None  # 合図でない発言は、役割も調べずに帰る（毎ターン走るので速く）
     if role_of(env, sid) != cfg["role"]:
         return None
-    mode = current(env, cfg)
-    try:
-        paint(env, cfg, own=_own_pane(env), kitten=kitten)
-    except Exception as e:  # noqa: BLE001
-        log_error(env, f"paint: {type(e).__name__}: {e}")
-    return {"hookSpecificOutput": {"hookEventName": "SessionStart",
-                                   "additionalContext": session_text(cfg, mode, read_state(env), env)}}
+    own = _own_pane(env)
+    r = switch(env, cfg, hit[0], hit[2], "UserPromptSubmit", now=now, word=hit[1], session_id=sid,
+               window=own[1] if own else None, own=own, kitten=kitten)
+    return {"systemMessage": r["notice"],
+            "hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": r["text"]}}
 
 
 # ---- 記録 ------------------------------------------------------------------

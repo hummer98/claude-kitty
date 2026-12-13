@@ -3,8 +3,10 @@
 
 実機の kitty には触らない: kitten は偽物（呼ばれた引数を記録するだけ）。置き場はすべて一時のフォルダ。
 """
+import contextlib
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 import subprocess
@@ -12,6 +14,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "lib"))
@@ -666,6 +669,174 @@ class Cli(Base):
         self.run_cli("set", "sleep")
         self.cfg_path.unlink()
         self.assertEqual(self.run_cli("get").stdout, "active\n")
+
+
+class DevWorkflow(Base):
+    """SessionStart の開発の流れの知らせ（lib/devworkflow.py）。compact・resume のときだけ、スキルを入れた端末だけ。"""
+    SKILL_SRC = ROOT / "contrib" / "skills" / "dev-workflow"
+
+    def install_skill(self, cfgdir=None, how="copy"):
+        skills = Path(cfgdir or (self.d / "home" / ".claude")) / "skills"
+        skills.mkdir(parents=True, exist_ok=True)
+        dst = skills / "dev-workflow"
+        if how == "copy":
+            dst.mkdir()
+            (dst / "SKILL.md").write_text((self.SKILL_SRC / "SKILL.md").read_text(encoding="utf-8"), encoding="utf-8")
+        elif how == "symlink":
+            dst.symlink_to(self.SKILL_SRC)                    # SETUP.md の手順と同じ（フォルダへの symlink）
+        elif how == "broken":
+            dst.symlink_to(self.d / "no-such-dir" / "dev-workflow")
+        elif how == "empty":
+            dst.mkdir()                                       # フォルダだけあって SKILL.md が無い
+        return dst / "SKILL.md"
+
+    def ctx(self, out):
+        self.assertEqual(sorted(out), ["hookSpecificOutput"])
+        self.assertEqual(out["hookSpecificOutput"]["hookEventName"], "SessionStart")
+        return out["hookSpecificOutput"]["additionalContext"]
+
+    def test_only_compact_and_resume(self):
+        path = self.install_skill()
+        for src in ("compact", "resume", "fork"):          # fork = --resume … --fork-session（resume と同じ扱い）
+            ctx = self.ctx(self.hook("SessionStart", {"source": src}))
+            self.assertTrue(ctx.startswith("[dev-workflow] コードを変える仕事の途中なら"), ctx)
+            self.assertIn(f"dev-workflow のスキル: {path}", ctx)
+            self.assertIn("タスクリストに載せた「あとでやる仕事」が残っているか", ctx)
+            self.assertNotIn("[claude-mode]", ctx)
+        for src in ("startup", "clear", None, "", "other"):
+            payload = {} if src is None else {"source": src}
+            self.assertIsNone(self.hook("SessionStart", payload), src)
+        self.assertIsNone(self.hook("UserPromptSubmit", {"prompt": "compact"}))  # SessionStart だけ
+        self.assertEqual(self.kit.calls, [])
+        self.assertEqual(self.files_written(), ["home/.claude/skills/dev-workflow/SKILL.md"])  # 何も書かない
+
+    def test_without_skill_nothing(self):
+        for src in SOURCES:
+            self.assertIsNone(self.hook("SessionStart", {"source": src}))
+        self.install_skill(how="empty")
+        for src in SOURCES:
+            self.assertIsNone(self.hook("SessionStart", {"source": src}))
+
+    def test_claude_config_dir(self):
+        other = self.d / "cc"
+        self.install_skill()                                   # ~/.claude にはあるが、CLAUDE_CONFIG_DIR の先に無い
+        env = dict(self.env, CLAUDE_CONFIG_DIR=str(other))
+        self.assertIsNone(self.hook("SessionStart", {"source": "compact"}, env=env))
+        path = self.install_skill(other)
+        ctx = self.ctx(self.hook("SessionStart", {"source": "resume"}, env=env))
+        self.assertIn(str(path), ctx)
+        claude_home = self.d / "home" / ".claude"
+        self.assertNotIn(str(claude_home), ctx)
+        env = dict(self.env, CLAUDE_CONFIG_DIR="")              # 空は無いのと同じ（~/.claude）
+        self.assertIn(str(claude_home), self.ctx(self.hook("SessionStart", {"source": "compact"}, env=env)))
+        env = {k: v for k, v in self.env.items() if k != "HOME"}  # HOME も無ければ出さない（落ちない）
+        self.assertIsNone(self.hook("SessionStart", {"source": "compact"}, env=env))
+
+    def test_symlinked_skill(self):
+        path = self.install_skill(how="symlink")
+        self.assertIn(str(path), self.ctx(self.hook("SessionStart", {"source": "compact"})))
+
+    def test_broken_symlink(self):
+        self.install_skill(how="broken")
+        for src in SOURCES:
+            self.assertIsNone(self.hook("SessionStart", {"source": src}))
+
+    def test_broken_or_empty_input(self):
+        self.install_skill()
+        for raw in ("{broken", "", "   ", "[1, 2]", "null", '"compact"', json.dumps({"source": "compact",
+                                                                                     "hook_event_name": "Stop"})):
+            self.assertIsNone(self.hook("SessionStart", raw=raw), raw)
+        self.assertIsNone(self.hook("SessionStart", {"source": "compact", "agent_id": "a1"}))  # サブエージェント
+
+    def test_together_with_mode(self):
+        self.install_skill()
+        self.write_cfg()
+        ctx = self.ctx(self.hook("SessionStart", {"source": "compact"}))
+        mode_part, note = ctx.split("\n\n[dev-workflow] ")
+        self.assertTrue(mode_part.startswith("[claude-mode] いまのモードは active です"))
+        self.assertIn("# 起きている間", mode_part)
+        self.assertTrue(note.startswith("コードを変える仕事の途中なら"))
+        for src in ("startup", "clear"):                       # モードの文だけ（今までと同じ）
+            ctx = self.ctx(self.hook("SessionStart", {"source": src}))
+            self.assertNotIn("[dev-workflow]", ctx)
+            self.assertIn("いまのモードは active です", ctx)
+        ctx = self.ctx(self.hook("SessionStart", {"source": "resume"}, role="dev-b"))  # ほかの役割: 知らせだけ
+        self.assertTrue(ctx.startswith("[dev-workflow] "))
+        self.assertIsNone(self.hook("SessionStart", {"source": "startup"}, role="dev-b"))
+
+    def test_one_side_failing_keeps_the_other(self):
+        self.install_skill()
+        self.write_cfg()
+
+        def bad_role(env, sid):
+            raise RuntimeError("role lookup broke")
+        out = M.hook_output("SessionStart", json.dumps({"session_id": "s1", "source": "compact"}), self.env,
+                            now=NOW, role_of=bad_role, kitten=self.kit)
+        self.assertTrue(self.ctx(out).startswith("[dev-workflow] "))
+        import devworkflow
+        orig = devworkflow.notice
+        devworkflow.notice = lambda source, env: 1 / 0
+        try:
+            ctx = self.ctx(self.hook("SessionStart", {"source": "compact"}))
+        finally:
+            devworkflow.notice = orig
+        self.assertNotIn("[dev-workflow]", ctx)
+        self.assertIn("いまのモードは active です", ctx)
+        log = (self.d / "run" / "claude-mode" / "errors.log").read_text()
+        self.assertIn("hook SessionStart: RuntimeError: role lookup broke", log)
+        self.assertIn("hook SessionStart dev-workflow: ZeroDivisionError", log)
+
+    def test_notice_failure_without_mode_config(self):
+        """設定 mode の節が無い端末で知らせの側が例外: 何も出さず、終了コード 0 で、errors.log にだけ残す。"""
+        self.install_skill()
+        import devworkflow
+        loader = importlib.machinery.SourceFileLoader("claude_mode_cli", str(BIN))
+        CLI = importlib.util.module_from_spec(importlib.util.spec_from_loader("claude_mode_cli", loader))
+        loader.exec_module(CLI)
+        with mock.patch.object(devworkflow, "notice", side_effect=RuntimeError("notice broke")):
+            self.assertIsNone(self.hook("SessionStart", {"source": "compact"}))
+            buf = io.StringIO()
+            with mock.patch.object(sys, "stdin", io.StringIO(json.dumps({"session_id": "s1", "source": "compact"}))), \
+                    contextlib.redirect_stdout(buf):
+                rc = CLI.cmd_hook("SessionStart", self.env)
+        self.assertEqual((rc, buf.getvalue()), (0, ""))
+        log = (self.d / "run" / "claude-mode" / "errors.log").read_text()
+        self.assertIn("hook SessionStart dev-workflow: RuntimeError: notice broke", log)
+        self.assertEqual(len(log.splitlines()), 1)              # 直前と同じ文は書かない（2 回目は重ならない）
+
+    def test_paint_failure_keeps_both_texts(self):
+        """モードの文の組み立ての中で paint だけが例外: モードの文と知らせの両方が出て、paint の失敗は記録に残る。"""
+        self.install_skill()
+        self.write_cfg()
+        with mock.patch.object(M, "paint", side_effect=RuntimeError("paint broke")):
+            ctx = self.ctx(self.hook("SessionStart", {"source": "resume"}))
+        self.assertTrue(ctx.startswith("[claude-mode] いまのモードは active です"))
+        self.assertIn("\n\n[dev-workflow] ", ctx)
+        self.assertIn("paint: RuntimeError: paint broke", (self.d / "run" / "claude-mode" / "errors.log").read_text())
+
+    def test_bin_hook(self):
+        self.install_skill(how="symlink")
+        env = dict(self.env, CLAUDE_KITTY_KITTEN=str(self.d / "no-kitten"))
+        for src, want in (("compact", True), ("resume", True), ("fork", True), ("startup", False), ("clear", False)):
+            r = subprocess.run([sys.executable, str(BIN), "hook", "SessionStart"],
+                               input=json.dumps({"session_id": "s1", "source": src}),
+                               capture_output=True, text=True, env=env, timeout=20)
+            self.assertEqual((r.returncode, r.stderr), (0, ""), src)
+            if want:
+                self.assertTrue(r.stdout.isascii())
+                self.assertIn("[dev-workflow]", json.loads(r.stdout)["hookSpecificOutput"]["additionalContext"])
+            else:
+                self.assertEqual(r.stdout, "", src)
+        for raw in ("{broken", ""):
+            r = subprocess.run([sys.executable, str(BIN), "hook", "SessionStart"], input=raw,
+                               capture_output=True, text=True, env=env, timeout=20)
+            self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
+
+    def test_skill_file_in_repo(self):
+        text = (self.SKILL_SRC / "SKILL.md").read_text(encoding="utf-8")
+        head = text.split("---\n")[1]
+        self.assertIn("name: dev-workflow\n", head)
+        self.assertIn("description: ", head)
 
 
 class Install(unittest.TestCase):
