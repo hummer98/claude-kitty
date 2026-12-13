@@ -1,7 +1,9 @@
-"""開発の流れ（dev-workflow のスキル）を、会話の要約（compact）と起動し直し（resume）のあとに思い出させる知らせ。
+"""開発の流れ（dev-workflow のスキル）を、会話の要約（compact）・起動し直し（resume）・
+会話を分けての起動し直し（fork。`--resume … --fork-session`）のあとに思い出させる知らせ。
 
 手引きの本文はスキル（contrib/skills/dev-workflow/SKILL.md）にあり、仕事を受けたときに読まれる。要約のあとは読んだことが
-会話から消え、起動し直しのあとは途中の仕事の経路やゴールの場所を取りこぼしやすいので、その 2 つのときだけ場所を 1 回差し直す。
+会話から消え、起動し直しのあとは途中の仕事の経路やゴールの場所を取りこぼしやすいので、そのときだけ場所を 1 回差し直す（fork も途中の仕事を持ったまま
+会話を分けるので、resume と同じ扱い）。
 新しい会話の頭（startup・clear）では出さない（開発をしないセッションにも出る文なので、ノイズを増やさない）。
 
 - 出すのは claude-mode の SessionStart の hook の中（lib/mode.py の hook_output）。止めず、知らせるだけ。
@@ -12,7 +14,7 @@ from pathlib import Path
 
 TAG = "[dev-workflow]"
 SKILL = "dev-workflow"
-SOURCES = ("compact", "resume")  # startup・clear では出さない
+SOURCES = ("compact", "resume", "fork")  # startup・clear では出さない
 
 
 def config_dir(env):
@@ -36,7 +38,7 @@ def skill_file(env):
 
 
 def notice(source, env):
-    """SessionStart の source が compact か resume で、スキルが入っていれば、会話に渡す文。そうでなければ None。"""
+    """SessionStart の source が compact・resume・fork のどれかで、スキルが入っていれば、会話に渡す文。そうでなければ None。"""
     if source not in SOURCES:
         return None
     p = skill_file(env)

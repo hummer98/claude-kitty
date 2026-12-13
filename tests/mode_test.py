@@ -3,8 +3,10 @@
 
 実機の kitty には触らない: kitten は偽物（呼ばれた引数を記録するだけ）。置き場はすべて一時のフォルダ。
 """
+import contextlib
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 import subprocess
@@ -12,6 +14,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "lib"))
@@ -694,7 +697,7 @@ class DevWorkflow(Base):
 
     def test_only_compact_and_resume(self):
         path = self.install_skill()
-        for src in ("compact", "resume"):
+        for src in ("compact", "resume", "fork"):          # fork = --resume … --fork-session（resume と同じ扱い）
             ctx = self.ctx(self.hook("SessionStart", {"source": src}))
             self.assertTrue(ctx.startswith("[dev-workflow] コードを変える仕事の途中なら"), ctx)
             self.assertIn(f"dev-workflow のスキル: {path}", ctx)
@@ -783,10 +786,38 @@ class DevWorkflow(Base):
         self.assertIn("hook SessionStart: RuntimeError: role lookup broke", log)
         self.assertIn("hook SessionStart dev-workflow: ZeroDivisionError", log)
 
+    def test_notice_failure_without_mode_config(self):
+        """設定 mode の節が無い端末で知らせの側が例外: 何も出さず、終了コード 0 で、errors.log にだけ残す。"""
+        self.install_skill()
+        import devworkflow
+        loader = importlib.machinery.SourceFileLoader("claude_mode_cli", str(BIN))
+        CLI = importlib.util.module_from_spec(importlib.util.spec_from_loader("claude_mode_cli", loader))
+        loader.exec_module(CLI)
+        with mock.patch.object(devworkflow, "notice", side_effect=RuntimeError("notice broke")):
+            self.assertIsNone(self.hook("SessionStart", {"source": "compact"}))
+            buf = io.StringIO()
+            with mock.patch.object(sys, "stdin", io.StringIO(json.dumps({"session_id": "s1", "source": "compact"}))), \
+                    contextlib.redirect_stdout(buf):
+                rc = CLI.cmd_hook("SessionStart", self.env)
+        self.assertEqual((rc, buf.getvalue()), (0, ""))
+        log = (self.d / "run" / "claude-mode" / "errors.log").read_text()
+        self.assertIn("hook SessionStart dev-workflow: RuntimeError: notice broke", log)
+        self.assertEqual(len(log.splitlines()), 1)              # 直前と同じ文は書かない（2 回目は重ならない）
+
+    def test_paint_failure_keeps_both_texts(self):
+        """モードの文の組み立ての中で paint だけが例外: モードの文と知らせの両方が出て、paint の失敗は記録に残る。"""
+        self.install_skill()
+        self.write_cfg()
+        with mock.patch.object(M, "paint", side_effect=RuntimeError("paint broke")):
+            ctx = self.ctx(self.hook("SessionStart", {"source": "resume"}))
+        self.assertTrue(ctx.startswith("[claude-mode] いまのモードは active です"))
+        self.assertIn("\n\n[dev-workflow] ", ctx)
+        self.assertIn("paint: RuntimeError: paint broke", (self.d / "run" / "claude-mode" / "errors.log").read_text())
+
     def test_bin_hook(self):
         self.install_skill(how="symlink")
         env = dict(self.env, CLAUDE_KITTY_KITTEN=str(self.d / "no-kitten"))
-        for src, want in (("compact", True), ("resume", True), ("startup", False), ("clear", False)):
+        for src, want in (("compact", True), ("resume", True), ("fork", True), ("startup", False), ("clear", False)):
             r = subprocess.run([sys.executable, str(BIN), "hook", "SessionStart"],
                                input=json.dumps({"session_id": "s1", "source": src}),
                                capture_output=True, text=True, env=env, timeout=20)

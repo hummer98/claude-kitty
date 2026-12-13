@@ -56,7 +56,7 @@ claude-mode set sleep --reason "手で切り替え"   # 手で切り替える（
 
 ## 要約・起動し直しのあと（SessionStart）
 
-`mode.role` のペインでは、source が `startup`・`resume`・`clear`・`compact` のどれでも、いまのモードとその指示のファイルの中身を文脈として渡し、色を当て直す（ほかのペインでは何もしない）。
+`mode.role` のペインでは、source が `startup`・`resume`・`clear`・`compact`・`fork` のどれでも、いまのモードとその指示のファイルの中身を文脈として渡し、色を当て直す（ほかのペインでは、モードについては何もしない。開発の流れの知らせは下の節）。
 
 ```
 [claude-mode] いまのモードは sleep です（2026-11-30 05:10 JST から、合図「おやすみ」）。次の指示に従ってください:
@@ -65,16 +65,16 @@ claude-mode set sleep --reason "手で切り替え"   # 手で切り替える（
 
 ## 開発の流れの知らせ（dev-workflow）
 
-開発の流れの手引き（[`contrib/skills/dev-workflow/SKILL.md`](../contrib/skills/dev-workflow/SKILL.md)、[PRACTICES.md](../PRACTICES.md) の 4.）は、仕事を受けたときにスキルとして読まれる。会話の要約のあとは読んだことが会話から消え、起動し直しのあとは途中の仕事の経路やゴールの場所を取りこぼしやすい。そこで `claude-mode hook SessionStart` が、その 2 つのときだけ、手引きの場所を 1 回会話に渡す（止めず、知らせるだけ）。
+開発の流れの手引き（[`contrib/skills/dev-workflow/SKILL.md`](../contrib/skills/dev-workflow/SKILL.md)、[PRACTICES.md](../PRACTICES.md) の 4.）は、仕事を受けたときにスキルとして読まれる。会話の要約のあとは読んだことが会話から消え、起動し直しのあとは途中の仕事の経路やゴールの場所を取りこぼしやすい。そこで `claude-mode hook SessionStart` が、そのときだけ、手引きの場所を 1 回会話に渡す（止めず、知らせるだけ）。
 
 ```
 [dev-workflow] コードを変える仕事の途中なら、開発の流れの手引き（dev-workflow のスキル: ~/.claude/skills/dev-workflow/SKILL.md）を読み直す。確認するもの: いまの仕事の経路／ゴールの場所（通常のとき）／タスクリストに載せた「あとでやる仕事」が残っているか。
 ```
 
-- 出すのは SessionStart の source が `compact` と `resume` のときだけ。`startup`・`clear`（新しい会話の頭）では出さない。
+- 出すのは SessionStart の source が `compact`・`resume`・`fork` のときだけ（`fork` は `--resume … --fork-session` で会話を分けて起動し直したとき。途中の仕事を持ったままなので `resume` と同じ扱い）。`startup`・`clear`（新しい会話の頭）では出さない。
 - 出す先は全部のセッション（役割で絞らない。設定 `mode` の節も要らない）。開発をしないセッションにも出るので、文は短く「途中なら」で始めている。サブエージェント（入力に `agent_id`）では出さない。
 - スキルを入れていない端末では何も出さない。見るのは `$CLAUDE_CONFIG_DIR/skills/dev-workflow/SKILL.md`（`CLAUDE_CONFIG_DIR` が無ければ `~/.claude/skills/…`）。symlink で入れたもの（SETUP.md の手順）は、たどった先が普通のファイルなら入っているとみる。切れた symlink は入っていないとみる。止めるには、そのスキルを外す（専用の設定は無い）。
-- `mode.role` のペインでモードの文と両方が出るときは、1 つの `additionalContext` にモードの文・知らせの順で空行をはさんでまとめる（hook の stdout の JSON は 1 つ）。片方の組み立てで例外が起きても、もう片方は出し、例外は `errors.log`（下の「記録」）に残す。
+- `mode.role` のペインでモードの文と両方が出るときは、1 つの `additionalContext` にモードの文・知らせの順で空行をはさんでまとめる（hook の stdout の JSON は 1 つ）。片方の組み立てで例外が起きても、もう片方は出し、例外は `errors.log`（下の「記録」）に残す。設定 `mode` の節が無い端末でも、知らせの側の失敗だけは `errors.log` に残る（hook の出力は何も無く、終了コードは 0）。
 - hook を入れるのは `--hooks=mode`（下の「hook の登録」）。モードを使わない端末でも、知らせだけのために入れてよい（設定 `mode` の節が無ければ、モードについては何もしない）。
 
 ## 色
