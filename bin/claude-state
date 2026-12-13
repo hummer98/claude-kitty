@@ -3,8 +3,10 @@
 
   claude-state hook EVENT        Claude Code の hook から呼ぶ（stdin に hook の JSON）。決して失敗しない
   claude-state waiting           「ふつうの文で問いを残した」と手で付ける（人が打てば working に戻り、次のターンで呼び直さなければその終わりで消える）
-  claude-state waiting --tag T [--clear]   名前つきの手の待ちを付ける・外す（claude-browser login wait が tag login で使う。
-                                 外れ方は手の待ちと同じ。--clear は同じ tag のものだけ外す。tag を省いた --clear は手の待ちを外す）
+  claude-state waiting --tag T [--clear]   名前つきの手の待ちを付ける・外す（--clear は同じ tag のものだけ。tag を省いた
+                                 --clear は手の待ちを外す）。外れ方は手の待ちと同じだが、tag login（claude-browser login wait）
+                                 はターンの規則と人の入力では外れず、--clear と SessionStart でだけ外れる。tag つきは、記録が無い・
+                                 ペインのいまのセッションと違うときは何もしない
   claude-state get [SESSION_ID]  状態を 1 語で出す（記録が無ければ空）
   claude-state paint SESSION_ID TEXT   TEXT を状態の色で出す（ステータス行用）
   claude-state list [--json] [--all]   統括用。1 行 1 セッションで role・状態・続いている時間
@@ -123,6 +125,14 @@ def apply(event, payload, env, now=None):
         sid = env.get("CLAUDE_CODE_SESSION_ID") or session_for_window(d, wid, sock)
     if not valid_session_id(sid):
         return "no session id"
+    if event in ("manual-waiting", "manual-clear") and payload.get("tag"):
+        # tag つき（背景で走るツールが付け外しする印）: 付けたあとで /clear や起こし直しでペインのセッションが替わって
+        # いれば、いまのセッションの記録に触れず、ほかの記録も消さない。記録の無い所に印だけの記録を作らない
+        cur = session_for_window(d, wid, sock)
+        if cur is None or not load(state_file(d, sid)):
+            return "no record"
+        if cur != sid:
+            return "other session"
     with session_lock(d, sid) as got:
         if not got:
             log_error(env, event, "セッションのロックを 5 秒で取れず、このイベントを捨てた")

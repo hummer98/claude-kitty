@@ -723,7 +723,8 @@ def mark_waiting(on, env=None):
 
 def bring_to_front(key, st, target, coop):
     """ログイン画面のタブを、その窓の前面のタブにし、窓を人に見せる場所（--mode show --area others --focus none）に置く。
-    入力先は動かさない（KWin: タブを前に出したあと、入力先が動いていれば元の窓に戻す）。"""
+    入力先は動かさない（KWin: タブを前に出したあと、入力先がこの Chrome に移っていれば元の窓に戻す）。
+    置けたら、置いたあとの置き方（PLACE_STATE の値）を返す。置かなかった・置けなかったら None。"""
     before = None
     if not target.get("front"):
         if not is_mac():
@@ -740,31 +741,98 @@ def bring_to_front(key, st, target, coop):
                 kwin_restore_active(before, st.get("class") or f"claude-browser-{key}")
             except SystemExit:
                 pass
-    if own_window_id() is not None:
-        args = argparse.Namespace(mode="show", area="others", focus="none", ratio=None, over=None, no_above=bool(coop))
-        try:
-            placement(st, *prepare(args, st, move=True))
-            save_state(key, st)
-        except SystemExit:
-            warn("窓を人に見せる場所に置けなかった（理由は上の行）。タブは前に出した")
+    if own_window_id() is None:
+        return None
+    args = argparse.Namespace(mode="show", area="others", focus="none", ratio=None, over=None, no_above=bool(coop))
+    try:
+        placement(st, *prepare(args, st, move=True))
+        save_state(key, st)
+    except SystemExit:
+        warn("窓を人に見せる場所に置けなかった（理由は上の行）。タブは前に出した")
+        return None
+    return place_of(st)
 
 
 PLACE_STATE = ("mode", "area", "over", "ratio")
 ACTIVATE_SETTLE = 0.3
+GUARD_RECHECK = 20.0  # 柵で出せない間は、柵の確認だけこの秒数ごと（pgrep と KWin を 2 秒ごとに呼ばない）
 
 
-def restore_place(key, st, prev):
-    """頼む前の置き方（prev の mode・area・over・ratio）に戻す（ログインのあと、ほかのペインの上に Chrome を
-    最前面で残さないため）。前に置いたことが無ければ（prev の mode が無い）そのまま。入力先は動かさない。"""
-    if not prev.get("mode") or own_window_id() is None:
+def place_of(st):
+    return {k: (st or {}).get(k) for k in PLACE_STATE}
+
+
+def fresh_state(key, st):
+    """state を読み直して st に入れる（待っている間の open・move の置き方を上書きしないため）。port と class は今のもの。"""
+    cur = load_state(key) or {}
+    st.update({k: cur.get(k) for k in PLACE_STATE})
+    return st
+
+
+def restore_place(key, st, prev, placed, coop):
+    """頼む前の置き方（prev）に戻す（ログインのあと、ほかのペインの上に Chrome を残さないため）。戻さないとき:
+    置いていない（placed が None）・前に置いたことが無い（prev の mode が無い）・待っている間に置き方が変えられた
+    （state が placed と違う）・柵で出せない（テストプレイ中・保護する窓）。常に最前面の扱いは頼んだときのまま
+    （共同作業なら付けない）。入力先は動かさない。"""
+    if placed is None or not prev.get("mode") or own_window_id() is None:
+        return
+    fresh_state(key, st)
+    if place_of(st) != placed:
+        warn("待っている間に窓の置き方が変えられたので、頼む前の置き方には戻さない")
+        return
+    ok, why, _coop = show_allowed(os.environ)
+    if not ok:
+        warn(f"{why}ので、窓を頼む前の置き方に戻さない（そのまま）")
         return
     args = argparse.Namespace(mode=prev["mode"], area=prev.get("area"), focus="none", ratio=prev.get("ratio"),
-                              over=prev.get("over") or "self", no_above=False)
+                              over=prev.get("over") or "self", no_above=bool(coop))
     try:
         placement(st, *prepare(args, st, move=True))
         save_state(key, st)
     except SystemExit:
         warn("窓を頼む前の置き方に戻せなかった（理由は上の行）")
+
+
+def claude_ancestor():
+    """呼んだ claude のプロセス（祖先でいちばん近いもの。claude-state と同じ見分け方）の (pid, argv)。無ければ None。"""
+    from state import is_claude_argv
+    pid = os.getppid()
+    for _ in range(12):
+        if pid is None or pid <= 1:
+            return None
+        argv = proc.argv(pid)
+        if argv is None:
+            return None
+        if is_claude_argv(argv):
+            return pid, argv
+        pid = proc.ppid(pid)
+    return None
+
+
+def caller_alive_check():
+    """呼んだ側が生きているかを返す関数。祖先の claude が見つかれば、その pid がまだ claude で動いているか
+    （直接の親のシェルが残っていても、セッションが終わったら止まる）。見つからなければ直接の親が替わっていないか。"""
+    from state import is_claude_argv
+    hit = claude_ancestor()
+    if hit:
+        pid = hit[0]
+        return lambda: is_claude_argv(proc.argv(pid))
+    ppid = os.getppid()
+    return lambda: ppid <= 1 or os.getppid() == ppid
+
+
+def login_wait_lock(key):
+    """同じプロファイルの login wait を 1 本にする（2 本目は BUSY で終わる。先に終わった方が、もう 1 本の印を外したり
+    窓を戻したりしないため）。取れたら開いたファイル、取れなければ None。"""
+    import fcntl
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    f = open(STATE_DIR / f"{key}.login-wait.lock", "w")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        f.close()
+        return None
+    return f
 
 
 def cmd_login_check(args, key):
@@ -796,30 +864,42 @@ def cmd_login_wait(args, key, now=time.monotonic, sleep=time.sleep):
     if port is None:
         print("gone: このプロファイルの Chrome が動いていない（open で起動する）", flush=True)
         return L.NOT_RUNNING
+    lock = login_wait_lock(key)
+    if lock is None:
+        print("busy: このプロファイルでは、すでに login wait が待っている（そちらの終わりを待つ）", flush=True)
+        return L.BUSY
+    try:
+        return _login_wait(args, key, port, now, sleep)
+    finally:
+        lock.close()
+
+
+def _login_wait(args, key, port, now, sleep):
     st = load_state(key) or {"class": f"claude-browser-{key}", "profile": str(PROFILE_ROOT / key)}
     st["port"] = port
-    prev = {k: st.get(k) for k in PLACE_STATE}
     asked, held = [], []
+    ctx = {"prev": None, "placed": None, "coop": None, "next_check": None}
 
     def show(target):
+        if ctx["next_check"] is not None and now() < ctx["next_check"]:
+            return False  # 柵で出せない間は、柵の確認だけ間を空ける（タブの判定は 2 秒ごとのまま）
         ok, why, coop = show_allowed(os.environ)
         if not ok:
+            ctx["next_check"] = now() + GUARD_RECHECK
             if why not in held:  # 同じ理由は 1 回だけ知らせる。呼んだ AI が人に伝えられるよう stdout に出す
                 held.append(why)
                 print(f"held: {target['host']} のログイン画面がある。{why}ので、まだ窓を出さない（出せるようになったら"
                       "出して ask を出す。ログイン画面を抜ければそのまま終わる）", flush=True)
             return False
-        bring_to_front(key, st, target, coop)
+        fresh_state(key, st)
+        ctx.update(prev=place_of(st), coop=coop)  # 「頼む前の置き方」は頼んだ時点で取る
+        ctx["placed"] = bring_to_front(key, st, target, coop)
         mark_waiting(True)
         asked.append(target["host"])
         print(f"ask: {target['host']} にログインしてください", flush=True)
         return True
 
-    ppid = os.getppid()
-
-    def parent_alive():
-        # 呼んだシェル（Claude Code の背景のコマンドなど）が終わると、親が付け替わる
-        return ppid <= 1 or os.getppid() == ppid
+    parent_alive = caller_alive_check()
 
     def on_signal(signum, frame):
         raise Aborted()
@@ -848,7 +928,7 @@ def cmd_login_wait(args, key, now=time.monotonic, sleep=time.sleep):
         try:
             if asked:
                 mark_waiting(False)
-                restore_place(key, st, prev)
+                restore_place(key, st, ctx["prev"], ctx["placed"], ctx["coop"])
         finally:
             for sig, h in saved.items():
                 signal.signal(sig, h)
@@ -893,7 +973,7 @@ def main(argv=None):
     q = lsub.add_parser("check", help="タブがログイン画面かを 1 行で出す（なし 0・あり 4・Chrome が動いていない 5）")
     q.add_argument("--json", action="store_true")
     q = lsub.add_parser("wait", help="ログイン画面なら人の前に出して頼み、抜けるまで待つ（抜けた 0・動いていない 5・"
-                                     "時間切れ 6・タブが閉じられた 7・止められた 8）")
+                                     "時間切れ 6・タブが閉じられた 7・止められた 8・関係の無いサイトへ移った 9・すでに待っている 10）")
     q.add_argument("--timeout", type=float, default=L.DEFAULT_TIMEOUT_MIN,
                    help=f"待つ上限（分、既定 {L.DEFAULT_TIMEOUT_MIN}）")
     args = ap.parse_args(argv)

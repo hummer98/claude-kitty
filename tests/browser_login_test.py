@@ -272,6 +272,7 @@ class BrowserTmp(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.b.PROFILE_ROOT = self.root
         self.b.LEDGER = self.root / "ledger.json"
+        self.b.STATE_DIR = self.root / "state"
         self.err = io.StringIO()
 
     def tearDown(self):
@@ -333,8 +334,9 @@ class Cli(BrowserTmp):
         self.marks, self.fronts = [], []
         self.b.chrome_port = lambda key: 9222
         self.b.mark_waiting = lambda on, env=None: self.marks.append(on)
-        self.b.bring_to_front = lambda key, st, target, coop: self.fronts.append((target["id"], coop))
+        self.b.bring_to_front = lambda key, st, target, coop: (self.fronts.append((target["id"], coop)), None)[1]
         self.b.show_allowed = lambda env: (True, None, None)
+        self.b.caller_alive_check = lambda: (lambda: True)
         self.b.login_extra_hosts = lambda: []
         self.saved = {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)}
 
@@ -420,13 +422,17 @@ class Cli(BrowserTmp):
         self.assertEqual(self.wait()[0], L.NONE)
 
     def test_wait_restores_previous_placement(self):
-        self.b.load_state = lambda key: {"class": "c", "mode": "self", "area": "pane", "over": None, "ratio": 0.65}
+        # 「頼む前の置き方」は、wait を始めた時点でなく、頼んだ時点の state から取る
+        states = [{"class": "c", "mode": "show", "area": "others", "over": None, "ratio": 1.0},
+                  {"class": "c", "mode": "self", "area": "pane", "over": None, "ratio": 0.65}]
+        self.b.load_state = lambda key: states.pop(0) if len(states) > 1 else states[0]
+        self.b.bring_to_front = lambda key, st, target, coop: {"mode": "show"}
         got = []
-        self.b.restore_place = lambda key, st, prev: got.append(prev)
+        self.b.restore_place = lambda key, st, prev, placed, coop: got.append((prev, placed, coop))
         app = page("T", "https://app.example.com/")
         self.pages([page("T", "https://app.example.com/login", probe(pw=1))], [app], [app])
         self.wait()
-        self.assertEqual(got, [{"mode": "self", "area": "pane", "over": None, "ratio": 0.65}])
+        self.assertEqual(got, [({"mode": "self", "area": "pane", "over": None, "ratio": 0.65}, {"mode": "show"}, None)])
 
     def test_signal_handlers_restored_after_wait(self):
         before = signal.getsignal(signal.SIGTERM)
@@ -536,12 +542,55 @@ class BringToFront(BrowserTmp):
         self.assertIn("置けなかった", self.err.getvalue())
         self.assertIn("restore", [c[0] for c in self.calls])
 
+    PREV = {"mode": "self", "area": "pane", "over": None, "ratio": 0.65}
+    PLACED = {"mode": "show", "area": "others", "over": None, "ratio": 1.0}
+
+    def restore(self, coop=None, prev=None, placed="default"):
+        with contextlib.redirect_stderr(self.err):
+            self.b.restore_place("role-a", {"port": 1}, prev or self.PREV,
+                                 self.PLACED if placed == "default" else placed, coop)
+
     def test_restore_place_uses_previous_options(self):
-        self.b.restore_place("role-a", {"port": 1}, {"mode": "self", "area": "pane", "over": None, "ratio": 0.65})
+        self.b.load_state = lambda key: dict(self.PLACED)
+        self.b.show_allowed = lambda env: (True, None, None)
+        self.restore()
         self.assertIn(("prepare", "self", "pane", "none", False, True), self.calls)
         self.calls.clear()
-        self.b.restore_place("role-a", {"port": 1}, {"mode": None})  # 前に置いたことが無ければ動かさない
+        self.restore(prev={"mode": None})  # 前に置いたことが無ければ動かさない
+        self.restore(placed=None)          # 頼んだときに置いていなければ動かさない
         self.assertEqual(self.calls, [])
+
+    def test_restore_keeps_coop_not_above(self):
+        # 共同作業で頼んだ（常に最前面にしなかった）なら、戻すときも最前面を付け直さない
+        self.b.load_state = lambda key: dict(self.PLACED)
+        self.b.show_allowed = lambda env: (True, None, "game")
+        self.restore(coop="game")
+        self.assertIn(("prepare", "self", "pane", "none", True, True), self.calls)
+
+    def test_restore_rechecks_guard(self):
+        self.b.load_state = lambda key: dict(self.PLACED)
+        self.b.show_allowed = lambda env: (False, "保護する窓（view.guard）が前面にある", None)
+        self.restore()
+        self.assertEqual(self.calls, [])
+        self.assertIn("戻さない", self.err.getvalue())
+
+    def test_restore_skips_when_moved_meanwhile(self):
+        # 待っている間に open・move で置き方が変えられていたら、戻さない（上書きしない）
+        self.b.load_state = lambda key: {"mode": "self", "area": "pane", "over": "dev-b", "ratio": 0.65}
+        self.b.show_allowed = lambda env: (True, None, None)
+        self.restore()
+        self.assertEqual(self.calls, [])
+        self.assertIn("変えられた", self.err.getvalue())
+
+    def test_bring_to_front_reports_placement(self):
+        def place(st, *prep):
+            st.update(mode="show", area="others", over=None, ratio=1.0)
+        self.b.placement = place
+        with contextlib.redirect_stderr(self.err):
+            got = self.b.bring_to_front("role-a", {"port": 1}, {"id": "T", "front": True}, None)
+        self.assertEqual(got, self.PLACED)
+        self.b.own_window_id = lambda: None
+        self.assertIsNone(self.b.bring_to_front("role-a", {"port": 1}, {"id": "T", "front": True}, None))
 
     def test_restore_script_only_takes_back_from_own_chrome(self):
         scripts = []
@@ -675,22 +724,45 @@ class ManualTag(unittest.TestCase):
     def test_clear_when_absent_is_unchanged(self):
         self.assertIsNone(transition({"state": "idle", "seen": True}, "manual-clear", {"tag": "login"}, 1))
 
-    def test_survives_own_stop_and_human_input_clears(self):
+    def test_login_hold_survives_turns_and_human_input(self):
+        # tag login は、ターンの規則（次のターンの終わりで外す）と人の入力では外れない。外すのは --clear だけ
         rec = transition({"state": "working", "main": True}, "manual-waiting", {"tag": "login"}, 1)
-        rec = transition(rec, "Stop", {}, 2)
-        self.assertEqual(rec["state"], "waiting")  # 付けたターンの Stop では残る（背景で待っている間）
-        rec = transition(rec, "UserPromptSubmit", {"prompt": "hi"}, 3)
-        self.assertNotIn("manual:login", rec["waits"])  # 人が打てば外れる（手の待ちと同じ）
+        steps = [("Stop", {}), ("UserPromptSubmit", {"prompt": "<cross-session-message from=\"x\">hi</cross-session-message>"}),
+                 ("PreToolUse", {"tool_name": "Bash", "tool_input": {}}), ("Stop", {}),
+                 ("UserPromptSubmit", {"prompt": "<task-notification>x</task-notification>"}), ("Stop", {}),
+                 ("UserPromptSubmit", {"prompt": "hi"}), ("Stop", {}),
+                 ("Notification", {"notification_type": "idle_prompt"})]
+        for i, (ev, pl) in enumerate(steps):
+            rec = transition(rec, ev, pl, 2 + i) or rec
+            self.assertIn("manual:login", rec["waits"], ev)
+            self.assertEqual(derive(rec), "waiting", ev)
+        rec = transition(rec, "manual-clear", {"tag": "login"}, 50)
+        self.assertNotIn("manual:login", rec["waits"])
+        rec = transition(transition({"state": "idle", "seen": True}, "manual-waiting", {"tag": "login"}, 1),
+                         "SessionStart", {"source": "clear"}, 2)
+        self.assertEqual(rec["waits"], {})  # SessionStart の掃除で消える
 
-    def test_tagged_wait_follows_manual_rules(self):
-        # 次のターンで本体が動き始めたら外れる（タグの無い手の待ちと同じ）。許可の通知の重ね付けも同じく抑える
-        rec = transition({"state": "working", "main": True}, "manual-waiting", {"tag": "login"}, 1)
+    def test_untagged_manual_unchanged(self):
+        rec = transition({"state": "working", "main": True}, "manual-waiting", {}, 1)
         rec = transition(rec, "Stop", {}, 2)
-        n = transition(rec, "Notification", {"notification_type": "permission_prompt"}, 3)
-        self.assertIsNone(n)
+        rec = transition(rec, "UserPromptSubmit", {"prompt": "hi"}, 3)
+        self.assertNotIn("manual", rec["waits"])  # 人が打てば外れる（今までどおり）
+
+    def test_other_tags_follow_manual_rules(self):
+        # login 以外の tag は、今までの手の待ちと同じ外れ方（次のターンで本体が動き始めたら外れる）
+        rec = transition({"state": "working", "main": True}, "manual-waiting", {"tag": "other"}, 1)
+        rec = transition(rec, "Stop", {}, 2)
+        self.assertIsNone(transition(rec, "Notification", {"notification_type": "permission_prompt"}, 3))
         rec = transition(rec, "UserPromptSubmit", {"prompt": "<task-notification>x</task-notification>"}, 4)
         rec = transition(rec, "PreToolUse", {"tool_name": "Bash", "tool_input": {}}, 5)
-        self.assertNotIn("manual:login", rec["waits"])
+        self.assertNotIn("manual:other", rec["waits"])
+
+    def test_login_hold_does_not_hide_permission_wait(self):
+        # 印が付いていても、許可の待ちは数える（印を外したあとも、許可を待っているペインが待受中のまま）
+        rec = transition({"state": "working", "main": True}, "manual-waiting", {"tag": "login"}, 1)
+        rec = transition(rec, "Notification", {"notification_type": "permission_prompt"}, 2)
+        rec = transition(rec, "manual-clear", {"tag": "login"}, 3)
+        self.assertEqual(derive(rec), "waiting")
 
     def test_cli_rejects_bad_tag(self):
         import subprocess
@@ -706,6 +778,219 @@ class ManualTag(unittest.TestCase):
         for bad in ("Login", "a/b", "x" * 33, 3):
             with self.assertRaises(ValueError):
                 manual_key(bad)
+
+
+
+class LoginFollowups(unittest.TestCase):
+    """2 回目のレビューの指摘（Keycloak のような /auth/ のサイト・関係の無いサイトへの移動・パスの伏せ字）。"""
+
+    def run_(self, polls, timeout=600):
+        seq = list(polls)
+        clock = Clock()
+        self.lines = []
+        code = L.wait(lambda: seq.pop(0) if len(seq) > 1 else seq[0], lambda t: True, clock.now, clock.sleep,
+                      timeout, say=self.lines.append, interval=2)
+        return code
+
+    def test_auth_prefixed_app_is_done(self):
+        # ログインのあとのページのパスにも /auth/ が残るサイトで、時間切れにしない
+        kc = page("T", "https://kc.example.com/auth/realms/master/protocol/openid-connect/auth", probe(pw=1))
+        console = page("T", "https://kc.example.com/auth/admin/master/console/")
+        code, hosts = self.run_([[kc], [console], [console], [console]])
+        self.assertEqual((code, hosts), (L.NONE, ["kc.example.com"]))
+
+    def test_mfa_sticky_has_a_limit(self):
+        # 2 段階認証の語がパスに残っても、欄の無い画面が 30 秒ほど続いたら抜けたとみなす
+        login = page("T", "https://app.example.com/login", probe(pw=1))
+        verify = page("T", "https://app.example.com/account/verify")
+        seq = [[login]] + [[verify]] * 40
+        polls = []
+
+        def poll():
+            polls.append(1)
+            return seq.pop(0)
+        clock = Clock()
+        code, _ = L.wait(poll, lambda t: True, clock.now, clock.sleep, 600, interval=2)
+        self.assertEqual(code, L.NONE)
+        # 最初の 1 回 + 粘る STICKY_POLLS 回 + 抜けたと数える 2 回目まで（2 秒ごとで約 30 秒）
+        self.assertEqual(len(polls), 1 + L.STICKY_POLLS + 1)
+
+    def test_unrelated_site_is_left(self):
+        login = page("T", "https://app.example.com/login", probe(pw=1))
+        other = page("T", "https://news.other.org/")
+        code, hosts = self.run_([[login], [other], [other]])
+        self.assertEqual((code, hosts), (L.LEFT, []))
+        self.assertTrue(self.lines[-1].startswith("left: "))
+
+    def test_related_sites_are_done(self):
+        login = page("T", "https://accounts.google.com/signin")
+        mail = page("T", "https://mail.google.com/")
+        self.assertEqual(self.run_([[login], [mail], [mail]])[0], L.NONE)  # 登録できるドメインの仲間
+        # IdP から元のサイトへ戻る（元のサイトはログインのタブの戻る履歴か、ほかのタブにある）
+        idp = dict(page("T", "https://corp.idp.example/login", probe(pw=1)), hist=["app.example.com"])
+        app = page("T", "https://app.example.com/home")
+        code, hosts = self.run_([[idp], [app], [app]])
+        self.assertEqual((code, hosts), (L.NONE, ["corp.idp.example", "app.example.com"]))
+        other_tab = page("O", "https://tool.example.net/")
+        idp2 = page("T", "https://corp.idp.example/login", probe(pw=1))
+        tool = page("T", "https://tool.example.net/x")
+        self.assertEqual(self.run_([[idp2, other_tab], [tool, other_tab], [tool, other_tab]])[0], L.NONE)
+
+    def test_site_of(self):
+        self.assertEqual(L.site_of("a.b.example.com"), "example.com")
+        self.assertEqual(L.site_of("www.example.co.jp"), "example.co.jp")
+        self.assertEqual(L.site_of("localhost"), "localhost")
+
+    def test_token_segments_are_masked(self):
+        tok = "AbCdEf0123456789ghijKLMNop"
+        d = L.describe(page("T", f"https://app.example.com/magic/{tok}/login", probe(pw=1)))
+        self.assertEqual(d["path"], "/magic/…/login")
+        line = L.check_line(L.scan([page("T", f"https://app.example.com/reset/{tok}", probe(pw=1))]))
+        self.assertNotIn(tok, line)
+        self.assertIn("/reset/…", line)
+        # 数字を含まない長い語は伏せない
+        self.assertEqual(L.masked_path("https://x.example/authentication-settings-pages"),
+                         "/authentication-settings-pages")
+
+    def test_masked_in_json(self):
+        tok = "AbCdEf0123456789ghijKLMNop"
+        rs = L.scan([page("T", f"https://app.example.com/login/{tok}", probe(pw=1))])
+        self.assertNotIn(tok, json.dumps(rs))
+
+
+class WaitControl(BrowserTmp):
+    """呼んだ側の検知（祖先の claude）・同じプロファイルの 2 本目・柵の確認の間隔。"""
+
+    def test_second_wait_is_busy(self):
+        self.b.chrome_port = lambda key: 9222
+        first = self.b.login_wait_lock("role-a")
+        self.assertIsNotNone(first)
+        try:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = self.b.cmd_login_wait(argparse.Namespace(timeout=1.0), "role-a")
+            self.assertEqual(code, L.BUSY)
+            self.assertTrue(out.getvalue().startswith("busy:"))
+            self.assertIsNotNone(self.b.login_wait_lock("role-b"))  # ほかのプロファイルは別
+        finally:
+            first.close()
+        again = self.b.login_wait_lock("role-a")
+        self.assertIsNotNone(again)
+        again.close()
+
+    def test_caller_is_claude_ancestor(self):
+        tree = {100: (50, ["bash", "-c", "x"]), 50: (10, ["node", "/opt/claude-code/cli.js"]), 10: (1, ["kitty"])}
+        alive = {"claude": True}
+
+        def argv(pid):
+            if pid == 50 and not alive["claude"]:
+                return None
+            return tree.get(pid, (None, None))[1]
+        self.b.proc = type("P", (), {"argv": staticmethod(argv), "ppid": staticmethod(lambda pid: tree[pid][0])})
+        real = self.b.os.getppid
+        self.b.os.getppid = lambda: 100
+        try:
+            self.assertEqual(self.b.claude_ancestor(), (50, ["node", "/opt/claude-code/cli.js"]))
+            check = self.b.caller_alive_check()
+            self.assertTrue(check())
+            alive["claude"] = False  # 直接の親のシェルが残っていても、claude が終わったら止まる
+            self.assertFalse(check())
+        finally:
+            self.b.os.getppid = real
+
+    def test_caller_falls_back_to_parent(self):
+        tree = {100: (10, ["bash"]), 10: (1, ["sh"])}
+        self.b.proc = type("P", (), {"argv": staticmethod(lambda pid: tree.get(pid, (None, None))[1]),
+                                     "ppid": staticmethod(lambda pid: tree[pid][0])})
+        pp = [100]
+        real = self.b.os.getppid
+        self.b.os.getppid = lambda: pp[0]
+        try:
+            self.assertIsNone(self.b.claude_ancestor())
+            check = self.b.caller_alive_check()
+            self.assertTrue(check())
+            pp[0] = 1  # 親が替わった
+            self.assertFalse(check())
+        finally:
+            self.b.os.getppid = real
+
+    def test_guard_rechecked_at_intervals(self):
+        self.b.chrome_port = lambda key: 9222
+        self.b.caller_alive_check = lambda: (lambda: True)
+        self.b.mark_waiting = lambda on, env=None: None
+        calls = []
+        self.b.show_allowed = lambda env: (calls.append(1), (False, "保護する窓（view.guard）が前面にある", None))[1]
+        self.b.login_pages = lambda port: [page("T", "https://app.example.com/login", probe(pw=1))]
+        clock = Clock()
+        saved = {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)}
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = self.b.cmd_login_wait(argparse.Namespace(timeout=2.0), "role-a", now=clock.now, sleep=clock.sleep)
+        finally:
+            for s, h in saved.items():
+                signal.signal(s, h)
+        self.assertEqual(code, L.TIMEOUT)
+        # 120 秒の間、タブは 2 秒ごと（約 60 回）見るが、柵の確認は 20 秒ごと（7 回ほど）
+        self.assertLessEqual(len(calls), 8)
+        self.assertGreaterEqual(len(calls), 5)
+
+
+class StateCliTag(unittest.TestCase):
+    """mark_waiting の argv を、本物の claude-state（偽の置き場・偽の kitten）に通す。"""
+
+    SID = "sess-login-1"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.d = Path(self.tmp.name)
+        kitten = self.d / "kitten"
+        kitten.write_text("#!/bin/sh\nexit 0\n")
+        kitten.chmod(0o755)
+        self.cfg = self.d / "c.json"
+        self.cfg.write_text("{}")
+        self.env = {"PATH": "/usr/bin:/bin", "HOME": str(self.d), "XDG_RUNTIME_DIR": str(self.d / "run"),
+                    "XDG_STATE_HOME": str(self.d / "state"), "CLAUDE_KITTY_CONFIG": str(self.cfg),
+                    "CLAUDE_KITTY_KITTEN": str(kitten), "KITTY_WINDOW_ID": "7",
+                    "KITTY_LISTEN_ON": "unix:/fake/kitty-1", "CLAUDE_CODE_SESSION_ID": self.SID,
+                    "CLAUDE_STATE_SKIP_NESTED_CHECK": "1"}
+        from kstate import state_dir
+        self.sdir = state_dir(self.env)
+        self.b = load_browser()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def record(self, sid=None):
+        from kstate import load, state_file
+        return load(state_file(self.sdir, sid or self.SID))
+
+    def put(self, sid, updated, state="working"):
+        from kstate import save, state_file
+        save(state_file(self.sdir, sid), {"session_id": sid, "state": state, "window": 7,
+                                          "socket": "unix:/fake/kitty-1", "updated": updated, "main": True,
+                                          "waits": {}, "agents": {}, "seen": False, "role": "dev-a"})
+
+    def test_mark_and_clear_through_real_claude_state(self):
+        self.put(self.SID, 1)
+        self.b.mark_waiting(True, env=self.env)
+        rec = self.record()
+        self.assertEqual(rec["state"], "waiting")
+        self.assertTrue(rec["waits"]["manual:login"]["hold"])
+        self.b.mark_waiting(False, env=self.env)
+        self.assertNotIn("manual:login", self.record()["waits"])
+
+    def test_no_record_is_not_created(self):
+        self.b.mark_waiting(True, env=self.env)
+        self.assertIsNone(self.record())
+
+    def test_other_session_in_pane_is_untouched(self):
+        # /clear や起こし直しのあと: ペインのいまのセッションは別。その記録にも、古い記録にも触れない
+        self.put(self.SID, 1)
+        self.put("sess-new", 5)
+        self.b.mark_waiting(True, env=self.env)
+        self.assertEqual(self.record()["waits"], {})
+        self.assertEqual(self.record("sess-new")["waits"], {})
+        self.assertIsNotNone(self.record())  # 古い記録も消さない
 
 
 if __name__ == "__main__":

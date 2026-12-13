@@ -51,11 +51,14 @@ NOT_RUNNING = 5  # Chrome が動いていない（待っている途中で消え
 TIMEOUT = 6      # 時間切れ（ログイン画面のまま）
 CLOSED = 7       # ログイン画面のタブが閉じられた（ログインできたかは分からないので台帳に書かない）
 ABORTED = 8      # 呼んだ側が終わった・止められた
+LEFT = 9         # ログイン画面から、ログインと関係の無いサイトへ移った（ログインできたか分からないので台帳に書かない）
+BUSY = 10        # 同じプロファイルで、すでに login wait が待っている（2 本目は何もしないで終わる）
 
 SKIP = "skip"              # poll の戻り: Chrome は動いているが、この回は読めなかった
 DEFAULT_TIMEOUT_MIN = 30   # 既定の時間切れ（分）。claude-waitfor の既定の上限と同じ
 POLL_SECONDS = 2.0
 CLEAN_POLLS = 2            # ログイン画面でない、が続いたら抜けたとみなす回数（リダイレクトの途中の一瞬を数えない）
+STICKY_POLLS = 15          # 2 段階認証の語がパスに残っていても、欄の無い画面がこれだけ（約 30 秒）続いたら抜けたとみなす
 GONE_POLLS = 2             # Chrome に届かない、が続いたら消えたとみなす回数
 
 
@@ -71,11 +74,34 @@ def host_of(url):
 
 
 def short_path(url):
-    """表示用のパス（クエリと # の後ろは出さない: OAuth の state・SAMLRequest などの値が入るため）。"""
+    """URL のパス（クエリと # の後ろは除く: OAuth の state・SAMLRequest などの値が入るため）。判定に使う形。"""
     try:
         return urlparse(url or "").path or "/"
     except ValueError:
         return "/"
+
+
+TOKENISH = re.compile(r"(?=[^/]*[0-9])[A-Za-z0-9_\-.~%+=]{24,}")  # 数字を含むものだけ（長い英単語の区切りは伏せない）
+
+
+def masked_path(url):
+    """表示用のパス: 長いトークンらしい区切り（24 文字以上の英数字など）は … に伏せる（パスワード再設定・
+    ログイン用のリンクのトークンを、出力と AI の記録に残さないため）。"""
+    return "/".join("…" if TOKENISH.fullmatch(seg) else seg for seg in short_path(url).split("/"))
+
+
+# 2 段ある国別のドメイン（example.co.jp の co.jp など）。登録できるドメインを、公開の一覧なしで近似するため
+SECOND_LEVEL = frozenset({"co", "ac", "ne", "or", "go", "ed", "gr", "lg", "com", "net", "org", "gov", "edu"})
+
+
+def site_of(host):
+    """登録できるドメインの近似（mail.google.com → google.com、a.example.co.jp → example.co.jp）。"""
+    parts = (host or "").lower().strip(".").split(".")
+    if len(parts) <= 2:
+        return ".".join(parts)
+    if len(parts[-1]) == 2 and parts[-2] in SECOND_LEVEL:
+        return ".".join(parts[-3:])
+    return ".".join(parts[-2:])
 
 
 def normalize_hosts(hosts):
@@ -117,8 +143,19 @@ def mfa_segment(url):
 
 def still_logging_in(result, url, login_hosts):
     """ログイン画面と判定されなくても、ログインの手順の途中とみなすか（wait の中だけ）: ログイン画面と同じホストで、
-    パスにログインの語か 2 段階認証の語が残っている（欄の名前で拾えない 2 段階認証・確認の画面で、早く done にしない）。"""
-    return bool(result.get("host") in login_hosts and (login_segment(url) or mfa_segment(url)))
+    パスに 2 段階認証の語が残っている（欄の名前で拾えない 2 段階認証の画面で、早く done にしない）。
+    ログインの語（auth・session・sso など）は見ない: ログインのあとのページのパスにも残るサイトがあり
+    （全部のパスが /auth/ で始まるものなど）、そこで時間切れまで終わらなくなるため。上限は wait の STICKY_POLLS。"""
+    return bool(result.get("host") in login_hosts and mfa_segment(url))
+
+
+def related(host, login_hosts, origin_hosts):
+    """抜けた先のホストが、ログインの続きと言えるか: ログイン画面のホスト・その登録できるドメインの仲間・
+    頼んだ時点で開いていた元のサイト（タブと、ログインのタブの戻る履歴のホスト）とその仲間のどれか。"""
+    if not host:
+        return False
+    sites = {site_of(h) for h in list(login_hosts) + list(origin_hosts) if h}
+    return host in login_hosts or host in origin_hosts or site_of(host) in sites
 
 
 def _count(probe, name):
@@ -158,7 +195,7 @@ def describe(page, extra_hosts=()):
     url = page.get("url") or ""
     login, why = classify(url, page.get("probe"), extra_hosts)
     # パスはログイン画面のタブにだけ出す（ほかのタブのパスにトークンなどが入っていても記録に残さない）
-    return {"id": page.get("id"), "host": host_of(url), "path": short_path(url) if login else None,
+    return {"id": page.get("id"), "host": host_of(url), "path": masked_path(url) if login else None,
             "login": login, "reason": why,
             "front": ((page.get("probe") or {}).get("visible") == "visible")}
 
@@ -192,21 +229,27 @@ def wait(poll, show, now, sleep, timeout, parent_alive=lambda: True, extra_hosts
     SKIP。SKIP は数えずに次の回へ）。
     show(result) は人の前に出して頼む（出せたら True。保護する窓が前面などで出せなければ False で、次の回に呼び直す）。
     抜けた判定: 頼んだタブがまだあり、ログイン画面でない、が CLEAN_POLLS 回続いた。台帳に書くのは、ログイン画面の
-    ホストと抜けた先のホスト（同じなら 1 つ）。頼んだタブが消え、ほかにログイン画面のタブも無ければ CLOSED
+    ホストと抜けた先のホスト（同じなら 1 つ）。抜けた先がログインと関係の無いサイト（related() でない）なら LEFT で、
+    台帳には書かない。頼んだタブが消え、ほかにログイン画面のタブも無ければ CLOSED
     （ログインのポップアップが自分で閉じたのか、人が閉じたのか見分けられないので、台帳には書かない）。
     """
     pages = poll()
-    if pages is None:
+    if pages is None or pages is SKIP:
         say("gone: このプロファイルの Chrome が動いていない")
         return NOT_RUNNING, []
     target = first_login(scan(pages, extra_hosts))
     if target is None:
         say(check_line(scan(pages, extra_hosts)))
         return NONE, []
+    # 頼んだ時点で開いていた元のサイト（抜けた先が、ログインと関係の無いサイトかを見分けるため。ホストだけ持つ）
+    origin = {host_of(p.get("url")) for p in pages} - {None}
+    for p in pages:
+        if p.get("id") == target["id"]:
+            origin |= {h for h in (p.get("hist") or []) if isinstance(h, str) and h}
     deadline = now() + timeout
     asked = False
     login_hosts = []
-    clean = gone = 0
+    clean = gone = sticky = 0
     while True:
         if target["host"] not in login_hosts:
             login_hosts.append(target["host"])
@@ -232,22 +275,27 @@ def wait(poll, show, now, sleep, timeout, parent_alive=lambda: True, extra_hosts
         results = scan(pages, extra_hosts)
         cur = next((r for r in results if r["id"] == target["id"]), None)
         if cur is not None and cur["login"]:
-            clean, target = 0, cur      # 同じタブでログインの手順が進んでいる（IdP に移ったなど）
+            clean, sticky, target = 0, 0, cur  # 同じタブでログインの手順が進んでいる（IdP に移ったなど）
             continue
         if cur is None:
             other = first_login(results)
             if other is not None:
-                clean, target = 0, other  # ログインが別のタブ（ポップアップなど）に移った
+                clean, sticky, target = 0, 0, other  # ログインが別のタブ（ポップアップなど）に移った
                 continue
             say(f"closed: {target['host']} のログイン画面のタブが閉じられた（ログインできたかは分からないので、"
                 "台帳には書かない）")
             return CLOSED, []
         url = next((p.get("url") for p in pages if p.get("id") == target["id"]), "")
-        if still_logging_in(cur, url, login_hosts):
+        sticky += 1
+        if sticky < STICKY_POLLS and still_logging_in(cur, url, login_hosts):
             clean = 0
             continue
         clean += 1
         if clean >= CLEAN_POLLS:
+            if cur["host"] and not related(cur["host"], login_hosts, origin):
+                say(f"left: {target['host']} のログイン画面から、関係の無いサイト（{cur['host']}）へ移った"
+                    "（ログインできたかは分からないので、台帳には書かない）")
+                return LEFT, []
             hosts = list(login_hosts)
             if cur["host"] and cur["host"] not in hosts:
                 hosts.append(cur["host"])

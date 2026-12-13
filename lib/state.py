@@ -63,6 +63,10 @@ def valid_session_id(sid):
 
 
 MANUAL_TAG = re.compile(r"[a-z0-9_-]{1,32}")
+# ターンの規則（次のターンで外す）と、人がペインに打ったときの外し方の対象にしない tag。外れるのは、付けた側の
+# manual-clear と SessionStart の掃除だけ。claude-browser login wait（上限つきで必ず終わり、終わりに外す）の印で、
+# 待っている間にほかのセッションからのメッセージや人の入力でターンが始まっても、ログインを頼んだ印を消さないため
+HELD_TAGS = ("login",)
 
 
 def manual_key(tag):
@@ -275,7 +279,7 @@ def transition(prev, event, payload, now):
         if rec["main"] or rec.get("quiet"):
             return
         for w in waits.values():
-            if w.get("agent") is None and w.get("kind") == "manual":
+            if w.get("agent") is None and w.get("kind") == "manual" and not w.get("hold"):
                 w["older"] = True
 
     if event == "UserPromptSubmit":
@@ -289,7 +293,7 @@ def transition(prev, event, payload, now):
             # hook で外す（背景の作業の完了の通知や、他のセッションからの依頼でも UserPromptSubmit は来るため）。
             # 手の「問いを残した」は、人が打ったときはすぐ外す（そうでなければ、このターンの Stop で外す）
             human = not _system_prompt(payload.get("prompt"))
-            drop(lambda k, w: w.get("agent") is None and (human or w.get("kind") != "manual"))
+            drop(lambda k, w: w.get("agent") is None and not w.get("hold") and (human or w.get("kind") != "manual"))
             if human:
                 # 人が打った時刻は一覧が無くても残す（前のターンの判定が、この入力より後に届いたときに stale にするため）。
                 # 比べる項目には入れない: これだけで記録を書き直さない（ターンの途中の入力では残らないが、そのターンを
@@ -391,7 +395,9 @@ def transition(prev, event, payload, now):
         elif nt is None or nt == "permission_prompt":
             # matcher で絞って登録するので、種類が書かれていない通知は許可の待ちと見なす。
             # PermissionRequest で既に数えている（約 6 秒前に来る）か、より強い理由があれば足さない
-            if any(w.get("kind") in ("permission", "ask", "manual") for k, w in waits.items()):
+            # 印（hold）は待ちの理由として数えない: 印が外れたあとも許可の待ちが残るように
+            if any(w.get("kind") in ("permission", "ask") or (w.get("kind") == "manual" and not w.get("hold"))
+                   for k, w in waits.items()):
                 return None
             waits[f"permnote:{a or 'main'}"] = {"kind": "permission", "agent": a, "at": now}
         elif nt in WAIT_NOTIFICATIONS:
@@ -402,6 +408,8 @@ def transition(prev, event, payload, now):
         # tag つき（claude-state waiting --tag login など）は別の鍵に持つ: 外すとき（manual-clear）に、担当が
         # 自分で付けた手の待ちまで外さないため。外れ方（人が打てば外れる・次のターンの Stop で外れる）は同じ
         waits[manual_key(payload.get("tag"))] = {"kind": "manual", "agent": None, "at": now}
+        if payload.get("tag") in HELD_TAGS:
+            waits[manual_key(payload.get("tag"))]["hold"] = True
     elif event == "manual-clear":
         if waits.pop(manual_key(payload.get("tag")), None) is None:
             return None
