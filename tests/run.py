@@ -4045,6 +4045,7 @@ SIDE_TESTS = {
     "doctor_test": "Doctor",
     "launch_test": "Launch",
     "browser_test": "Browser",
+    "browser_login_test": "BrowserLogin",
     "macos_test": "Mac",
     "relay_test": "Relay",
     "presence_test": "Presence",

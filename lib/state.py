@@ -62,6 +62,42 @@ def valid_session_id(sid):
     return isinstance(sid, str) and bool(re.fullmatch(r"[A-Za-z0-9_-]{1,128}", sid))
 
 
+MANUAL_TAG = re.compile(r"[a-z0-9_-]{1,32}")
+# ターンの規則（次のターンで外す）と、人がペインに打ったときの外し方の対象にしない tag。外れるのは、付けた側の
+# manual-clear と SessionStart の掃除だけ。claude-browser login wait（上限つきで必ず終わり、終わりに外す）の印で、
+# 待っている間にほかのセッションからのメッセージや人の入力でターンが始まっても、ログインを頼んだ印を消さないため
+HELD_TAGS = ("login",)
+HOLD_DEFAULT_SECONDS = 31 * 60  # 期限を渡されなかったときの印の期限（login wait の既定の上限 30 分 + 余裕）
+
+
+def stale_holds(prev, now, alive):
+    """印（hold）のうち、もう効かないものの鍵の一覧: 期限（expires）が無い・過ぎた、または付けたプロセス（pid と
+    起動時刻 pstart）がもういない。alive(pid, pstart) は呼ぶ側が渡す（このモジュールは純粋に保つ）。
+    印を付けた login wait が SIGKILL・OOM で落ちた、終わりの --clear が捨てられた、などで印が残り続けないため。"""
+    waits = (prev or {}).get("waits")
+    if not isinstance(waits, dict):
+        return []
+    out = []
+    for k, w in waits.items():
+        if not isinstance(w, dict) or not w.get("hold"):
+            continue
+        exp = w.get("expires")
+        if not isinstance(exp, (int, float)) or isinstance(exp, bool) or exp < now:
+            out.append(k)
+        elif isinstance(w.get("pid"), int) and not alive(w["pid"], w.get("pstart")):
+            out.append(k)
+    return out
+
+
+def manual_key(tag):
+    """手の待ちの鍵: tag が無ければ "manual"、あれば "manual:<tag>"（tag は英小文字・数字・- _ の 32 文字まで）。"""
+    if tag is None or tag == "":
+        return "manual"
+    if not isinstance(tag, str) or not MANUAL_TAG.fullmatch(tag):
+        raise ValueError(f"待ちの tag は英小文字・数字・- _ の 32 文字まで: {tag!r}")
+    return f"manual:{tag}"
+
+
 def _agent(payload):
     a = payload.get("agent_id")
     return a if isinstance(a, str) and a else None
@@ -236,6 +272,12 @@ def transition(prev, event, payload, now):
     rec = normalize(prev)
     a = _agent(payload)
     waits, agents = rec["waits"], rec["agents"]
+    for k in payload.get("_stale_holds") or []:
+        # もう効かない印（呼ぶ側が stale_holds で調べた）: ふつうの手の待ちに戻す（このあとの規則で外れる）
+        w = waits.get(k)
+        if isinstance(w, dict):
+            for f in ("hold", "expires", "pid", "pstart"):
+                w.pop(f, None)
     tuid = payload.get("tool_use_id") if isinstance(payload.get("tool_use_id"), str) else None
     tool = payload.get("tool_name")
 
@@ -263,7 +305,7 @@ def transition(prev, event, payload, now):
         if rec["main"] or rec.get("quiet"):
             return
         for w in waits.values():
-            if w.get("agent") is None and w.get("kind") == "manual":
+            if w.get("agent") is None and w.get("kind") == "manual" and not w.get("hold"):
                 w["older"] = True
 
     if event == "UserPromptSubmit":
@@ -277,7 +319,7 @@ def transition(prev, event, payload, now):
             # hook で外す（背景の作業の完了の通知や、他のセッションからの依頼でも UserPromptSubmit は来るため）。
             # 手の「問いを残した」は、人が打ったときはすぐ外す（そうでなければ、このターンの Stop で外す）
             human = not _system_prompt(payload.get("prompt"))
-            drop(lambda k, w: w.get("agent") is None and (human or w.get("kind") != "manual"))
+            drop(lambda k, w: w.get("agent") is None and not w.get("hold") and (human or w.get("kind") != "manual"))
             if human:
                 # 人が打った時刻は一覧が無くても残す（前のターンの判定が、この入力より後に届いたときに stale にするため）。
                 # 比べる項目には入れない: これだけで記録を書き直さない（ターンの途中の入力では残らないが、そのターンを
@@ -336,8 +378,10 @@ def transition(prev, event, payload, now):
     elif event == "PreToolUse":
         busy()
         # armed は PR #1 の版が書いた印（前の版の記録を読んだときのため。今の版は書かない）
-        if a is None and ((waits.get("manual") or {}).get("older") or (waits.get("manual") or {}).get("armed")):
-            del waits["manual"]  # 手の待ちを付けたターンの後で、本体が動き始めた
+        # 手の待ちを付けたターンの後で、本体が動き始めた（名前つきの手の待ち manual:<tag> も同じ）
+        if a is None:
+            drop(lambda k, w: w.get("agent") is None and w.get("kind") == "manual"
+                 and (w.get("older") or w.get("armed")))
         key = _perm_key(a, payload)
         # 許可を待っていたエージェントが別のツールを呼び始めた = その許可は片付いた（断られたなど）
         drop(lambda k, w: w.get("agent") == a and w.get("kind") in ("permission", "notify") and k != key
@@ -377,7 +421,9 @@ def transition(prev, event, payload, now):
         elif nt is None or nt == "permission_prompt":
             # matcher で絞って登録するので、種類が書かれていない通知は許可の待ちと見なす。
             # PermissionRequest で既に数えている（約 6 秒前に来る）か、より強い理由があれば足さない
-            if any(w.get("kind") in ("permission", "ask") or k == "manual" for k, w in waits.items()):
+            # 印（hold）は待ちの理由として数えない: 印が外れたあとも許可の待ちが残るように
+            if any(w.get("kind") in ("permission", "ask") or (w.get("kind") == "manual" and not w.get("hold"))
+                   for k, w in waits.items()):
                 return None
             waits[f"permnote:{a or 'main'}"] = {"kind": "permission", "agent": a, "at": now}
         elif nt in WAIT_NOTIFICATIONS:
@@ -385,7 +431,20 @@ def transition(prev, event, payload, now):
         else:
             return None
     elif event == "manual-waiting":
-        waits["manual"] = {"kind": "manual", "agent": None, "at": now}
+        # tag つき（claude-state waiting --tag login など）は別の鍵に持つ: 外すとき（manual-clear）に、担当が
+        # 自分で付けた手の待ちまで外さないため。外れ方（人が打てば外れる・次のターンの Stop で外れる）は同じ
+        waits[manual_key(payload.get("tag"))] = {"kind": "manual", "agent": None, "at": now}
+        if payload.get("tag") in HELD_TAGS:
+            exp = payload.get("expires")
+            w = waits[manual_key(payload.get("tag"))]
+            w.update(hold=True, expires=exp if isinstance(exp, (int, float)) and not isinstance(exp, bool)
+                     else now + HOLD_DEFAULT_SECONDS)
+            if isinstance(payload.get("pid"), int) and not isinstance(payload.get("pid"), bool):
+                w["pid"] = payload["pid"]
+                w["pstart"] = payload.get("pstart")
+    elif event == "manual-clear":
+        if waits.pop(manual_key(payload.get("tag")), None) is None:
+            return None
     elif event == "seen":
         # ユーザーがペインを見た（フォーカスを移した）。done だけが idle になる
         if derive(rec) != "done":

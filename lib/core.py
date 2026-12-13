@@ -151,10 +151,15 @@ def check_layout(windows):
         raise LookupError("kitty の隣接情報 (neighbors) が無く、ペインの位置を計算できない")
 
 
-def ledger_touch(ledger, key, now, url=None, session=None, pane_vars=None, note=None):
-    """プロファイル台帳を更新した新しい dict を返す（どのプロファイルが何に使われ、どこにログイン済みか）。"""
-    out = dict(ledger or {})
-    e = dict(out.get(key) or {"created": now, "notes": []})
+def ledger_touch(ledger, key, now, url=None, session=None, pane_vars=None, note=None, logins=None):
+    """プロファイル台帳を更新した新しい dict を返す（どのプロファイルが何に使われ、どこにログイン済みか）。
+
+    logins はホストの一覧（claude-browser login wait が、ログイン画面を抜けたときに渡す）。entry の "logins" に
+    {ホスト: 日時} で書き、同じホストは積まずに日時だけ置き換える（人が note で書いた notes には触れない）。
+    台帳に書くのはホストと日時だけ（URL のパス・アカウント名・cookie は書かない）。"""
+    out = dict(ledger) if isinstance(ledger, dict) else {}
+    old = out.get(key)
+    e = dict(old) if isinstance(old, dict) else {"created": now, "notes": []}
     e["last_used"] = now
     if url:
         e["last_url"] = url
@@ -163,6 +168,14 @@ def ledger_touch(ledger, key, now, url=None, session=None, pane_vars=None, note=
     if pane_vars:
         e["pane"] = {k: v for k, v in pane_vars.items() if k in ("role", "slot")}
     if note:
-        e["notes"] = list(e.get("notes", [])) + [f"{now} {note}"]
+        notes = e.get("notes")
+        e["notes"] = (list(notes) if isinstance(notes, list) else []) + [f"{now} {note}"]
+    if logins:
+        cur = e.get("logins")
+        cur = dict(cur) if isinstance(cur, dict) else {}
+        for host in logins:
+            if isinstance(host, str) and host:
+                cur[host] = now
+        e["logins"] = cur
     out[key] = e
     return out

@@ -3,6 +3,10 @@
 
   claude-state hook EVENT        Claude Code の hook から呼ぶ（stdin に hook の JSON）。決して失敗しない
   claude-state waiting           「ふつうの文で問いを残した」と手で付ける（人が打てば working に戻り、次のターンで呼び直さなければその終わりで消える）
+  claude-state waiting --tag T [--clear]   名前つきの手の待ちを付ける・外す（--clear は同じ tag のものだけ。tag を省いた
+                                 --clear は手の待ちを外す）。外れ方は手の待ちと同じだが、tag login（claude-browser login wait）
+                                 はターンの規則と人の入力では外れず、--clear と SessionStart でだけ外れる。tag つきは、記録が無い・
+                                 ペインのいまのセッションと違うときは何もしない
   claude-state get [SESSION_ID]  状態を 1 語で出す（記録が無ければ空）
   claude-state paint SESSION_ID TEXT   TEXT を状態の色で出す（ステータス行用）
   claude-state list [--json] [--all]   統括用。1 行 1 セッションで role・状態・続いている時間
@@ -34,7 +38,7 @@ from config import kitten_path, load_state_config  # noqa: E402
 from kstate import (Kitten, all_states, alive, load, refresh_marks, save, session_lock, state_dir,  # noqa: E402
                     state_file, state_lock, turn_origin)
 from state import (DEFAULT_BASE, background_for, claude_pid, find_window, format_list, list_rows,  # noqa: E402
-                   is_notice, merge_colors, merge_notice, merge_subagent_colors, nested_claude, paint, subagent_summary, parse_hook_input, repaint_ops, transition, valid_session_id,
+                   is_notice, merge_colors, merge_notice, merge_subagent_colors, nested_claude, paint, subagent_summary, parse_hook_input, repaint_ops, stale_holds, transition, valid_session_id,
                    viewing)
 
 KITTEN_TIMEOUT = 2.0
@@ -117,10 +121,18 @@ def apply(event, payload, env, now=None):
     wid, sock = p
     d = state_dir(env)
     sid = payload.get("session_id")
-    if not sid and event == "manual-waiting":
+    if not sid and event in ("manual-waiting", "manual-clear"):
         sid = env.get("CLAUDE_CODE_SESSION_ID") or session_for_window(d, wid, sock)
     if not valid_session_id(sid):
         return "no session id"
+    if event in ("manual-waiting", "manual-clear") and payload.get("tag"):
+        # tag つき（背景で走るツールが付け外しする印）: 付けたあとで /clear や起こし直しでペインのセッションが替わって
+        # いれば、いまのセッションの記録に触れず、ほかの記録も消さない。記録の無い所に印だけの記録を作らない
+        cur = session_for_window(d, wid, sock)
+        if cur is None or not load(state_file(d, sid)):
+            return "no record"
+        if cur != sid:
+            return "other session"
     with session_lock(d, sid) as got:
         if not got:
             log_error(env, event, "セッションのロックを 5 秒で取れず、このイベントを捨てた")
@@ -164,6 +176,9 @@ def _apply(event, payload, env, now, d, sid, wid, sock, hooked=True):
         origin, body = turn_origin(payload["transcript_path"])
         if origin == "peer" and body and is_notice(None, conf(env)["notice"], body=body):
             payload = dict(payload, _notice_turn=True)
+    dead = stale_holds(prev, now, hold_alive)
+    if dead:
+        payload = dict(payload, _stale_holds=dead)  # 期限切れ・付けたプロセスがいない印は、ふつうの手の待ちとして扱う
     new = transition(prev, event, payload, now)
     if new is None:
         return "unchanged"  # ほとんどの PostToolUse はここで終わる（祖先をたどる前に、速く）
@@ -238,6 +253,14 @@ def _apply(event, payload, env, now, d, sid, wid, sock, hooked=True):
             if got:
                 refresh_marks(kit, d, c["left"])
     return new["state"]
+
+
+def hold_alive(pid, pstart):
+    """印を付けたプロセスがまだ動いているか（pid の使い回しは起動時刻で見分ける。起動時刻が読めなければ pid だけ）。"""
+    import proc
+    if not proc.alive(pid):
+        return False
+    return pstart is None or proc.start_time(pid) in (None, pstart)
 
 
 def pane_bg(env, role, state, c):
@@ -545,7 +568,11 @@ def main(argv=None):
     ap = argparse.ArgumentParser(prog="claude-state")
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("hook"); p.add_argument("event")
-    sub.add_parser("waiting")
+    p = sub.add_parser("waiting")
+    p.add_argument("--tag", help="名前つきの手の待ち（英小文字・数字・- _）。外すときに、ほかの手の待ちを外さない")
+    p.add_argument("--clear", action="store_true", help="付けた手の待ち（--tag ならその tag のもの）を外す")
+    p.add_argument("--until", type=float, help="tag login の印の期限（UNIX 時刻）。過ぎたら、ふつうの手の待ちとして外れる")
+    p.add_argument("--pid", type=int, help="tag login の印を付けたプロセス。いなくなったら、ふつうの手の待ちとして外れる")
     p = sub.add_parser("get"); p.add_argument("session", nargs="?")
     p = sub.add_parser("paint"); p.add_argument("session"); p.add_argument("text")
     p = sub.add_parser("list"); p.add_argument("--json", action="store_true")
@@ -563,7 +590,19 @@ def main(argv=None):
     if args.cmd == "hook":
         return cmd_hook(args.event, env)
     if args.cmd == "waiting":
-        r = apply("manual-waiting", {}, env)
+        from state import manual_key
+        try:
+            manual_key(args.tag)
+        except ValueError as e:
+            print(f"claude-state: {e}", file=sys.stderr)
+            return 1
+        payload = {"tag": args.tag} if args.tag else {}
+        if args.until is not None:
+            payload["expires"] = args.until
+        if args.pid is not None:
+            import proc
+            payload.update(pid=args.pid, pstart=proc.start_time(args.pid))
+        r = apply("manual-clear" if args.clear else "manual-waiting", payload, env)
         print(r)
         return 0
     if args.cmd == "get":
