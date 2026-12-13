@@ -5,7 +5,8 @@
   claude-mode set active|sleep [--reason TEXT]
                                        手で切り替える（状態・色・ログの行は合図と同じ。指示の文を stdout に出す）
   claude-mode hook UserPromptSubmit|SessionStart
-                                       Claude Code の hook（stdin に hook の JSON）。設定 mode.role のペインでだけ働く。
+                                       Claude Code の hook（stdin に hook の JSON）。モードは設定 mode.role のペインでだけ働く。
+                                       SessionStart では、dev-workflow のスキルがあれば要約・起動し直しのあとに知らせを出す。
                                        何が起きても exit 0
 
 設定は config.json の mode の節（docs/mode.md）。終了コード: 0 = できた、1 = 設定が無い・書けない、2 = 引数の誤り。

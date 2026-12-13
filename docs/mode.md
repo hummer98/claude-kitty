@@ -6,7 +6,8 @@
 
 - claude-kitty が持つのは仕組みだけ。**モードごとに何をするか（指示の本文）は持たない。** 本文はプロジェクトの側のファイルに書き、場所を設定 `mode.files` で渡す（claude-mode は読むだけ）。
 - 判定はコマンド型の hook の中だけで行う（Python 3 の標準ライブラリ。AI は使わない）。何が起きても exit 0 で、入力は止めない。
-- 入れるかは任意。`tools/install.sh --hooks=mode` と明示したときだけ hook が入る（`--all` には入らない）。設定 `mode` の節が無ければ、hook を入れても何もしない（別の端末で同じリポジトリを使っても害が無い）。
+- 入れるかは任意。`tools/install.sh --hooks=mode` と明示したときだけ hook が入る（`--all` には入らない）。設定 `mode` の節が無ければ、モードについては hook を入れても何もしない（別の端末で同じリポジトリを使っても害が無い）。
+- 同じ SessionStart の hook は、開発の流れのスキル（dev-workflow）を入れた端末で、要約・起動し直しのあとに読み直しの知らせを出す（下の「開発の流れの知らせ」。設定 `mode` の節は要らない）。
 
 ## 使い方
 
@@ -61,6 +62,20 @@ claude-mode set sleep --reason "手で切り替え"   # 手で切り替える（
 [claude-mode] いまのモードは sleep です（2026-11-30 05:10 JST から、合図「おやすみ」）。次の指示に従ってください:
 …
 ```
+
+## 開発の流れの知らせ（dev-workflow）
+
+開発の流れの手引き（[`contrib/skills/dev-workflow/SKILL.md`](../contrib/skills/dev-workflow/SKILL.md)、[PRACTICES.md](../PRACTICES.md) の 4.）は、仕事を受けたときにスキルとして読まれる。会話の要約のあとは読んだことが会話から消え、起動し直しのあとは途中の仕事の経路やゴールの場所を取りこぼしやすい。そこで `claude-mode hook SessionStart` が、その 2 つのときだけ、手引きの場所を 1 回会話に渡す（止めず、知らせるだけ）。
+
+```
+[dev-workflow] コードを変える仕事の途中なら、開発の流れの手引き（dev-workflow のスキル: ~/.claude/skills/dev-workflow/SKILL.md）を読み直す。確認するもの: いまの仕事の経路／ゴールの場所（通常のとき）／タスクリストに載せた「あとでやる仕事」が残っているか。
+```
+
+- 出すのは SessionStart の source が `compact` と `resume` のときだけ。`startup`・`clear`（新しい会話の頭）では出さない。
+- 出す先は全部のセッション（役割で絞らない。設定 `mode` の節も要らない）。開発をしないセッションにも出るので、文は短く「途中なら」で始めている。サブエージェント（入力に `agent_id`）では出さない。
+- スキルを入れていない端末では何も出さない。見るのは `$CLAUDE_CONFIG_DIR/skills/dev-workflow/SKILL.md`（`CLAUDE_CONFIG_DIR` が無ければ `~/.claude/skills/…`）。symlink で入れたもの（SETUP.md の手順）は、たどった先が普通のファイルなら入っているとみる。切れた symlink は入っていないとみる。止めるには、そのスキルを外す（専用の設定は無い）。
+- `mode.role` のペインでモードの文と両方が出るときは、1 つの `additionalContext` にモードの文・知らせの順で空行をはさんでまとめる（hook の stdout の JSON は 1 つ）。片方の組み立てで例外が起きても、もう片方は出し、例外は `errors.log`（下の「記録」）に残す。
+- hook を入れるのは `--hooks=mode`（下の「hook の登録」）。モードを使わない端末でも、知らせだけのために入れてよい（設定 `mode` の節が無ければ、モードについては何もしない）。
 
 ## 色
 

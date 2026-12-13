@@ -13,7 +13,8 @@
 #                      設定 model_policy.enabled も要る。docs/config.md）、suffix = claude-prompt-suffix（文の最後の略号
 #                      wdt・opt などの意味を足す。--hooks=suffix と明示したときだけ。docs/prompt-suffix.md）、
 #                      waits = claude-waits（登録中の待ちをセッションに見せる。--hooks=waits と明示したときだけ。docs/waits.md）、
-#                      mode = claude-mode（ユーザーの活動のモード active / sleep。--hooks=mode と明示したときだけ。docs/mode.md）
+#                      mode = claude-mode（ユーザーの活動のモード active / sleep と、dev-workflow のスキルの知らせ。
+#                      --hooks=mode と明示したときだけ。docs/mode.md）
 #   --kitty            kitty.conf の末尾に「include <リポジトリ>/kitty/claude-kitty.conf」を足し、
 #                      watcher・claude3.session・open-actions.conf のリンクを ~/.config/kitty に張る
 #   --systemd          contrib/systemd のユニットを ~/.config/systemd/user に写して enable --now（Linux だけ）
