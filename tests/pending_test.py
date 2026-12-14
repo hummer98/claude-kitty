@@ -427,7 +427,8 @@ class Config(unittest.TestCase):
         self.assertIn('{"pending": [', text)
         self.assertIn("判断待ち", text)
         # 誤りの事例から足した決まり（docs/pending.md の「指示文を直すとき」）。言い換えるときはここも直す
-        for rule in ("報告・申し送り", "第三者", "説明のために引いただけ", "前の問い", "保留にした", "決めることはありません"):
+        for rule in ("報告・申し送り", "第三者", "説明のために引いただけ", "前の問い", "保留にした", "決めることはありません",
+                     "答えを前提にしなければ", "全部終えた", "1 件だけの締め"):
             self.assertIn(rule, text)
 
     def test_judge_examples_fixture(self):
