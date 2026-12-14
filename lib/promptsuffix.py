@@ -119,7 +119,8 @@ WORDS = {
         "at_tail": "最後の「{tokens}」", "at_lead": "頭の「{tokens}」", "and": "と",
         "notice": "略号 {tokens} を適用",
         "sep": "・",
-        "numbering": "案・判断・指摘の一覧には番号を振る（ユーザーが「desc 2」のように番号で指せるように）。",
+        "numbering": "案・判断・指摘の一覧には番号を振る（ユーザーが「desc 2」のように番号で指せるように）。"
+                     "答え方の説明（「1 と返してください」など）は書かない。",
         "shot": "最新: {path}（{clock}、{age}）。",
         "shot_old": "新しいスクリーンショットは無い（{limit}以内のもの。最新は {path}、{clock}、{age}）。ユーザーに確認する。",
         "shot_none": "スクリーンショットが見つからなかった（探した場所: {dirs}）。ユーザーに置き場を確認する。",
@@ -132,7 +133,7 @@ WORDS = {
         "notice": "Shorthand {tokens} applied",
         "sep": ", ",
         "numbering": "Number the items of any list of options, decisions or findings (so the user can point at one "
-                     "with \"desc 2\").",
+                     "with \"desc 2\"). Do not explain how to answer (\"reply with 1\" and the like).",
         "shot": "Latest: {path} ({clock}, {age}).",
         "shot_old": "No recent screenshot (none within {limit}; the latest is {path}, {clock}, {age}). Ask the user.",
         "shot_none": "No screenshot found (looked in: {dirs}). Ask the user where it is.",
