@@ -1,9 +1,11 @@
 """Claude Code のステータス行（statusLine の command）の 1 行を作る（bin/claude-statusline）。
 
-  名前 | モデル | ctx 380k | sub: 2 | wait: 1 | 2d4h 41.2%
+  モデル | ctx 380k | sub: 2 | wait: 1 | 2d4h 41.2%
 
-- 名前: stdin の session_name（無ければ <設定の置き場>/sessions/*.json の name を session_id で探す）。
-  claude-state の記録の状態の色で塗る（claude-state paint と同じ）。
+- 名前: 設定 statusline.name が true のときだけ先頭に出す（既定は出さない。Claude Code が入力欄の枠にセッション名を
+  出すので重なる）。stdin の session_name（無ければ <設定の置き場>/sessions/*.json の name を session_id で探す）。
+  claude-state の記録の状態の色で塗る（claude-state paint と同じ）。ほかの区切りが無いときは設定によらず出す。
+  出さなくても、週の使用量を出す相手の判定には名前を使う。
 - ctx: いまの会話の長さ（文脈に入っているトークンの数）。stdin の context_window から読む（current_usage の
   input + cache_creation + cache_read。無ければ total_input_tokens）。context_window の無い古い Claude Code では
   transcript_path の最後の usage から読む。
@@ -196,7 +198,9 @@ def wants_weekly(roles, name, record_role):
 
 
 def build(data, env, now, conf, state=None, config_error=False):
-    """1 行を作る。state は claude-state の {"record", "colors", "subagent_colors"}（無ければ色も sub も無し）。"""
+    """1 行を作る。state は claude-state の {"record", "colors", "subagent_colors"}（無ければ色も sub も無し）。
+    名前は conf["name"] が真のときだけ先頭に出す（ほかの区切りが無いときは設定によらず出す）。名前を出さなくても、
+    週の使用量を出す相手の判定（weekly_roles）には名前を使う。"""
     segs = []
     try:
         name = session_name(data, env)
@@ -210,7 +214,6 @@ def build(data, env, now, conf, state=None, config_error=False):
             shown = paint(shown, rec["state"], state["colors"])
         except Exception:  # noqa: BLE001
             pass
-    segs.append(shown)
     model = data.get("model")
     model = model.get("display_name") if isinstance(model, dict) else None
     if isinstance(model, str) and model:
@@ -239,6 +242,10 @@ def build(data, env, now, conf, state=None, config_error=False):
         add(lambda: status_line(env, role))
     if wants_weekly(conf["weekly_roles"], name, role):
         add(lambda: weekly_segment(data, now, conf))
+    # 名前は既定では出さない（Claude Code が入力欄の枠に出すので重なる）。ほかの区切りが 1 つも無いときだけは出す
+    # （空の行では何が起きたか分からないため）。「設定の誤り」は区切りに数えない
+    if conf.get("name") or not segs:
+        segs.insert(0, shown)
     if config_error:
         segs.append("設定の誤り（claude-kitty doctor）")
     return SEP.join(segs)

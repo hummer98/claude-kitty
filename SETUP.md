@@ -204,7 +204,7 @@ printf '%s%s%s' "$name" "${subs:+ | $subs}" "${relay:+ | $relay}"
 
 ### ステータス行に claude-statusline を使う（任意）
 
-上の例を自分で書く代わりに、同梱の `bin/claude-statusline`（python3 だけ。jq は要らない）を使えます。名前（状態の色）・モデル・いまの会話の長さ（`ctx 380k`）・`sub: N`・統括だけ週の使用量（残り時間と %）を 1 行で出します。中身・色・設定は [docs/statusline.md](docs/statusline.md)。
+上の例を自分で書く代わりに、同梱の `bin/claude-statusline`（python3 だけ。jq は要らない）を使えます。モデル・いまの会話の長さ（`ctx 380k`）・`sub: N`・統括だけ週の使用量（残り時間と %）を 1 行で出します。セッション名（状態の色）は既定では出しません（Claude Code が入力欄の枠に出すため）。出すなら設定 `"statusline": {"name": true}`。中身・色・設定は [docs/statusline.md](docs/statusline.md)。
 
 `~/.claude/settings.json` に足す（`command` は絶対パス）:
 

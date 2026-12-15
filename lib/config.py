@@ -457,7 +457,7 @@ def load_disk_watch_config(env, path=None):
 
 
 # 会話の長さは淡い黄・くすんだ橙にして、週の使用量（鮮やかな橙 208・赤 196）や待受中の名前（208）と見分ける
-DEFAULT_STATUSLINE = {"context": True, "context_thresholds": [200000, 400000], "context_colors": [186, 173],
+DEFAULT_STATUSLINE = {"name": False, "context": True, "context_thresholds": [200000, 400000], "context_colors": [186, 173],
                       "weekly_roles": ["left"], "weekly_thresholds": [85, 95], "weekly_colors": [208, 196],
                       "waits": True, "usage_file": True, "usage_warn_percent": 96,
                       "usage_accounts_file": True, "account_labels": {}, "tabbar_window": "seven_day"}
@@ -479,12 +479,14 @@ def _color_steps(sl, key, lo, hi, path):
 
 
 def load_statusline_config(env, path=None):
-    """claude-statusline の設定 {"context", "context_thresholds", "context_colors", "weekly_roles",
+    """claude-statusline の設定 {"name", "context", "context_thresholds", "context_colors", "weekly_roles",
     "weekly_thresholds", "weekly_colors", "waits", "usage_file", "usage_warn_percent", "usage_accounts_file", "account_labels",
     "tabbar_window"} を返す（weekly_roles の "left" は view.left に置き換える。account_labels の鍵は小文字にそろえる）。
 
       {"statusline": {"weekly_roles": ["left", "ops"], "context_thresholds": [150000, 300000]}}
 
+    name は行の先頭にセッション名（claude-state の状態の色つき）を出すか。既定は出さない（Claude Code が入力欄の枠に
+    セッション名を出すので重なる。状態はペインの背景色で見る）。
     weekly_roles は週の使用量を出す役割（セッション名か claude-state の記録の role）。"*" は全員、[] は誰にも出さない。
     壊れていれば ValueError（claude-statusline は既定で出し、行の末尾に「設定の誤り」と添える）。"""
     path = Path(path) if path else config_path(env)
@@ -503,6 +505,9 @@ def load_statusline_config(env, path=None):
     unknown = sorted(set(sl) - set(DEFAULT_STATUSLINE))
     if unknown:  # "weekly_role" などの書き間違いで、黙って既定のまま動かない
         raise ValueError(f"{path} の statusline に知らない項目: {', '.join(unknown)}")
+    nm = sl.get("name", DEFAULT_STATUSLINE["name"])
+    if not isinstance(nm, bool):  # null も誤り（書いたのに既定と区別できない値を黙って受けない）
+        raise ValueError(f"{path} の statusline.name は true / false: {nm!r}")
     c = sl.get("context", True)
     if not isinstance(c, bool):
         raise ValueError(f"{path} の statusline.context は true / false: {c!r}")
@@ -550,7 +555,7 @@ def load_statusline_config(env, path=None):
         raise ValueError(f"{path} の statusline.usage_warn_percent は 0〜100 の数か、"
                          f"{{\"seven_day\": 96, \"five_hour\": 90}} の形: {wp!r}")
     out.update(usage_accounts_file=af, account_labels={k.lower(): v.strip() for k, v in labels.items()}, tabbar_window=tw)
-    out.update(usage_warn_percent=dict(wp) if isinstance(wp, dict) else wp, usage_file=uf, context=c, context_thresholds=ct, context_colors=cc, weekly_thresholds=wt, weekly_colors=wc, waits=wa,
+    out.update(usage_warn_percent=dict(wp) if isinstance(wp, dict) else wp, usage_file=uf, name=nm, context=c, context_thresholds=ct, context_colors=cc, weekly_thresholds=wt, weekly_colors=wc, waits=wa,
                weekly_roles=list(dict.fromkeys(left if x == "left" else x for x in roles)))
     return out
 

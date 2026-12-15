@@ -14,6 +14,10 @@
 - `claude-state waiting --tag T` と `--clear`: 名前つきの手の待ちを付ける・外す。`claude-browser login wait` が、担当が自分で付けた手の待ちを外さずに、自分の印だけを外すため。tag `login` は、待っている間にほかのセッションからのメッセージや人の入力でターンが始まっても外れない（`--clear` と SessionStart で外れる）。ただし `--until`（期限）と `--pid`（付けたプロセス。起動時刻と組で覚える）を持たせ、期限を過ぎた・そのプロセスがいない印は、ふつうの手の待ちとして外れる（`wait` が SIGKILL で落ちたときなどに印が残り続けないため）。tag つきは、記録の無いペインと、いまのセッションが違うペインには付けない。
 - `claude-browser`: 台帳が JSON として読めないとき、黙って上書きせず `ledger.broken-<日時>.json` に写しを残してから作り直す。
 
+### 変更
+
+- `claude-statusline`: 既定でセッション名を出さないようにした。Claude Code が入力欄の枠にセッション名を出すようになり、行の先頭の名前と重なるため。名前に付けていた claude-state の状態の色も一緒に出なくなる（状態はペインの背景色で見る）。今までの表示に戻すには、設定に `"statusline": {"name": true}`。名前を出さない設定でも、ほかの区切りが 1 つも無いときは、行が空にならないよう名前（無ければ `?`）を出す。週の使用量を出す相手の判定（`statusline.weekly_roles` とセッション名の照らし合わせ）は変わらない（[docs/statusline.md](docs/statusline.md)、[docs/config.md](docs/config.md#statuslineclaude-statusline-ステータス行)）。
+
 ### 修正
 
 - 判断待ちの判定: ユーザーが承認の語を書かないまま、担当が問いの答えを前提にした作業を進めた・終えた（問いの対象を作った・取り込んだ）ターンと、「待ち 0」「残作業はありません」で締めたターンで、片付いた問いを外すようにした。返答に問いの名前が出ないと、マージまで済んで残作業が無くなっても「案をこのままで良いか」が残り、ペインが待受中のままだったため。答えの無い別の問い、同じ返答で新しく尋ねた問い、「この件の残作業はありません」のような 1 件だけの締めのときの別の問いは、これまでどおり残す（[docs/pending.md](docs/pending.md#指示文の決まり)）。
@@ -21,6 +25,7 @@
 ### 上げるときに手で行うこと
 
 - 使うなら skill を入れる: `ln -s "$REPO/contrib/skills/dev-workflow" ~/.claude/skills/dev-workflow`。知らせは `--hooks=mode` の SessionStart の hook から出るので、入れていなければ `tools/install.sh --hooks=mode` も要る（設定 `mode` の節が無ければ、モードについては何もしない）。
+- `claude-statusline` の行の先頭にセッション名を出し続けたいなら、設定に `"statusline": {"name": true}` を足す（書かなければ、次に呼ばれたときから名前が出なくなる）。
 
 ## [0.9.16] - 2026-12-12
 

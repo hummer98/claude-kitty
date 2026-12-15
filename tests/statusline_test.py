@@ -70,7 +70,7 @@ class Segments(unittest.TestCase):
     def test_representative_line(self):
         data = {"session_name": "lead", "model": {"display_name": "Opus"},
                 "context_window": {"current_usage": usage(10, 379_000, 990)}, "rate_limits": weekly(41.2)}
-        self.assertEqual(SL.build(data, {}, NOW, conf()), f"lead | Opus | {col('ctx 380k', 186)} | 2d4h 41.2%")
+        self.assertEqual(SL.build(data, {}, NOW, conf(name=True)), f"lead | Opus | {col('ctx 380k', 186)} | 2d4h 41.2%")
 
     def test_context_thresholds_boundaries(self):
         c = conf()
@@ -174,12 +174,21 @@ class Segments(unittest.TestCase):
 
     def test_weekly_roles(self):
         data = {"session_name": "dev-a", "rate_limits": weekly(10)}
-        self.assertEqual(SL.build(data, {}, NOW, conf(weekly_roles=["lead"])), "dev-a")
-        self.assertEqual(SL.build(data, {}, NOW, conf(weekly_roles=["*"])), "dev-a | 2d4h 10%")
-        self.assertEqual(SL.build(data, {}, NOW, conf(weekly_roles=[])), "dev-a")
+        self.assertEqual(SL.build(data, {}, NOW, conf(name=True, weekly_roles=["lead"])), "dev-a")
+        self.assertEqual(SL.build(data, {}, NOW, conf(name=True, weekly_roles=["*"])), "dev-a | 2d4h 10%")
+        self.assertEqual(SL.build(data, {}, NOW, conf(name=True, weekly_roles=[])), "dev-a")
         # セッションの名前が役割と違っても、claude-state の記録の role で当てる
         st = {"record": {"state": "working", "role": "lead"}, "colors": {}, "subagent_colors": None}
-        self.assertEqual(SL.build(data, {}, NOW, conf(weekly_roles=["lead"]), st), "dev-a | 2d4h 10%")
+        self.assertEqual(SL.build(data, {}, NOW, conf(name=True, weekly_roles=["lead"]), st), "dev-a | 2d4h 10%")
+
+    def test_weekly_roles_match_name_even_when_name_hidden(self):
+        # 名前を出さない（既定）ときも、週の使用量を出す相手はセッション名で当てる（記録に role が無い）
+        data = {"session_name": "lead", "model": {"display_name": "Opus"}, "rate_limits": weekly(10)}
+        st = {"record": {"state": "working"}, "colors": {}, "subagent_colors": None}
+        for state in (None, st):
+            with self.subTest(state=state):
+                self.assertEqual(SL.build(data, {}, NOW, conf(weekly_roles=["lead"]), state), "Opus | 2d4h 10%")
+                self.assertEqual(SL.build(data, {}, NOW, conf(weekly_roles=["ops"]), state), "Opus")
 
     def test_no_name_and_no_model(self):
         self.assertEqual(SL.build({}, {}, NOW, conf()), "?")
@@ -200,7 +209,34 @@ class Segments(unittest.TestCase):
     def test_paint_and_subagents_from_state(self):
         st = {"record": {"state": "waiting", "agents": {"a": {"end": None}, "b": {"end": 5}}},
               "colors": {"waiting": {"name": 208}}, "subagent_colors": {"running": None}}
-        self.assertEqual(SL.build({"session_name": "x"}, {}, NOW, conf(), st), f"{col('x', 208)} | sub: 1")
+        self.assertEqual(SL.build({"session_name": "x"}, {}, NOW, conf(name=True), st), f"{col('x', 208)} | sub: 1")
+
+    def test_name_hidden_by_default(self):
+        # 既定では名前も、名前に付けていた状態の色も出さない。ほかの区切りは残る
+        self.assertIs(DEFAULT_STATUSLINE["name"], False)
+        st = {"record": {"state": "waiting", "agents": {"a": {"end": None}}},
+              "colors": {"waiting": {"name": 208}}, "subagent_colors": {"running": None}}
+        data = {"session_name": "lead", "model": {"display_name": "Opus"},
+                "context_window": {"current_usage": usage(read=300_000)}, "rate_limits": weekly(41.2)}
+        line = SL.build(data, {}, NOW, conf(), st)
+        self.assertEqual(line, f"Opus | {col('ctx 300k', 186)} | sub: 1 | 2d4h 41.2%")
+        self.assertNotIn("lead", line)
+        self.assertNotIn("\033[38;5;208m", line)
+        # name: true なら今までどおり名前（状態の色つき）が先頭
+        self.assertEqual(SL.build(data, {}, NOW, conf(name=True), st),
+                         f"{col('lead', 208)} | Opus | {col('ctx 300k', 186)} | sub: 1 | 2d4h 41.2%")
+
+    def test_name_shown_when_nothing_else(self):
+        # 名前を出さない設定でも、ほかの区切りが 1 つも無ければ名前（無ければ ?）を出す（空の行にしない）
+        st = {"record": {"state": "waiting"}, "colors": {"waiting": {"name": 208}}, "subagent_colors": None}
+        self.assertEqual(SL.build({"session_name": "x"}, {}, NOW, conf()), "x")
+        self.assertEqual(SL.build({"session_name": "x"}, {}, NOW, conf(), st), col("x", 208))
+        self.assertEqual(SL.build({}, {}, NOW, conf()), "?")
+        # 「設定の誤り」は区切りに数えない
+        self.assertEqual(SL.build({"session_name": "x"}, {}, NOW, conf(), config_error=True),
+                         "x | 設定の誤り（claude-kitty doctor）")
+        self.assertEqual(SL.build({"session_name": "x", "model": {"display_name": "Opus"}}, {}, NOW, conf(),
+                                  config_error=True), "Opus | 設定の誤り（claude-kitty doctor）")
 
     def test_failing_segment_is_dropped_not_the_line(self):
         c = conf()
@@ -226,6 +262,18 @@ class Config(Env):
         self.assertEqual(load_statusline_config(dict(self.env, CLAUDE_VIEW_LEFT="boss"))["weekly_roles"], ["boss", "ops", "lead"])
         self.write({"statusline": None})
         self.assertEqual(load_statusline_config(self.env)["context_colors"], [186, 173])
+        self.assertIs(load_statusline_config(self.env)["name"], False)
+
+    def test_name(self):
+        for v in (True, False):
+            with self.subTest(v=v):
+                self.write({"statusline": {"name": v}})
+                self.assertIs(load_statusline_config(self.env)["name"], v)
+        for v in ("yes", 1, 0, None, "true", []):
+            with self.subTest(v=v):
+                self.write({"statusline": {"name": v}})
+                with self.assertRaisesRegex(ValueError, r"statusline\.name は true / false"):
+                    load_statusline_config(self.env)
 
     def test_errors(self):
         bad = [{"statusline": []}, {"statusline": {"weekly_role": ["x"]}}, {"statusline": {"context": "yes"}},
@@ -262,7 +310,7 @@ class Cli(Env):
                 self.assertEqual(self.cli(stdin), (0, "?"))
 
     def test_full_line_with_state_record(self):
-        self.cfg.write_text(json.dumps({"view": {"left": "lead"}}))
+        self.cfg.write_text(json.dumps({"view": {"left": "lead"}, "statusline": {"name": True}}))
         self.record(state="waiting", role="lead", agents={"a": {"end": None}})
         data = {"session_id": SID, "session_name": "lead", "model": {"display_name": "Opus"},
                 "context_window": {"current_usage": usage(read=420_000)}, "rate_limits": weekly(97, 4_000_000_000)}
@@ -276,9 +324,24 @@ class Cli(Env):
     def test_broken_config_uses_defaults_and_says_so(self):
         self.cfg.write_text(json.dumps({"statusline": {"context": 1}}))
         data = {"session_name": "main", "rate_limits": weekly(10, None)}
-        self.assertEqual(self.cli(json.dumps(data).encode()), (0, "main | 10% | 設定の誤り（claude-kitty doctor）"))
+        # 壊れていれば既定（名前は出さない）で出す
+        self.assertEqual(self.cli(json.dumps(data).encode()), (0, "10% | 設定の誤り（claude-kitty doctor）"))
         self.cfg.write_text("{broken")
         self.assertEqual(self.cli(b'{"session_name": "x"}'), (0, "x | 設定の誤り（claude-kitty doctor）"))
+
+    def test_default_line_has_no_name(self):
+        # 設定を書かない（既定）: 名前も状態の色も出さず、ほかの区切りは残る
+        self.cfg.write_text(json.dumps({"view": {"left": "lead"}}))
+        self.record(state="waiting", role="lead", agents={"a": {"end": None}})
+        data = {"session_id": SID, "session_name": "lead", "model": {"display_name": "Opus"},
+                "rate_limits": weekly(10, 4_000_000_000)}
+        rc, out = self.cli(json.dumps(data).encode())
+        self.assertEqual(rc, 0)
+        parts = out.split(" | ")
+        self.assertEqual(parts[:2], ["Opus", col("sub: 1", 110)])
+        self.assertTrue(parts[2].endswith(" 10%"), parts)
+        self.assertNotIn("lead", out)
+        self.assertNotIn("\033[38;5;208m", out)
 
     def test_broken_state_config_keeps_line(self):
         self.cfg.write_text(json.dumps({"state": {"colors": {"waiting": {"name": 999}}}}))
@@ -300,7 +363,7 @@ class ParkedRole(Env):
     def setUp(self):
         super().setUp()
         self.env["XDG_STATE_HOME"] = str(self.d / "state")
-        self.cfg.write_text(json.dumps({"view": {"left": "lead"}, "relay": {"receivers": ["left"]}}))
+        self.cfg.write_text(json.dumps({"view": {"left": "lead"}, "relay": {"receivers": ["left"]}, "statusline": {"name": True}}))
         self.sess_dir = self.d / "home" / ".claude" / "sessions"
         self.sess_dir.mkdir(parents=True)
         self.record(self.PARENT, state="idle", role="lead")
@@ -368,7 +431,7 @@ class ParkedRole(Env):
         self.bg()
         self.record(self.BG, state="idle", role="other")  # 自分の記録の role が勝つ
         st = {"record": {"state": "idle", "role": "other"}, "colors": {}, "subagent_colors": None}
-        c = conf(weekly_roles=["lead"])
+        c = conf(name=True, weekly_roles=["lead"])
         data = {"session_id": self.BG, "session_name": "lead (2)", "rate_limits": weekly(10)}
         import parked
         with mock.patch.object(parked, "parked_session_role", side_effect=AssertionError("sessions を読んだ")):
@@ -550,7 +613,7 @@ class Usage(Env):
     def test_unwritable_place_keeps_line_and_logs_once(self):
         blocker = self.d / "file"
         blocker.write_text("")
-        self.cfg.write_text(json.dumps({"statusline": {"usage_file": str(blocker / "usage.json"), "weekly_roles": ["*"]}}))
+        self.cfg.write_text(json.dumps({"statusline": {"usage_file": str(blocker / "usage.json"), "weekly_roles": ["*"], "name": True}}))
         data = json.dumps(limits(50, None)).encode()
         for _ in range(2):
             self.assertEqual(self.cli(data), (0, "x | 50%"))
@@ -560,7 +623,7 @@ class Usage(Env):
         self.assertIn("usage_file", lines[0])
 
     def test_cli_writes_and_line_unchanged(self):
-        self.cfg.write_text(json.dumps({"statusline": {"weekly_roles": ["*"]}}))
+        self.cfg.write_text(json.dumps({"statusline": {"weekly_roles": ["*"], "name": True}}))
         data = json.dumps(limits(41.2, None, 3)).encode()
         self.assertEqual(self.cli(data), (0, "x | 41.2%"))
         self.assertEqual(self.read()["five_hour"], 3)

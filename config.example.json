@@ -105,6 +105,7 @@
     "interval_sec": 60
   },
   "statusline": {
+    "name": false,
     "context": true,
     "context_thresholds": [200000, 400000],
     "context_colors": [186, 173],

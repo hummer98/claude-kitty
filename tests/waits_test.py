@@ -1502,6 +1502,7 @@ class Integration(Base):
         self.add()
         conf = json.loads(json.dumps(DEFAULT_STATUSLINE))
         conf["weekly_roles"] = []
+        conf["name"] = True  # 名前の後ろに wait の区切りが続くことを見る
         st = {"record": {"role": "dev-a", "state": "idle"}, "colors": merge_colors(None),
               "subagent_colors": merge_subagent_colors(None)}
         self.assertIn(" | wait: 1", SL.build({"session_name": "dev-a"}, self.env, time.time(), conf, st))
