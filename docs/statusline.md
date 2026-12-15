@@ -3,21 +3,29 @@
 Claude Code のステータス行（`settings.json` の `statusLine`）に入れる 1 行のツールです。**入れるかは任意**で、`tools/install.sh` は既定では入れません（`--all` でも入れない）。
 
 ```
+Opus | ctx 380k | sub: 2 | wait: 1 | 2d4h 41.2%
+```
+
+設定 `statusline.name: true` のときは、先頭にセッション名（状態の色つき）も出します。
+
+```
 dev-a | Opus | ctx 380k | sub: 2 | wait: 1 | 2d4h 41.2%
 ```
 
 | 区切り | 中身 | 色 |
 |---|---|---|
-| 名前 | stdin の `session_name`（無ければ `<CLAUDE_CONFIG_DIR>/sessions/*.json` の `name` を `session_id` で探す。見つからなければ `?`） | claude-state の状態の色（`claude-state paint` と同じ。既定は待受中が橙 208、完了（未読）が緑、idle が灰） |
+| 名前（`statusline.name: true` のときだけ。既定は出さない） | stdin の `session_name`（無ければ `<CLAUDE_CONFIG_DIR>/sessions/*.json` の `name` を `session_id` で探す。見つからなければ `?`） | claude-state の状態の色（`claude-state paint` と同じ。既定は待受中が橙 208、完了（未読）が緑、idle が灰） |
 | モデル | `model.display_name` | なし |
 | `ctx 380k` | いまの会話の長さ（文脈に入っているトークンの数。下の「会話の長さ」） | 既定は 20 万未満なし、20 万以上は淡い黄（186）、40 万以上はくすんだ橙（173） |
 | `sub: N` | 動いているサブエージェントの数（`claude-state subagents` と同じ。0 なら省く） | 控えめな青（110） |
 | `wait: N` | 自分の役割（claude-state の記録の `role`）の [claude-waits](waits.md) の登録中の待ちの数（0 なら省く。設定 `statusline.waits: false` で出さない） | なし |
 | 週の使用量 | `rate_limits.seven_day` の残り時間（`2d4h`・`3h`・`59m`）と使った %（小数 1 桁まで） | % の整数部が 85 を超えたら橙（208）、95 を超えたら赤（196） |
 
-- 名前の色と `sub: N` は claude-state の hook（[SETUP.md の 5.](../SETUP.md#5-状態の色claude-state)）が入っているときだけ。無ければ名前は色なし、`sub` は出ない。
+- 名前は既定では出さない（Claude Code が入力欄の枠にセッション名を出すので、重なるため。状態はペインの背景色で見る）。今までの表示に戻すには `"statusline": {"name": true}`。名前を出さない設定でも、ほかの区切りが 1 つも無いとき（モデルも来ない入力など）は、行が空にならないよう名前（無ければ `?`。状態の色つき）を出す。「設定の誤り」はこの数に入れない。
+- 名前を出さなくても、週の使用量を出す相手（下の `statusline.weekly_roles`）はセッション名でも当てる。
+- `sub: N` と、`statusline.name: true` のときの名前の色は、claude-state の hook（[SETUP.md の 5.](../SETUP.md#5-状態の色claude-state)）が入っているときだけ。無ければ名前は色なし、`sub` は出ない。
 - 週の使用量は設定 `statusline.weekly_roles` の役割だけに出す（既定 `["left"]` = `view.left` の統括。アカウントで 1 つの数なので、全員に出すと同じものが並ぶだけのため。全員なら `["*"]`）。`rate_limits` は claude.ai の Pro / Max などの契約で、最初の応答のあとにだけ来る。無ければ省く。
-- 背景ジョブ（daemon）に移ったセッションは新しい session_id で claude-state の記録が無いので、記録に `role` が無いときだけ、[claude-guard](guard-hook.md) と同じ規則（`sessions/<pid>.json` の `jobId` と `parkedJobId`）で元の対話セッションの役割を引き、`wait: N` と週の使用量に使う（名前は `dev-a (2)` のまま。当たりが 1 つに決まらなければ出さない）。
+- 背景ジョブ（daemon）に移ったセッションは新しい session_id で claude-state の記録が無いので、記録に `role` が無いときだけ、[claude-guard](guard-hook.md) と同じ規則（`sessions/<pid>.json` の `jobId` と `parkedJobId`）で元の対話セッションの役割を引き、`wait: N` と週の使用量に使う（`statusline.name: true` のとき、名前は `dev-a (2)` のまま。当たりが 1 つに決まらなければ出さない）。
 - しきい値と色は設定 `statusline`（[config.md](config.md#statuslineclaude-statusline-ステータス行)）。
 
 ## 会話の長さ
@@ -197,9 +205,9 @@ echo '{"session_name":"dev-a","model":{"display_name":"Opus"},"context_window":{
 
 ステータス行が空になると何が起きたか分からないので、どこで失敗しても何かしら 1 行を出し、終了コードはいつも 0 です。
 
-- stdin が空・JSON として読めない: `?`
+- stdin が空・JSON として読めない: `?`（ほかの区切りが無いので、名前を出さない設定でも出す）
 - 1 つの区切りが失敗した（記録が読めないなど）: その区切りだけを省く。
-- 設定が壊れている: 既定で出し、末尾に「設定の誤り（claude-kitty doctor）」。
+- 設定が壊れている: 既定（名前は出さない）で出し、末尾に「設定の誤り（claude-kitty doctor）」。
 - それでも失敗した: `claude-statusline: <例外の名前>`。
 
 呼ばれるたびに 1 つの python3 で済ませます（jq や claude-state を別のプロセスで起こさない）。手元では 1 回 40 ms ほどです。

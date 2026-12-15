@@ -229,6 +229,7 @@ hook は `tools/install.sh --hooks=lang` と明示したときだけ入ります
 
 | 項目 | 既定 | 意味 |
 |---|---|---|
+| `name` | `false` | `true` で行の先頭にセッション名を、claude-state の状態の色つきで出す（今までの表示）。既定は出さない（Claude Code が入力欄の枠にセッション名を出し、重なるため。状態はペインの背景色で見る）。名前の色も一緒に出なくなる。ほかの区切りが 1 つも無いときだけは、設定によらず名前（無ければ `?`）を出す。`true` / `false` 以外（`null` も）は誤り |
 | `context` | `true` | `false` でいまの会話の長さ（`ctx 380k`）を出さない |
 | `context_thresholds` | `[200000, 400000]` | 会話の長さの色を変えるトークン数（小さい順・重なり無し。1〜10 億）。この数**以上**で、同じ位置の色にする（既定: 20 万未満は色なし、20 万以上は淡い黄、40 万以上はくすんだ橙）。`[]` なら色を付けない |
 | `context_colors` | `[186, 173]` | `context_thresholds` の各段の色（256 色の番号 0〜255。しきい値と同じ数）。週の使用量（`208`・`196`）と待受中の名前（`208`）と見分けられるよう、淡い色にしてある |
@@ -242,8 +243,8 @@ hook は `tools/install.sh --hooks=lang` と明示したときだけ入ります
 | `account_labels` | `{}` | タブバーに出すアカウントの名前。`{"<accountUuid の頭 4 文字以上>": "名前"}`（名前は 16 文字まで。大文字小文字は区別しない。いくつも合えば長い方）。書かないアカウントは、初めて見た順に `A`・`B`… |
 | `tabbar_window` | `"seven_day"` | タブバーに出す窓（`"seven_day"` か `"five_hour"`）。% の色は `weekly_thresholds` / `weekly_colors` を使う（文字の色そのものは変えられない） |
 
-- 設定が壊れていれば、既定で出したうえで、行の末尾に「設定の誤り（claude-kitty doctor）」と出す（`claude-kitty doctor` の「設定: statusline」が NG）。`state` が壊れていても同じ（名前の色は既定に戻す）。
-- 名前の色は `state.colors.<状態>.name`、`sub: N` の色は `state.subagent_colors.running`（claude-state と同じ設定）。
+- 設定が壊れていれば、既定で出したうえで、行の末尾に「設定の誤り（claude-kitty doctor）」と出す（`claude-kitty doctor` の「設定: statusline」が NG）。`state` が壊れていても同じ（`name: true` のときの名前の色は既定に戻す）。
+- `name: true` のときの名前の色は `state.colors.<状態>.name`、`sub: N` の色は `state.subagent_colors.running`（claude-state と同じ設定）。
 
 ## waits（claude-waits: 待ちと定例の台帳）
 

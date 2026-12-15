@@ -387,6 +387,18 @@ class Doctor(unittest.TestCase):
         sp.write_text("{broken")
         self.assertNotIn("statusLine", self.by_name(self.w.ctx()))  # settings.json の行で NG にする
 
+    def test_statusline_name_config_row(self):
+        # statusline.name は知っている項目（知らない項目の検査に掛からない）。true / false 以外は NG
+        cfg = self.w.root / "config.json"
+        for v in (True, False):
+            with self.subTest(v=v):
+                cfg.write_text(json.dumps({"statusline": {"name": v}}))
+                self.assertEqual(self.by_name(self.w.ctx())["設定: statusline"]["status"], "ok")
+        cfg.write_text(json.dumps({"statusline": {"name": None}}))
+        r = self.by_name(self.w.ctx())["設定: statusline"]
+        self.assertEqual(r["status"], "ng")
+        self.assertIn("statusline.name", r["detail"])
+
 
 class ConfigExample(unittest.TestCase):
     """config.example.json の全部の節が、各ツールの読み込みで問題なく読め、docs/config.md に全部の項目がある。"""

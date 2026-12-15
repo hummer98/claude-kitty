@@ -49,7 +49,7 @@ claude-kitty doctor                       # 足りないものと直し方を 1 
 | `bin/claude-view` | 統括用。ペインを役割名で並べ替える（等分割にそろえる）。`hot` は入力中のペインを統括の右の 2 列目に縦 100% で出し、もう一度で元に戻す（kitty のキーから。[下の節](#注目のペインを-2-列目に出すhot)） | 「保護する窓が前面か」の確認だけ KWin（macOS は `lsappinfo`） |
 | `bin/claude-wait` | 別の場所で動いている同じセッションの終了を待ってから resume する | プロセスの情報（`lib/proc.py`。Linux は `/proc`、macOS は `sysctl`） |
 | `bin/claude-browser` | ペインごとの Chrome を、そのペインに重ねる | 窓の配置は KWin（macOS は試験的に CoreGraphics と CDP）。Chrome はネイティブでも Flatpak でもよい |
-| `bin/claude-state` | セッションの状態（作業中・待受中・完了（未読）・idle）をペインの背景色とステータス行の色で見せる（Claude Code の hook から呼ぶ）。`claude-state watch` は kitty の外の常駐で、見た完了のペインを idle に戻し、消えた色を塗り直す（[下の節](#claude-state状態の色)）。状態の移り・届いたメッセージ・タスクリストの札を後から数える記録に残す（[docs/records.md](docs/records.md)） | 入れ子の claude の判定にプロセスの情報（`lib/proc.py`） |
+| `bin/claude-state` | セッションの状態（作業中・待受中・完了（未読）・idle）をペインの背景色で見せる（Claude Code の hook から呼ぶ。`claude-statusline` を `statusline.name: true` で使うときは、ステータス行の名前の色でも）。`claude-state watch` は kitty の外の常駐で、見た完了のペインを idle に戻し、消えた色を塗り直す（[下の節](#claude-state状態の色)）。状態の移り・届いたメッセージ・タスクリストの札を後から数える記録に残す（[docs/records.md](docs/records.md)） | 入れ子の claude の判定にプロセスの情報（`lib/proc.py`） |
 | `bin/claude-show` | 見てほしい HTML（他のペインの場所に縦 100%）・画像（自分のペインの上）を開く（[下の節](#claude-show見てほしいものを開く)） | 保護する窓の確認だけ KWin（macOS は `lsappinfo`）。kitty の外では `xdg-open`（macOS は `open`） |
 | `bin/claude-guard` | PreToolUse hook。名前の付いたガードが働いている間、決めたパスへの書き込みと決めたコマンドを止める。until / while のループの中の `pgrep -f`（待つシェル自身に一致して終わらない）は常に止めて `claude-waitfor` を案内する。止めたものは記録に残す（[docs/guard-hook.md](docs/guard-hook.md)、[docs/records.md](docs/records.md)） | 働く条件の `pgrep` |
 | `bin/claude-lang-check` | Stop hook で最後の返答の言語を調べ、設定の `lang.language` で決めた言語でなければ書き直させる（決めていなければ何もしない。[docs/lang-check.md](docs/lang-check.md)） | なし |
@@ -59,7 +59,7 @@ claude-kitty doctor                       # 足りないものと直し方を 1 
 | `bin/claude-presence` | 最後に人が打ってからの時間で在席・離席を見せ、離席中は実装のサブエージェントの model を軽いもの（既定 haiku）に変える（設定 `model_policy`。既定は無効。[下の節](#claude-presence離席中のモデル)） | なし |
 | `bin/claude-waitfor` | 上限時間付きで待つ: 一致するプロセスが無くなるまで（自分と呼んだシェルには一致しない）・ファイルに文字列が現れるまで。until / while のループで `pgrep -f` を待つと自分に一致して終わらないので、その代わりに使う（既定 30 分、時間切れは終了コード 124。[docs/waitfor.md](docs/waitfor.md)） | プロセスの情報（`lib/proc.py`） |
 | `bin/claude-prompt-suffix` | 任意。UserPromptSubmit hook で、指示の文の最後の略号（`wdt` = 意見だけ、`opt` = 案を出す、`pre` = 見せる、`desc 2` = 2 番を解説、`next` = 決めることを 1 つずつ聞く、`ss` = 最新のスクリーンショットを見る、`aq` = 始める前に質問する、`sub` = サブエージェントにさせる、`htpre` = HTML にして見せる、`rec` = 推奨をすべて採用して進める）の意味をモデルに渡し、画面に「略号 wdt を適用」と出す。貼り付けた文・コードブロック・コマンドの行は見ない。略号は設定で足す・変える・消す。`tools/install.sh --hooks=suffix`（[docs/prompt-suffix.md](docs/prompt-suffix.md)） | なし |
-| `bin/claude-statusline` | 任意。Claude Code のステータス行の 1 行: 名前（claude-state の色）・モデル・いまの会話の長さ（`ctx 380k`、20 万・40 万で色）・`sub: N`・統括だけ週の使用量（残り時間と %、85 % 超で橙・95 % 超で赤）。`settings.json` の `statusLine` に自分で入れるか `tools/install.sh --statusline`（[docs/statusline.md](docs/statusline.md)） | なし |
+| `bin/claude-statusline` | 任意。Claude Code のステータス行の 1 行: モデル・いまの会話の長さ（`ctx 380k`、20 万・40 万で色）・`sub: N`・統括だけ週の使用量（残り時間と %、85 % 超で橙・95 % 超で赤）。セッション名（claude-state の色）は既定では出さず、設定 `statusline.name: true` で先頭に出す。`settings.json` の `statusLine` に自分で入れるか `tools/install.sh --statusline`（[docs/statusline.md](docs/statusline.md)） | なし |
 | `bin/claude-roster` | kitty の中のセッションの名簿を保ち、kitty を起動し直したあとに元の配置・フォルダ・モデル・会話へ戻す。役目を終えた担当は `sleep` で止めてペインを閉じ、名簿に残しておいて `wake` で会話ごと戻す。`reboot` は kitty の中の claude が自分で kitty ごと起動し直す（全員が idle のときだけ。続きは切り離した作業プロセスが行い、終わったら claude-relay で知らせる）。`status` は 2 時間を超えて続く背景のシェルも出す（`claude-kitty doctor` も同じ）（[docs/roster.md](docs/roster.md)） | プロセスの情報（`lib/proc.py`）、保護する窓の確認だけ KWin |
 | `bin/claude-waits` | 待ちと定例の台帳。PR のレビュー・コマンドの成功・毎朝の時刻などの待ちをセッションが登録し、LLM でない常駐（`claude-waits run`）が調べて、成立したら持ち主の役割の受信箱（claude-relay）に届ける。セッションの中で polling しない（[下の節](#claude-waits待ちと定例の台帳)、[docs/waits.md](docs/waits.md)） | 常駐は systemd のユーザーユニット（macOS は launchd） |
 | `bin/claude-copy-link` | 返答の `[見える文字](copy://パーセント符号化した中身)` のリンクを kitty で ctrl+shift+クリックすると、中身をクリップボードに入れる（`kitty/open-actions.conf` から呼ぶ。`tools/install.sh --kitty` がリンクを張り、自分の open-actions.conf があれば触らない。[docs/copy-link.md](docs/copy-link.md)） | クリップボードのコマンド（Wayland は `wl-copy`、X11 は `xclip`・`xsel`、macOS は `pbcopy`） |
@@ -203,7 +203,7 @@ Claude Code の hook から呼び、セッションの状態をペインの背�
 
 ペインの状態は、上から順に当てはまるもの:
 
-| 状態 | いつ | ペインの背景（既定） | ステータス行の名前（既定） |
+| 状態 | いつ | ペインの背景（既定） | ステータス行の名前（既定。claude-statusline では `statusline.name: true` のとき） |
 |---|---|---|---|
 | waiting（待受中） | 本体かサブエージェントのどれか 1 つでも、許可（PermissionRequest）・質問（AskUserQuestion）・ダイアログ（Notification）・`claude-state waiting` で待っている。待ちを 1 つずつ数え、全部片付くまで消さない | 少し暖色 `#2e2a22` | オレンジ（256 色の 208） |
 | working（作業中） | 待ちは無いが、本体かサブエージェントのどれかが動いている（本体の Stop のあとでも、背景のサブエージェントが動いていれば） | ごく少し青み `#22282e` | そのまま |

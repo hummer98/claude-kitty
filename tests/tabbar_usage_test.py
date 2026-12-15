@@ -534,7 +534,7 @@ class Cli(Env):
         return r.returncode, r.stdout.decode()
 
     def test_line_and_usage_json_unchanged(self):
-        self.cfg.write_text(json.dumps({"statusline": {"weekly_roles": ["*"]}}))
+        self.cfg.write_text(json.dumps({"statusline": {"weekly_roles": ["*"], "name": True}}))
         data = limits(41.2, NOW + 10 ** 7, 3)
         self.assertEqual(self.cli(data)[0], 0)
         before = json.loads(self.usage.read_text())
