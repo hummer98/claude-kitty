@@ -465,6 +465,7 @@ class Hook(Base):
         out = self.hook("テストを直して")
         self.assertNotIn("systemMessage", out)               # 毎回の決まりは画面に出さない
         self.assertIn("番号を振る", out["hookSpecificOutput"]["additionalContext"])
+        self.assertIn("答え方の説明", out["hookSpecificOutput"]["additionalContext"])  # 番号の問いに答え方の説明を付けさせない
         ctx = self.hook("どう？ wdt")["hookSpecificOutput"]["additionalContext"]
         self.assertIn("- wdt:", ctx)
         self.assertIn("番号を振る", ctx)

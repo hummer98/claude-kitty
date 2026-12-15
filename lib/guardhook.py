@@ -1721,7 +1721,7 @@ class Analyzer:
             return False
         if self.unowned(o) and not entry_owner_only(entry, words):
             # 占有でないゲーム（人が起動した・役割でない owner・記録が生きていない）は、だれの命令も止めない。
-            # 名乗り・役割・共同作業の印（期限切れ・形の誤りも）は見ない（D-20261130-13）
+            # 名乗り・役割・共同作業の印（期限切れ・形の誤りも）は見ない
             return True
         claimed = claimed_owner(o, words, assigns, self.vars, self.exported, spec["value_options"])
         if not claimed:

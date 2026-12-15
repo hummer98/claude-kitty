@@ -191,7 +191,7 @@ stdout に次の JSON を出して exit 0（PreToolUse の decision control。�
 
 ### 占有でないゲームは止めない（open_unless_owned）
 
-`allow_owner` に `"open_unless_owned": true`（既定 `false`）を足すと、「担当が占有で起動したゲーム」でないときは、その項目の命令をだれのものでも止めない（D-20261130-13。柵が作業の邪魔ばかりしていたため、占有を宣言した e2e のゲームだけを守る）。
+`allow_owner` に `"open_unless_owned": true`（既定 `false`）を足すと、「担当が占有で起動したゲーム」でないときは、その項目の命令をだれのものでも止めない（柵が作業の邪魔ばかりしていたため、占有を宣言した e2e のゲームだけを守る）。
 
 ```json
 {"program": "^tf3ctl(\\.py)?$", "value_options": ["--owner"],

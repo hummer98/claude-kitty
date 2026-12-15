@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+## [0.9.17] - 2026-12-16
+
 ### 追加
 
 - 開発の流れの手引き（推奨のワークフロー）: `contrib/skills/dev-workflow/SKILL.md`。コードを変える仕事を、重さで経路（通常・軽量・簡易・直行・試し）に分け、通常はゴールの承認から、ゴールと照らした完了の報告まで通す。複数のセッションで開発を回すときの、ゴールの取り違えと、決まったことの取りこぼしを防ぐため。要約は [PRACTICES.md](PRACTICES.md) の 4.、入れ方は SETUP.md（claude-waits の skill と同じく `~/.claude/skills/` へ symlink）。
@@ -13,19 +15,25 @@
 - `claude-browser login check [--json]` / `login wait [--timeout 分]`: セッションが Chrome でログイン画面に当たったときの流れ。`check` はタブがログイン画面かを 1 行で出す（ホスト・どのタブ・判定の理由）。`wait` は、そのタブを前に出し、窓を `claude-show` と同じ人に見せる置き方（入力先は動かさない）で置き、ペインを待受中にして「<ホスト> にログインしてください」を 1 行だけ出し、ログイン画面（2 段階認証の画面も）を抜けるまで待つ。抜けたら台帳（`ledger.json`）の `logins` にホストと日時を書き、待受中を外し、窓を頼む前の置き方に戻して終わる。今までは、人がタブを探してログインし、「入れた」と伝えるまでセッションが止まっていた。人に頼むのを本人の証明だけにし、終わったことはツールが気づくため。ログインせずに関係の無いサイトへ移ったときは台帳に書かずに `left:`（終了コード 9）、同じプロファイルの `wait` は 1 本だけ（2 本目は `busy:`、10）。判定は入力欄の属性と URL だけで行い、入力欄の値・cookie は読まない。出力のパスのトークンらしい区切りは `…` に伏せる。手元の IdP は設定の `browser.login_hosts` で足す（[docs/browser-login.md](docs/browser-login.md)）。
 - `claude-state waiting --tag T` と `--clear`: 名前つきの手の待ちを付ける・外す。`claude-browser login wait` が、担当が自分で付けた手の待ちを外さずに、自分の印だけを外すため。tag `login` は、待っている間にほかのセッションからのメッセージや人の入力でターンが始まっても外れない（`--clear` と SessionStart で外れる）。ただし `--until`（期限）と `--pid`（付けたプロセス。起動時刻と組で覚える）を持たせ、期限を過ぎた・そのプロセスがいない印は、ふつうの手の待ちとして外れる（`wait` が SIGKILL で落ちたときなどに印が残り続けないため）。tag つきは、記録の無いペインと、いまのセッションが違うペインには付けない。
 - `claude-browser`: 台帳が JSON として読めないとき、黙って上書きせず `ledger.broken-<日時>.json` に写しを残してから作り直す。
+- kitty のタブバーの右に、Claude のアカウントごとの使用量（残り時間と %）を出す（`kitty/tab_bar.py`）。1 台で 2 つのアカウントに交互にログインして使うと、`usage.json` はいまのアカウントの値で上書きされ、もう片方に何 % 残っていて、いつ戻るかが見えなかったため。`claude-statusline` が、アカウントごとの値を `usage-accounts.json` に残す（メールや氏名は書かない。`usage.json` と `claude-statusline usage` は変わらない）。切り替えのあとも前のアカウントの値を送り続けるセッションがあるので、いちばん新しく応答したセッションの値を採る。この記録はタブバーを入れていなくても書かれる（要らなければ `statusline.usage_accounts_file: false`）。設定は `statusline.usage_accounts_file`・`account_labels`・`tabbar_window`（[docs/statusline.md](docs/statusline.md#タブバーの使用量アカウントごと)）。
+- `claude-kitty doctor`: Claude Code の背景セッション（agent view。入力欄が空のときの ← や `/bg` で会話が背景に移る）を点検する。背景に移った会話は、ペインの色・待受中・ステータス行の `sub: N`・`claude-show` が黙って働かなくなり、気づく手がかりが無かったため。設定で切ってあれば OK、有効なら注意（NG にはしない）。生きている背景の記録を 1 件ずつ出し、戻し方（`claude stop <jobId>` → `claude --resume <ID>`）をそのまま打てる形で示す。何も止めない。
+- SETUP.md: タブごとの統括（`view.leads`）の起動のしかたを書いた（`kitty/example.session` にも例を足した）。
 
 ### 変更
 
 - `claude-statusline`: 既定でセッション名を出さないようにした。Claude Code が入力欄の枠にセッション名を出すようになり、行の先頭の名前と重なるため。名前に付けていた claude-state の状態の色も一緒に出なくなる（状態はペインの背景色で見る）。今までの表示に戻すには、設定に `"statusline": {"name": true}`。名前を出さない設定でも、ほかの区切りが 1 つも無いときは、行が空にならないよう名前（無ければ `?`）を出す。週の使用量を出す相手の判定（`statusline.weekly_roles` とセッション名の照らし合わせ）は変わらない（[docs/statusline.md](docs/statusline.md)、[docs/config.md](docs/config.md#statuslineclaude-statusline-ステータス行)）。
+- `claude-prompt-suffix`: 一覧に番号を振る文（設定 `number_lists: true` のときに足す 1 行）に「答え方の説明（「1 と返してください」など）は書かない」を足した。番号を振った問いの最後に、答え方の説明が毎回付いていたため。
 
 ### 修正
 
 - 判断待ちの判定: ユーザーが承認の語を書かないまま、担当が問いの答えを前提にした作業を進めた・終えた（問いの対象を作った・取り込んだ）ターンと、「待ち 0」「残作業はありません」で締めたターンで、片付いた問いを外すようにした。返答に問いの名前が出ないと、マージまで済んで残作業が無くなっても「案をこのままで良いか」が残り、ペインが待受中のままだったため。答えの無い別の問い、同じ返答で新しく尋ねた問い、「この件の残作業はありません」のような 1 件だけの締めのときの別の問いは、これまでどおり残す（[docs/pending.md](docs/pending.md#指示文の決まり)）。
+- `claude-roster restart`: 背景に移った会話のペインで、前面の古い ID を開き直していた。続きは背景の側が新しい ID で書いているので、続きが見えなくなり、同じ名前の会話が 2 つ動いていた。前面と組になる背景の記録があれば、背景の側を `claude stop <jobId>` で止めてから、新しい ID を開き直す（`--allow-bg` が要る。組が見つからないときは今までどおり）。開き直した会話の名前が役割と違うときは `/rename` を促す。`--dry-run` は、保護するプロセスが動いていても、注意を出して計画を見せる（[docs/roster.md](docs/roster.md#restart)）。
 
 ### 上げるときに手で行うこと
 
 - 使うなら skill を入れる: `ln -s "$REPO/contrib/skills/dev-workflow" ~/.claude/skills/dev-workflow`。知らせは `--hooks=mode` の SessionStart の hook から出るので、入れていなければ `tools/install.sh --hooks=mode` も要る（設定 `mode` の節が無ければ、モードについては何もしない）。
 - `claude-statusline` の行の先頭にセッション名を出し続けたいなら、設定に `"statusline": {"name": true}` を足す（書かなければ、次に呼ばれたときから名前が出なくなる）。
+- タブバーの右の使用量を使うなら、`kitty/tab_bar.py` を kitty の設定フォルダにリンクし、kitty.conf に 1 行足す（[docs/statusline.md](docs/statusline.md#タブバーの使用量アカウントごと) の「入れ方」）。使わなければ何もしなくてよい。
 
 ## [0.9.16] - 2026-12-12
 
@@ -143,7 +151,7 @@
 - `claude-mode`: ユーザーの活動のモード（`active` / `sleep`）。統括が合図の言葉を読んで手で切り替えていたため、要約（compact）や起動し直しのあとにモードを取り違え、ほかの担当もいまのモードを読めなかった。設定 `mode.role` のペインで人が打った短い 1 行の合図（初期値 `おはよう`・`作業開始` / `おやすみ`・`sleep`。20 字以下で頭が合図の言葉）で `$XDG_STATE_HOME/claude-kitty/mode.json` を書き換え、そのモードの指示のファイル（`mode.files`。本文はプロジェクトの側に置き、claude-kitty は読むだけ）を文脈として渡し、sleep のあいだそのペインの背景を `mode.colors.sleep`（`#2a2438`）にする。SessionStart（startup・resume・clear・compact）でもいまのモードと指示を渡して色を当て直す。`mode.log` に `MODE: sleep … 「合図」` の 1 行を足せる。claude-state の記録の色が正なので、claude-state も sleep 色を選ぶようにした（待受中の色はそのまま）。`claude-mode get [--json]`・`set active|sleep`。hook は `tools/install.sh --hooks=mode` と明示したときだけ。設定の無い環境では何もしない（[docs/mode.md](docs/mode.md)）。
 - `claude-roster fork SRC NEW [--cwd DIR] [--model M] [--prompt TEXT | --prompt-file FILE] [--dry-run]`: 役割の会話の経緯を持ったまま、持ち場を分けた新しい役割や番号つきの 2 人目を起こすため、`claude --resume <SRC の ID> --fork-session -n NEW` を NEW のフォルダ（既定は SRC のフォルダの親/NEW）の新しいペイン（standby タブ）で開く。SRC には触らず、SRC が動いていれば idle のときだけ（ターンの途中で分けると、やりかけのターンを持って始まるため）。NEW の名前が使われている・不正なとき、NEW のフォルダがほかの役割（SRC を含む）と同じとき（同じメモリと会話記録の置き場に書くため）は断る。フォルダ・`.claude/settings.json`（model、NEW の置き場に替えた autoMemoryDirectory、additionalDirectories）・メモリのフォルダは無いものだけ作り、あるものは上書きしない（CLAUDE.md は作らない）。すでにある settings.json の autoMemoryDirectory が SRC と同じなら注意を出す。名簿には `forked_from` を付けて足し、新しい ID は開いたあと最大 15 秒待って見えれば書き、見えなければ次の save で入る（分けた直後の JSON が SRC の ID でも、NEW の ID とは見なさない）。分けた側のコマンド行の `--resume <SRC の ID>` は、`--fork-session` があれば SRC の ID を開いているとは数えない。最初の 1 通を `--prompt` / `--prompt-file` で渡せる。`claude-roster --help` に使い方の一覧も出すようにした（[docs/roster.md](docs/roster.md#fork)）。
 - `claude-guard`: `commands` の `{"program"}` の `block` の `unless_any` に「フラグ 値」の形（`"--check 0"`。長いオプションだけ）を書けるようにした。そのフラグの最後の 1 つが `--check 0`（2 語）か `--check=0` なら通す。argparse は `fit --check 0` と `fit --check=0` を同じに読むのに、`unless_any` の照合が 1 語ずつの完全一致だったため、手引きの綴りの `fit --check 0`（読むだけの形）がゲーム中に止まっていた。値は完全一致で、`--check 5`・`--check 00`・`--check 0x`・値なしの `--check`・省略形の `--che 0`・`--check 0 --check 5`（後のものが勝つ）・`--` より後ろには当てない。`if_any` / `but_if_any` に書くと「問題:」に出し、値を見ずにフラグだけで当てる（止める範囲を狭めない）。`allow_commands` に書くとその項目を使わない。空白なしの項目の意味は変わらない（[docs/guard-hook.md](docs/guard-hook.md)）。
-- `claude-guard`: `allow_owner` に `"open_unless_owned": true`（既定 `false`）。担当が占有で起動したゲーム（起動の記録が生きていて、`owner` が役割の名前）でないときは、その項目の命令をだれのものでも止めない（名乗り・役割・共同作業の印を見ない）。占有のゲームは今までどおり。柵が、ユーザーが起動したゲームでの担当の作業の邪魔ばかりしていたため（D-20261130-13）。`block` の項目に `"owner_only": true` を付けたサブコマンド（例 `modhub publish`）は、占有でなくても今までの照合（owner と生きている共同作業の with だけ通す）のまま。役割の名前が 1 つも読めないときは owner のある記録を占有とみなす。旗・ロックの間、`process` の無いガードでは使わない。保護したパスへの書き込みと git、`claude-show` の見分けは変えない。`claude-guard status` は占有でないとき「占有でない: だれの命令も止めない（owner_only の N 件を除く）」と出し、「誰も通さない」を出さない。占有でないゲームで owner_only の項目を止めたときは、断りの文にその旨を添える（[docs/guard-hook.md](docs/guard-hook.md#占有でないゲームは止めないopen_unless_owned)）。
+- `claude-guard`: `allow_owner` に `"open_unless_owned": true`（既定 `false`）。担当が占有で起動したゲーム（起動の記録が生きていて、`owner` が役割の名前）でないときは、その項目の命令をだれのものでも止めない（名乗り・役割・共同作業の印を見ない）。占有のゲームは今までどおり。柵が、ユーザーが起動したゲームでの担当の作業の邪魔ばかりしていたため。`block` の項目に `"owner_only": true` を付けたサブコマンド（例 `modhub publish`）は、占有でなくても今までの照合（owner と生きている共同作業の with だけ通す）のまま。役割の名前が 1 つも読めないときは owner のある記録を占有とみなす。旗・ロックの間、`process` の無いガードでは使わない。保護したパスへの書き込みと git、`claude-show` の見分けは変えない。`claude-guard status` は占有でないとき「占有でない: だれの命令も止めない（owner_only の N 件を除く）」と出し、「誰も通さない」を出さない。占有でないゲームで owner_only の項目を止めたときは、断りの文にその旨を添える（[docs/guard-hook.md](docs/guard-hook.md#占有でないゲームは止めないopen_unless_owned)）。
 
 ### 修正
 
@@ -662,7 +670,8 @@
 - 設定ファイル `~/.config/claude-kitty/config.json`（`view.left`・`view.restore`・`view.guard`）。
 - テスト `python3 tests/run.py`（標準ライブラリだけ。kitty や Chrome は偽物）。
 
-[Unreleased]: https://github.com/hummer98/claude-kitty/compare/v0.9.16...HEAD
+[Unreleased]: https://github.com/hummer98/claude-kitty/compare/v0.9.17...HEAD
+[0.9.17]: https://github.com/hummer98/claude-kitty/compare/v0.9.16...v0.9.17
 [0.9.16]: https://github.com/hummer98/claude-kitty/compare/v0.9.15...v0.9.16
 [0.9.15]: https://github.com/hummer98/claude-kitty/compare/v0.9.14...v0.9.15
 [0.9.14]: https://github.com/hummer98/claude-kitty/compare/v0.9.13...v0.9.14
