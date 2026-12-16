@@ -6,6 +6,14 @@
 
 ## [Unreleased]
 
+### 追加
+
+- タブバーの使用量の設定 `statusline.tabbar_accounts` と `statusline.tabbar_current`。`CLAUDE_CONFIG_DIR` をプロジェクトごとに分けて同時に何個ものアカウントを使う端末では、タブバーの右に全部のアカウントが並び、「いまのアカウント」の太字が、最後に書いたセッションの側へあちこち移っていたため。`tabbar_accounts: "labeled"` で `account_labels` に名前を書いたアカウントだけを出し（既定 `"all"` は今までどおり全部。記録 `usage-accounts.json` にはどちらでも全部を残す）、`tabbar_current: false` でいまのアカウントを太字と明るい色で見分ける表示をやめる（既定 `true` は今までどおり）。設定を書かなければ表示は変わらない。この形で値を取り違えることがあるのは変わらない（[docs/statusline.md](docs/statusline.md#限界)）。誤った値は、タブバーは既定で出し、`claude-kitty doctor` の「設定: statusline」が NG（[docs/config.md](docs/config.md#statuslineclaude-statusline-ステータス行)）。
+
+### 上げるときに手で行うこと
+
+- タブバーの使用量を入れていて、この 2 つの設定を使うなら、kitty を起動し直す（kitty は lib を読み込んだまま使うので、古い lib は新しい項目を「知らない項目」とみて、statusline の設定を全部既定にして出す。たとえば `account_labels` の名前が `A`・`B`… に戻る。`kitten @ load-config` では lib は読み直されない）。
+
 ## [0.9.17] - 2026-12-16
 
 ### 追加

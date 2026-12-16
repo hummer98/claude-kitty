@@ -29,6 +29,8 @@ NOW = 1_800_000_000
 UA = "0a0a0a0a-1111-4111-8111-000000000001"  # 作りもの
 UB = "0b0b0b0b-2222-4222-8222-000000000002"
 ORG = "0c0c0c0c-3333-4333-8333-000000000003"  # 組織の ID（アカウントの ID と別。記録に写らないことを見る）
+UC2 = "0d0d0d0d-4444-4444-8444-000000000004"
+UD = "0e0e0e0e-5555-4555-8555-000000000005"
 FIVE = 5 * 3600
 LEFT = 2 * 86400 + 4 * 3600 + 59  # 「2d4h」
 
@@ -526,6 +528,21 @@ class Record(Env):
         self.assertIn("usage_accounts_file", log.read_text())
 
 
+    def test_labeled_setting_still_records_unnamed_accounts(self):
+        # tabbar_accounts は表示だけの設定: "labeled" でも、名前の無いアカウントを記録に入れて残す
+        c = conf(tabbar_accounts="labeled", tabbar_current=False, account_labels={"0b0b": "work"})
+        self.login(UA)
+        self.assertEqual(self.write(limits(10, NOW + LEFT), c=c), self.path)
+        self.login(UB)
+        self.write(limits(20, NOW + LEFT), now=NOW + 100, c=c)
+        got = self.read()
+        self.assertEqual((got["current"], got["order"]), (UB, [UA, UB]))
+        self.assertEqual((got["accounts"][UA]["seven_day"], got["accounts"][UB]["seven_day"]), (10, 20))
+        # 純粋な関数でも同じ（設定を受け取らない）
+        d = TU.update_accounts(got, UA, SL.usage_record(limits(11, NOW + LEFT)), NOW + 200)
+        self.assertEqual(set(d["accounts"]), {UA, UB})
+
+
 class Cli(Env):
     """claude-statusline からの書き出し。既存の行・usage.json・claude-statusline usage は変わらない。"""
 
@@ -649,6 +666,79 @@ class Render(unittest.TestCase):
         self.assertEqual(TU.plain(self.r(d)), "A reset")
 
 
+class TabbarSettings(unittest.TestCase):
+    """statusline.tabbar_accounts（"all" / "labeled"）と statusline.tabbar_current（true / false）。"""
+    LABELS = {"0b0b": "work", "0D0D0D0D": "home"}  # 鍵の大文字小文字は区別しない（load_statusline_config が小文字にする）
+
+    def four(self, current=UB):
+        return doc(current, (UA, 10, NOW + LEFT), (UB, 20, NOW + LEFT), (UC2, 30, NOW + LEFT), (UD, None, None))
+
+    def c(self, **kw):
+        kw.setdefault("account_labels", {k.lower(): v for k, v in self.LABELS.items()})
+        return conf(**kw)
+
+    def test_default_is_all_and_current_marked(self):
+        self.assertEqual((DEFAULT_STATUSLINE["tabbar_accounts"], DEFAULT_STATUSLINE["tabbar_current"]), ("all", True))
+        d = self.four()
+        explicit = TU.render(d, self.c(tabbar_accounts="all", tabbar_current=True), NOW, 200)
+        self.assertEqual(TU.render(d, self.c(), NOW, 200), explicit)
+        self.assertEqual(TU.plain(explicit), "A 2d4h 10%  D -  home 2d4h 30%  work 2d4h 20%")
+
+    def test_labeled_shows_only_named_accounts(self):
+        d = self.four()
+        before = json.loads(json.dumps(d))
+        c = self.c(tabbar_accounts="labeled")
+        self.assertEqual([(it["label"], it["current"]) for it in TU.items(d, c, NOW)], [("home", False), ("work", True)])
+        ps = TU.render(d, c, NOW, 200)
+        self.assertEqual(TU.plain(ps), "home 2d4h 30%  work 2d4h 20%")
+        self.assertEqual(ps[3][1], (True, TU.FG))  # いまの側の見分けは今までどおり
+        self.assertEqual(d, before)  # 記録は書き換えない
+        # 長く合う鍵が勝つ（labels と同じ規則）
+        c = self.c(tabbar_accounts="labeled", account_labels={"0b0b": "x", "0b0b0b0b-2222": "y"})
+        self.assertEqual(TU.plain(TU.render(d, c, NOW, 200)), "y 2d4h 20%")
+
+    def test_labeled_without_any_match_draws_nothing(self):
+        d = self.four()
+        for labels in ({}, None, {"ffff": "x"}):
+            with self.subTest(labels=labels):
+                c = self.c(tabbar_accounts="labeled", account_labels=labels)
+                self.assertEqual(TU.items(d, c, NOW), [])
+                self.assertEqual(TU.render(d, c, NOW, 200), [])
+
+    def test_labeled_hides_current_without_name(self):
+        d = self.four(current=UA)
+        c = self.c(tabbar_accounts="labeled")
+        self.assertEqual(TU.plain(TU.render(d, c, NOW, 200)), "home 2d4h 30%  work 2d4h 20%")
+        self.assertFalse(any(it["current"] for it in TU.items(d, c, NOW)))
+
+    def test_current_false_draws_all_alike(self):
+        d = doc(UB, (UA, 96, NOW + LEFT), (UB, 86, NOW + LEFT), (UC2, 10, NOW + LEFT), (UD, 99, NOW - 1),
+                ("0f0f0f0f-6666-4666-8666-000000000006", None, None))
+        on, off = TU.pieces(d, self.c(), NOW), TU.pieces(d, self.c(tabbar_current=False), NOW)
+        self.assertEqual(TU.plain(on), TU.plain(off))
+        self.assertEqual([t for t, _ in off if t.strip() in ("reset", "-")], [" reset", " -"])
+        self.assertFalse(any(bold for _, (bold, _) in off))
+        warn = {196, 208}
+        for (t, (_, c_on)), (_, (_, c_off)) in zip(on, off):
+            with self.subTest(t=t):
+                if c_on is None:
+                    self.assertIsNone(c_off)  # 区切り
+                elif c_on in warn:
+                    self.assertEqual(c_off, c_on)  # しきい値の色は同じ
+                else:
+                    self.assertEqual(c_off, TU.FG)  # 名前・% の文・reset・- は全部明るい色（灰は使わない）
+        self.assertEqual(sorted({c for _, (_, c) in off if c in warn}), [196, 208])
+        self.assertNotIn(TU.STALE_COLOR, [c for _, (_, c) in off])
+        # 短い形でも同じ
+        self.assertFalse(any(b for _, (b, _) in TU.pieces(d, self.c(tabbar_current=False), NOW, short=True)))
+
+    def test_both_settings_together(self):
+        d = self.four(current=UB)
+        ps = TU.render(d, self.c(tabbar_accounts="labeled", tabbar_current=False), NOW, 200)
+        self.assertEqual(ps, [("home", (False, TU.FG)), (" 2d4h 30%", (False, TU.FG)), ("  ", (False, None)),
+                              ("work", (False, TU.FG)), (" 2d4h 20%", (False, TU.FG))])
+
+
 class Config(Env):
     def test_values(self):
         self.cfg.write_text(json.dumps({"statusline": {"account_labels": {"0A0A0A0A": " main "}, "tabbar_window": "five_hour",
@@ -667,16 +757,36 @@ class Config(Env):
                {"account_labels": {"0a0a": ""}}, {"account_labels": {"0a0a": "  "}}, {"account_labels": {"0a0a": "x" * 17}},
                {"account_labels": {"0a0a": "a\nb"}}, {"account_labels": {"0a0a": 1}},
                {"account_labels": {"0a0a": "x", "0A0A": "y"}},
-               {"tabbar_window": "week"}, {"usage_accounts_file": "rel.json"}, {"usage_accounts_file": 1}]
+               {"tabbar_window": "week"}, {"usage_accounts_file": "rel.json"}, {"usage_accounts_file": 1},
+               {"tabbar_accounts": "some"}, {"tabbar_accounts": 1}, {"tabbar_accounts": None}, {"tabbar_accounts": ["all"]},
+               {"tabbar_accounts": "Labeled"}, {"tabbar_current": "no"}, {"tabbar_current": 0}, {"tabbar_current": None}]
         for sl in bad:
             with self.subTest(sl=sl):
                 self.cfg.write_text(json.dumps({"statusline": sl}))
                 with self.assertRaises(ValueError):
                     load_statusline_config(self.env)
 
+    def test_tabbar_accounts_and_current_values(self):
+        self.cfg.write_text(json.dumps({"statusline": {"tabbar_accounts": "labeled", "tabbar_current": False}}))
+        for c in (load_statusline_config(self.env), TU.load_conf(self.env)):
+            self.assertEqual((c["tabbar_accounts"], c["tabbar_current"]), ("labeled", False))
+        self.cfg.write_text("{}")
+        c = load_statusline_config(self.env)
+        self.assertEqual((c["tabbar_accounts"], c["tabbar_current"]), ("all", True))
+        # 誤りは「知らない項目」ではなく、値の検査で出る
+        for key, v in (("tabbar_accounts", "some"), ("tabbar_accounts", None), ("tabbar_current", "no"), ("tabbar_current", None)):
+            with self.subTest(key=key, v=v):
+                self.cfg.write_text(json.dumps({"statusline": {key: v}}))
+                with self.assertRaisesRegex(ValueError, f"statusline\\.{key} は"):
+                    load_statusline_config(self.env)
+
     def test_broken_config_falls_back_to_defaults_for_display(self):
         self.cfg.write_text("{broken")
         self.assertEqual(TU.load_conf(self.env)["tabbar_window"], "seven_day")
+        # 誤った値も、タブバーは既定で出す（"labeled" に絞らず、いまの側も見分ける）
+        self.cfg.write_text(json.dumps({"statusline": {"tabbar_accounts": "some", "tabbar_current": False}}))
+        c = TU.load_conf(self.env)
+        self.assertEqual((c["tabbar_accounts"], c["tabbar_current"]), ("all", True))
 
 
 # ---- kitty/tab_bar.py（kitty の型は偽物） ---------------------------------------------
