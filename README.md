@@ -245,6 +245,7 @@ Claude Code の hook から呼び、セッションの状態をペインの背�
   - 設定と統括の名前は watch の起動時に読む（変えたら watch を起動し直す）。
   - 統括が受け取れない（relay の hook が無い・`relay.receivers` に無い）と、知らせは失われ、errors.log に残るだけ。
   - kitty の外のセッションは、フォーカスが分からないので待ち始めからだけ数える。
+  - 知らせを送る間（受信箱のロック 10 秒・統括のペインへの印（ペインごとにロック 5 秒と kitten 2 秒）・起こす知らせで、最悪数十秒）は、色の見張りの毎秒の回が止まる。relay に断られた知らせ（ロックが取れない・通数の上限など）は失われ、errors.log に理由ごとに 1 回だけ残る。
 - `claude-state waiting [--tag T] [--clear]`: ふつうの文で問いを残したときに担当が手で呼ぶ。`--tag` は名前つきの手の待ち。外れ方は同じだが、tag `login`（`claude-browser login wait` が使う）だけは、ターンの規則と人の入力では外れず、`--clear` と SessionStart でだけ外れる。tag つきは、記録の無いペインと、いまのセッションが違うペインには付けない。`--clear` は付けた手の待ち（`--tag` ならその tag のものだけ）を外す。そのターンの Stop でも done に変わらず、人が打てば working に戻る。人が打たずに次のターンが始まったとき（他のセッションからのメッセージなど）は、そのターンの最後の返答でも呼べば待受のまま、呼ばなければその Stop で待受が消える。
 - `claude-state pending [SESSION_ID] [--json] [--clear]`: 判断待ち（ユーザーの判断を待っている問い）の一覧を出す・手で下ろす。一覧はターンが終わるたびに外から安いモデルが決め直し、一覧があれば待受中の色にする（設定 `state.pending_judge.enabled`、既定は無効。[docs/pending.md](docs/pending.md)）。
 - `claude-state list [--json] [--all]`: 統括用。1 行 1 セッションで role・状態・続いている時間（waiting・done・working・idle の順）。`--all` は claude が動いていない古い記録も出す。

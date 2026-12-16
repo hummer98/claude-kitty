@@ -10,6 +10,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -149,6 +150,8 @@ class OnceAfterMinutes(Base):
         self.pw.check(1300)
         self.records = []  # 待ちが外れた
         self.pw.check(1310)
+        self.assertEqual(len(json.loads(self.state_file.read_text())["fired"]), 1)  # 1 回だけでは消さない
+        self.pw.check(1315)
         self.assertEqual(json.loads(self.state_file.read_text()), {"fired": []})
         self.records = [record(at=2000)]  # 同じ鍵で新しい待ち
         self.assertEqual(self.pw.check(2299), 0)
@@ -177,7 +180,31 @@ class OnceAfterMinutes(Base):
         pw = PW.PermWatch({}, {"enabled": True, "minutes": 5}, "main", read=lambda: list(self.records),
                           alive=lambda e: False, send=self.send, log=self.logs.append, state_file=self.state_file)
         pw.check(1310)
+        pw.check(1315)
         self.assertEqual(pw.fired, set())
+
+    def test_one_missed_check_does_not_fire_again(self):
+        self.pw.check(1300)
+        self.records = []  # 1 回の見回りだけ見えなかった（alive が一瞬はずれたなど）
+        self.pw.check(1305)
+        self.records = [record()]  # 同じ待ちが戻った
+        self.assertEqual(self.pw.check(1310), 0)
+        self.records = []
+        self.pw.check(1315)
+        self.records = [record()]  # 数えたのは続けての回数だけ（間に見えたら数え直す）
+        self.assertEqual(self.pw.check(1320), 0)
+        self.assertEqual(len(self.sent), 1)
+
+    def test_two_missed_checks_then_new_at_fires(self):
+        self.pw.check(1300)
+        self.records = []
+        self.pw.check(1305)
+        self.pw.check(1310)
+        self.assertEqual(self.pw.fired, set())
+        self.records = [record(at=1400)]  # 同じ鍵で新しい待ち
+        self.assertEqual(self.pw.check(1699), 0)
+        self.assertEqual(self.pw.check(1700), 1)
+        self.assertEqual(len(self.sent), 2)
 
     def test_unwritable_state_kept_in_memory(self):
         blocker = self.t / "file"
@@ -382,6 +409,39 @@ class RelayDelivery(unittest.TestCase):
         self.assertNotIn(SECRET, json.dumps(json.loads((R.state_root(self.env) / "log.jsonl").read_text().splitlines()[-1])))
 
 
+class Clip(unittest.TestCase):
+    """本文を relay.max_bytes に収める（行の途中で切らず、「ほか N 件」を添える）。"""
+
+    def test_clip_whole_lines(self):
+        lines = [PW.line_of({"role": f"dev-{i}", "window": 4, "sid": "s", "agent": False, "tool": "Bash",
+                             "at": 1000.0}, 5) for i in range(5)]
+        text = "\n".join(lines)
+        self.assertEqual(PW.clip_lines(text, 100000), text)
+        one = len(lines[0].encode("utf-8"))
+        out = PW.clip_lines(text, one * 2 + 80)
+        self.assertLessEqual(len(out.encode("utf-8")), one * 2 + 80)
+        got = out.split("\n")
+        self.assertEqual(got[:2], lines[:2])  # 入った行はそのまま
+        self.assertEqual(got[2], "（ほか 3 件。長いので省いた）")
+        self.assertEqual(PW.clip_lines(text, 100), "（ほか 5 件。長いので省いた）")
+        self.assertLessEqual(len(PW.clip_lines(text, 10).encode("utf-8")), 10)  # 要約も入らない上限でも超えない
+
+    def test_relay_send_clips_to_max_bytes(self):
+        import relay as R
+        with tempfile.TemporaryDirectory() as t:
+            (Path(t) / "run").mkdir()
+            cfg = Path(t) / "c.json"
+            cfg.write_text(json.dumps({"relay": {"receivers": ["main"], "max_bytes": 300}}))
+            env = {"HOME": t, "CLAUDE_KITTY_CONFIG": str(cfg), "XDG_STATE_HOME": t + "/st", "XDG_RUNTIME_DIR": t + "/run"}
+            text = "\n".join(PW.line_of({"role": f"dev-{i}", "window": 4, "sid": "s", "agent": False, "tool": "Bash",
+                                         "at": 1000.0}, 5) for i in range(4))
+            ok, how = PW.relay_send(env, "main", text)
+            self.assertTrue(ok, how)
+            [rec] = R.inbox_items(env, "main")
+            self.assertLessEqual(len(rec["body"].encode("utf-8")), 300)
+            self.assertRegex(rec["body"], r"（ほか [0-9]+ 件。長いので省いた）$")
+
+
 class StateTool(unittest.TestCase):
     """A10: PermissionRequest の待ちにツール名だけを残す。"""
 
@@ -489,7 +549,8 @@ class WatchCli(unittest.TestCase):
             cs = load_claude_state()
             sent = []
             pw = PW.PermWatch({}, {"enabled": True, "minutes": 5}, "main",
-                              read=lambda: [record(at=0), record(sid="s2", role=None, window=7, tool=None, agent="x", at=0)],
+                              read=lambda: [record(at=0), record(sid="s2", role=None, window=7, tool=None, agent="x", at=0),
+                                            record(sid="s3", role="main", at=time.time())],
                               alive=lambda e: True, send=lambda r, x: sent.append(x) or (True, ""),
                               state_file=Path(t) / "pw" / "state.json")
             out = io.StringIO()
@@ -499,6 +560,8 @@ class WatchCli(unittest.TestCase):
             text = out.getvalue()
             self.assertIn("perm 役割 dev-a: ツール Bash、", text)
             self.assertIn("perm 役割不明（kitty のペイン 7）: ツール 不明（サブエージェント）", text)
+            self.assertIn("perm 役割 main: ツール Bash、0 分（統括。知らせない）", text)
+            self.assertEqual(text.count("（統括。知らせない）"), 1)  # 統括でない行には付けない
             self.assertEqual(sent, [])
             self.assertFalse(pw.state_file.exists())
             self.assertEqual(pw.fired, set())

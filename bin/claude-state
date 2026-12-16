@@ -573,9 +573,9 @@ def cmd_watch(env, to=None, interval=1.0, once=False, sleep=time.sleep, now=time
         try:
             if perm and once:
                 # 確認用: 許可の待ちの一覧だけ（送らない・印を付けない）
-                for who_, tool, mins, fired, sub in perm.preview(t):
+                for who_, tool, mins, fired, sub, master in perm.preview(t):
                     print(f"perm {who_}: ツール {tool or '不明'}{'（サブエージェント）' if sub else ''}、{mins:.0f} 分"
-                          + ("（知らせ済み）" if fired else ""))
+                          + ("（知らせ済み）" if fired else "") + ("（統括。知らせない）" if master else ""))
             elif perm and perm.due(m0):
                 perm.check(t)
         except Exception as e:  # noqa: BLE001

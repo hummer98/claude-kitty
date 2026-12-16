@@ -7,7 +7,8 @@ Claude Code の許可の確認（PermissionRequest・Notification の permission
 - 見るもの: 生きているセッションの記録の、kind が permission の待ち（perm:*・permnote:*。サブエージェントのものも）。
   記録は読むだけで、書かない。
 - 同じ待ち: (session_id, 待ちの鍵, at) の組。知らせた印は、この組の sha1 だけを runtime_dir の state.json に置く
-  （送る前に書く。書けなければ動いている間だけ覚える）。組が記録から消えたら印も消す（新しい待ちは at が違うので、また鳴る）。
+  （送る前に書く。書けなければ動いている間だけ覚える）。組が 2 回続けて記録から消えたら印も消す（新しい待ちは
+  at が違うので、また鳴る。1 回だけ見えなかったときは残し、同じ待ちで鳴らし直さない）。
 - 経過の起点: 待ち始め（at）と、そのペインにフォーカスが入った・出た最後の時刻（statewatch の Watch が知らせる）の遅い方。
   人がそのペインに触れたら時計を巻き戻すだけで、鳴らすのをやめはしない（見たのに答えずに離れた待ちを取りこぼさないため）。
   kitty の外の記録（window が無い）は at だけ。
@@ -27,6 +28,7 @@ from pathlib import Path
 from rundir import runtime_dir
 
 VIA = "claude-state"
+MISSING_CHECKS = 2  # 印の待ちがこの回数の見回りで続けて見えなければ、解消したとして印を消す
 CHECK_EVERY = 5.0  # 見回りの間隔（秒。分の単位で数えるので、色の見張りの毎秒より粗くてよい）
 
 
@@ -89,6 +91,19 @@ def line_of(w, minutes):
             f"待ち始め {started_text(w['at'])}")
 
 
+def clip_lines(text, limit):
+    """1 件 1 行の本文を、UTF-8 で limit バイトに収める（relay.max_bytes を超えて受信箱に断られないように）。
+    行の途中では切らず、入らなかった行の数を末尾の「ほか N 件」で示す。1 行も入らなければ「ほか N 件」だけ。"""
+    if len(text.encode("utf-8")) <= limit:
+        return text
+    lines = text.split("\n")
+    for keep in range(len(lines) - 1, -1, -1):
+        out = "\n".join(lines[:keep] + [f"（ほか {len(lines) - keep} 件。長いので省いた）"])
+        if len(out.encode("utf-8")) <= limit:
+            return out
+    return out.encode("utf-8")[:max(0, limit)].decode("utf-8", "ignore")  # 要約の行も入らないほど小さい上限
+
+
 def relay_send(env, master, text):
     """統括の受信箱へ（relay.receive の local）。(届いたか, 理由)。受け取りが断ると分かっていれば receive を呼ばない。"""
     import relay
@@ -101,6 +116,7 @@ def relay_send(env, master, text):
         return False, "relay.enabled が false（受け取りを止めている）"
     if master not in rconf["receivers"]:
         return False, f"統括 {master} が relay.receivers に無い（受け取らない）"
+    text = clip_lines(text, rconf["max_bytes"])
     data = json.dumps({"body": text, "via": VIA}, ensure_ascii=False).encode("utf-8")
     line, rc = relay.receive(env, relay.LOCAL, f"recv {master}", data, local=True)
     return rc == 0, line
@@ -122,6 +138,7 @@ class PermWatch:
         self.fired = self._load()
         self.touched = {}      # (socket, ペイン id) → そのペインにフォーカスが入った・出た最後の時刻
         self.logged = set()    # errors.log に書いた理由（同じ理由を繰り返さない）
+        self.missing = {}      # 印 → 続けて見えなかった見回りの回数
         self.next_at = None
 
     # ---- 印 ----
@@ -170,8 +187,18 @@ class PermWatch:
         limit = self.conf["minutes"] * 60
         found = perm_waits(self.read(), self.alive)
         current = {w["mark"] for w in found}
-        changed = bool(self.fired - current)
-        self.fired &= current  # 解消した待ちの印を消す
+        changed = False
+        for m in list(self.fired):
+            if m in current:
+                self.missing.pop(m, None)
+                continue
+            # 解消した待ちの印を消す。1 回だけ見えなかった（alive の判定が一瞬はずれたなど）ときは残し、
+            # 同じ待ちが戻ってきても鳴らし直さない。2 回続けて見えなければ消す
+            self.missing[m] = self.missing.get(m, 0) + 1
+            if self.missing[m] >= MISSING_CHECKS:
+                self.fired.discard(m)
+                self.missing.pop(m, None)
+                changed = True
         for k in [k for k, t in self.touched.items() if now - t >= limit]:
             del self.touched[k]  # 古いフォーカスは起点を動かさない（at の方が遅いか、もう過ぎている）
         new = []
@@ -203,8 +230,10 @@ class PermWatch:
         return len(new)
 
     def preview(self, now):
-        """[(役割の文, ツール, 経過の分, 知らせ済みか, サブエージェントか)]（送らない・印を付けない。--once 用）。"""
+        """[(役割の文, ツール, 経過の分, 知らせ済みか, サブエージェントか, 統括か)]（送らない・印を付けない。--once 用）。"""
         rows = []
         for w in sorted(perm_waits(self.read(), self.alive), key=lambda w: w["at"]):
-            rows.append((who_text(w), w["tool"], max(0.0, now - w["at"]) / 60, w["mark"] in self.fired, w["agent"]))
+            master = self.master is not None and w["role"] == self.master
+            rows.append((who_text(w), w["tool"], max(0.0, now - w["at"]) / 60, w["mark"] in self.fired, w["agent"],
+                         master))
         return rows
