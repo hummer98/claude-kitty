@@ -175,8 +175,11 @@ class Watch:
     """
 
     def __init__(self, d, colors, base, ls=rc_ls, get_bg=rc_background, set_bg=None, log=None,
-                 alive=alive, watcher=None, repaint=True):
+                 alive=alive, watcher=None, repaint=True, on_focus=None):
         self.d, self.colors, self.base = Path(d), colors, base
+        # 前面のペインが変わったときに呼ぶ (socket, 前のペイン id, 今のペイン id, 時刻)（None は前面なし。lib/permwatch.py）。
+        # 起動のときの最初の観測と、ls の失敗から戻った最初の観測では呼ばない（変わったかが分からないため）
+        self.on_focus = on_focus
         self.ls, self.get_bg, self.set_bg = ls, get_bg, set_bg or (lambda sock, wid, bg: True)
         self.log = log or (lambda msg: None)
         self.alive = alive
@@ -215,6 +218,11 @@ class Watch:
         wid = focused_pane(osw_list)
         prev = self.focus.get(sock)
         if prev is None or prev[0] != wid:
+            if prev is not None and self.on_focus is not None:
+                try:
+                    self.on_focus(sock, prev[0], wid, now)
+                except Exception as e:  # noqa: BLE001 — 知らせる先の失敗で色の見張りを止めない
+                    self.log(f"{sock}: フォーカスの知らせに失敗: {type(e).__name__}: {e}")
             self.focus[sock] = prev = (wid, now)  # 別のペインへ動いた（kitty が前面でなくなったのも含む）: 数え直す
         entries = all_states(self.d)
         out = []

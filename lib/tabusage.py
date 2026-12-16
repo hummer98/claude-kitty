@@ -37,6 +37,9 @@
 表示（render。kitty/tab_bar.py が描く）:
   - アカウントごとに「ラベル 残り時間 %」（statusline.usage_text と同じ形）。窓は設定 statusline.tabbar_window（既定 7 日）。
   - 並びはラベルの順で固定。いまの側は明るい色（kitty の foreground）でラベルを太字、ほかは「最後に見た値」なので灰（244）。
+    設定 statusline.tabbar_current が false なら見分けない（全部を明るい色、太字なし。置き場を分けて同時に何個もの
+    アカウントを使う端末では「いまの側」が最後に書いたセッションの側になり、太字があちこちへ移るため）。
+  - 設定 statusline.tabbar_accounts が "labeled" なら、account_labels に名前のあるアカウントだけを出す（記録は全部残す）。
   - 戻る時刻を過ぎた窓は、古い % を出さずに「reset」。値がまだ無いアカウントは「-」。
   - % の色は週の使用量と同じ（statusline.usage_color = weekly_thresholds / weekly_colors。ほかの側も同じ色）。
   - 幅が足りなければ、残り時間を省いた短い形（「A 41%」）、それでも入らなければ何も出さない（タブを優先）。
@@ -356,14 +359,22 @@ def default_label(i):
     return chr(ord("A") + i) if i < 26 else f"#{i + 1}"
 
 
-def labels(doc, account_labels):
-    """{uuid: 表示名}。設定（accountUuid の頭 → 名前。長く合うものが勝つ）が無ければ、初めて見た順に A, B, …"""
+def configured_labels(doc, account_labels):
+    """{uuid: 表示名} のうち、設定（accountUuid の頭 → 名前。大文字小文字を区別しない頭の一致、長く合うものが勝つ）に
+    当たるものだけ。"""
     conf = {k.lower(): v for k, v in (account_labels or {}).items()}
     out = {}
-    for i, u in enumerate(doc["order"]):
+    for u in doc["order"]:
         hits = [k for k in conf if u.startswith(k)]
-        out[u] = conf[max(hits, key=len)] if hits else default_label(i)
+        if hits:
+            out[u] = conf[max(hits, key=len)]
     return out
+
+
+def labels(doc, account_labels):
+    """{uuid: 表示名}。設定に名前が無ければ、初めて見た順に A, B, …"""
+    named = configured_labels(doc, account_labels)
+    return {u: named.get(u, default_label(i)) for i, u in enumerate(doc["order"])}
 
 
 def text_width(s):
@@ -381,9 +392,11 @@ def items(doc, conf, now):
     state: "value"（% がある）/ "reset"（戻る時刻を過ぎた）/ "none"（値が無い）。"""
     window = conf.get("tabbar_window", "seven_day")
     names = labels(doc, conf.get("account_labels"))
+    # labeled: 名前を付けたアカウントだけ（いまの側でも、名前が無ければ出さない）。記録には全部が残る
+    shown = configured_labels(doc, conf.get("account_labels")) if conf.get("tabbar_accounts") == "labeled" else names
     out = []
     for i, u in enumerate(doc["order"]):
-        if u not in doc["accounts"]:
+        if u not in doc["accounts"] or u not in shown:
             continue
         e = doc["accounts"][u]
         pct = _pct(e.get(window))
@@ -399,11 +412,13 @@ def items(doc, conf, now):
 def pieces(doc, conf, now, short=False):
     """[(文字, (太字か, 色))] の並び。色は FG（kitty の foreground）か 256 色の番号か None（区切りの空白）。"""
     out = []
+    mark = conf.get("tabbar_current", True)  # false: いまの側を見分けない（全部 FG・太字なし。灰は使わない）
     for n, it in enumerate(items(doc, conf, now)):
         if n:
             out.append((SEP, (False, None)))
-        base = FG if it["current"] else STALE_COLOR
-        out.append((it["label"], (it["current"], base)))
+        cur = it["current"] if mark else False
+        base = FG if cur or not mark else STALE_COLOR
+        out.append((it["label"], (cur, base)))
         color = base
         if it["state"] == "value":
             body = f"{int(round(it['pct']))}%" if short else usage_text(it["pct"], it["reset"], now)

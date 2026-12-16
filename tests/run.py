@@ -4223,6 +4223,7 @@ SIDE_TESTS = {
     "reboot_test": "Reboot",
     "pending_test": "Pending",
     "copy_link_test": "CopyLink",
+    "perm_watch_test": "PermWatch",
 }
 
 
