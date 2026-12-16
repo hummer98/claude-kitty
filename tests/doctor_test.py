@@ -399,6 +399,20 @@ class Doctor(unittest.TestCase):
         self.assertEqual(r["status"], "ng")
         self.assertIn("statusline.name", r["detail"])
 
+    def test_statusline_tabbar_config_row(self):
+        # tabbar_accounts・tabbar_current は知っている項目。正しい値は ok、誤った値は NG で項目の名前が出る
+        cfg = self.w.root / "config.json"
+        for sl in ({"tabbar_accounts": "labeled", "tabbar_current": False}, {"tabbar_accounts": "all", "tabbar_current": True}):
+            with self.subTest(sl=sl):
+                cfg.write_text(json.dumps({"statusline": sl}))
+                self.assertEqual(self.by_name(self.w.ctx())["設定: statusline"]["status"], "ok")
+        for key, v in (("tabbar_accounts", "some"), ("tabbar_current", None)):
+            with self.subTest(key=key):
+                cfg.write_text(json.dumps({"statusline": {key: v}}))
+                r = self.by_name(self.w.ctx())["設定: statusline"]
+                self.assertEqual(r["status"], "ng")
+                self.assertIn(f"statusline.{key}", r["detail"])
+
 
 class ConfigExample(unittest.TestCase):
     """config.example.json の全部の節が、各ツールの読み込みで問題なく読め、docs/config.md に全部の項目がある。"""

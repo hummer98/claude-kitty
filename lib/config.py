@@ -460,8 +460,12 @@ def load_disk_watch_config(env, path=None):
 DEFAULT_STATUSLINE = {"name": False, "context": True, "context_thresholds": [200000, 400000], "context_colors": [186, 173],
                       "weekly_roles": ["left"], "weekly_thresholds": [85, 95], "weekly_colors": [208, 196],
                       "waits": True, "usage_file": True, "usage_warn_percent": 96,
-                      "usage_accounts_file": True, "account_labels": {}, "tabbar_window": "seven_day"}
+                      "usage_accounts_file": True, "account_labels": {}, "tabbar_window": "seven_day",
+                      "tabbar_accounts": "all", "tabbar_current": True}
 USAGE_WINDOWS = ("seven_day", "five_hour")
+# タブバーに出すアカウント: all = 記録の全部、labeled = account_labels に名前のあるものだけ
+# （置き場を分けて同時に何個ものアカウントを使う端末で、見たいものだけに絞るため）
+TABBAR_ACCOUNTS = ("all", "labeled")
 ACCOUNT_LABEL_MAX = 16  # タブバーの右の余白は狭いので、名前は短く（2 アカウントで 40 桁ほどに収めたい）
 
 
@@ -481,7 +485,7 @@ def _color_steps(sl, key, lo, hi, path):
 def load_statusline_config(env, path=None):
     """claude-statusline の設定 {"name", "context", "context_thresholds", "context_colors", "weekly_roles",
     "weekly_thresholds", "weekly_colors", "waits", "usage_file", "usage_warn_percent", "usage_accounts_file", "account_labels",
-    "tabbar_window"} を返す（weekly_roles の "left" は view.left に置き換える。account_labels の鍵は小文字にそろえる）。
+    "tabbar_window", "tabbar_accounts", "tabbar_current"} を返す（weekly_roles の "left" は view.left に置き換える。account_labels の鍵は小文字にそろえる）。
 
       {"statusline": {"weekly_roles": ["left", "ops"], "context_thresholds": [150000, 300000]}}
 
@@ -546,6 +550,12 @@ def load_statusline_config(env, path=None):
     tw = sl.get("tabbar_window", "seven_day")
     if tw not in USAGE_WINDOWS:
         raise ValueError(f"{path} の statusline.tabbar_window は {' / '.join(USAGE_WINDOWS)}: {tw!r}")
+    ta = sl.get("tabbar_accounts", DEFAULT_STATUSLINE["tabbar_accounts"])
+    if not (isinstance(ta, str) and ta in TABBAR_ACCOUNTS):
+        raise ValueError(f"{path} の statusline.tabbar_accounts は {' / '.join(TABBAR_ACCOUNTS)}: {ta!r}")
+    tc = sl.get("tabbar_current", DEFAULT_STATUSLINE["tabbar_current"])
+    if not isinstance(tc, bool):  # null も誤り（name と同じ）
+        raise ValueError(f"{path} の statusline.tabbar_current は true / false: {tc!r}")
     wp = sl.get("usage_warn_percent", DEFAULT_STATUSLINE["usage_warn_percent"])
 
     def pct_ok(x):
@@ -554,7 +564,8 @@ def load_statusline_config(env, path=None):
     if not (pct_ok(wp) or (isinstance(wp, dict) and set(wp) <= set(USAGE_WINDOWS) and all(map(pct_ok, wp.values())))):
         raise ValueError(f"{path} の statusline.usage_warn_percent は 0〜100 の数か、"
                          f"{{\"seven_day\": 96, \"five_hour\": 90}} の形: {wp!r}")
-    out.update(usage_accounts_file=af, account_labels={k.lower(): v.strip() for k, v in labels.items()}, tabbar_window=tw)
+    out.update(usage_accounts_file=af, account_labels={k.lower(): v.strip() for k, v in labels.items()}, tabbar_window=tw,
+               tabbar_accounts=ta, tabbar_current=tc)
     out.update(usage_warn_percent=dict(wp) if isinstance(wp, dict) else wp, usage_file=uf, name=nm, context=c, context_thresholds=ct, context_colors=cc, weekly_thresholds=wt, weekly_colors=wc, waits=wa,
                weekly_roles=list(dict.fromkeys(left if x == "left" else x for x in roles)))
     return out

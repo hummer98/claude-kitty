@@ -117,7 +117,9 @@
     "usage_warn_percent": 96,
     "usage_accounts_file": true,
     "account_labels": {},
-    "tabbar_window": "seven_day"
+    "tabbar_window": "seven_day",
+    "tabbar_accounts": "all",
+    "tabbar_current": true
   },
   "waits": {
     "enabled": true,
