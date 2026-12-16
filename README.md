@@ -275,7 +275,7 @@ Claude Code の hook から呼び、セッションの状態をペインの背�
 
 ## claude-show（見てほしいものを開く）
 
-`claude-show FILE_OR_URL [--ratio 0.6]` — 見てほしいものを開く。結果は 1 行の JSON。
+`claude-show FILE_OR_URL [--ratio 0.6] [--force]` — 見てほしいものを開く。結果は 1 行の JSON。
 
 - HTML（`.html`/`.htm`）と URL: `claude-browser open <file:// か URL> --area others --mode show --focus none`（左の列を除いた右側のうち、自分のペインの横を避けた広い方を縦 100% で覆い、会話は見せたまま。入力先は動かさない。`--ratio` を付ければその場所の上から何割）。Flatpak / Snap の Chrome から見えない場所なら、claude-browser が表示用のコピーを写して開く（claude-browser の項）。
   - そのときも `target` は元のファイルのままで、`staged` に表示用のコピー、`note` に「直すのは元のファイル。直したらもう一度呼ぶと写し直す」が入る。写さなかった参照などの知らせは `warnings` に入る。
@@ -288,6 +288,7 @@ Claude Code の hook から呼び、セッションの状態をペインの背�
   - 記録に共同作業の印（`coop`、[docs/guard-hook.md](docs/guard-hook.md#共同作業coop)）があり、このペインの役割が `coop.with` にあれば、ユーザーと一緒に操作しているので開く（結果の `coop` に印の説明）。ゲームの窓が前面なら断る（exit 2、`"skipped": "ゲームの窓が前面にある"`）。共同作業の HTML は `--no-above` も付けて開く（ユーザーがゲームに戻ったとき Chrome を上に残さない）。印が効いている間、`coop.with` に無い担当は、owner が担当（`launch --coop`）でも人がプレイ中として断る。
   - プロセスが動いていない（`pgrep` を呼べないときも、claude-guard と同じく動いていないと数える）ときは今までどおり。ガードが無い・無効（`enabled: false`）・`process` が無いときも開くが、保護が効いていないので結果の `warnings` に知らせを入れる。`view.playtest_guard` の値が文字列でなければ、開かない側に倒して exit 2。
   - 担当が起動したゲーム（記録の owner が役割）を、そのまま人に渡して遊んでもらうと、e2e と見分けられず開いてしまう。テストプレイ用に渡すときは、人の名前など役割でない owner で起動し直す。
+  - `--force`: ユーザーが見せてと頼んだときだけ付ける。人がプレイ中の断りと、共同作業でゲームの窓が前面の断りを越えて開く（結果の `forced` に越えた理由。設定の誤りで断っていたときはその文。HTML は `--no-above` も付ける）。保護する窓（`view.guard`）が前面なら force でも exit 2（`retry` に「ユーザーが kitty に戻ってから呼び直す」）。越えるものが無ければ `--force` 無しと同じ結果。`view.guard` にゲームの窓を入れているなら、共同作業でゲームが前面のときは force でも view.guard で断る（変わるのは `retry` の文だけ）。
 - kitty の外では `xdg-open`（macOS は `open`）に渡す。
 - 設定の `browser.enabled` が `false` なら、kitty の中でも HTML・画像・URL（ほかの種類のファイルも、kitty の外と同じく）を `xdg-open`（macOS は `open`）に渡す（結果の `via` が `"browser.enabled: false"`）。
 - overlay は重ねた先のペインと同じ window group に入るので、claude-view は並べ替えの対象に数えない。
