@@ -223,6 +223,25 @@ hook は `tools/install.sh --hooks=lang` と明示したときだけ入ります
 - `claude-kitty doctor` の「ディスク: <path>」の行に、使用率と、閾値を超えているか（超えていれば注意）を出す。設定が壊れていれば「設定: disk_watch」が NG になり、watch は見張りだけを止めて（色の見張りは続ける）errors.log に残す。
 - 設定を変えたら `systemctl --user restart claude-state-watch.service`（watch は起動したときに設定を読む）。
 
+## permission_watch（claude-state watch: 許可の待ちの知らせ）
+
+常駐の `claude-state watch` が、claude-state の記録の許可の待ち（Claude Code の許可の確認。サブエージェントのツールのものも）が `minutes` 分続いたセッションを、統括の受信箱に 1 回知らせる。確認がペインに出たまま誰も気づかずに、長く止まることがあるため。既定は切。
+
+| 項目 | 既定 | 意味 |
+|---|---|---|
+| `enabled` | `false` | `true` で知らせる |
+| `minutes` | `5` | 待ちがこれだけ（分。1〜1440）続いたら知らせる。人がそのペインの前にいて、すぐ答える場合に鳴らさないため |
+
+- 送り先は `waits.master_role`（`null` なら `view.left`、無ければ `main`）。`disk_watch.notify_role` とは別の設定で、受信箱に置いて会話に渡すため（claude-relay の受け口。止まっているセッションでも、次のターンで受け取る）。**統括が `relay.receivers` に入っていて、relay の hook（`tools/install.sh --hooks=relay`）が入っている必要がある**（[relay.md](relay.md)）。届いた枠の送り元は `claude-state`、返信不要。
+- 本文は、1 回の見回り（5 秒ごと）で見つかった分を 1 通に、1 件 1 行: `許可の確認が 5 分以上、答えられていない: 役割 dev-a のツール Bash（サブエージェントの待ち）、待ち始め 12/16 10:03`。役割の無い記録は「役割不明（kitty のペイン 12）」か「役割不明（セッション <id の頭 8 文字>）」、ツール名が分からなければ「ツール不明」。本文は `relay.max_bytes` に収め、入らない行は行ごと省いて末尾に「（ほか N 件。長いので省いた）」と添える。コマンドの本文・ツールの入力は、本文にもログにも出さない（秘密が混じりうるため）。
+- 同じ待ち（セッション・待ち・待ち始めの時刻の組）は 1 回だけ。待ちが解消したら（2 回続けての見回りで記録に見えなければ。1 回だけ見えなかったときは、同じ待ちで鳴らし直さない）、次の待ちでまた知らせる。統括自身の待ちは知らせない（`view.leads` のタブごとの統括は統括として扱わず、その待ちも知らせる）。
+- 数え始めは、待ち始めと、そのあとにそのペインへフォーカスが入った・出た最後の時刻の遅い方（人がそのペインに触れたら数え直すが、見て答えずに離れた待ちも、そこから `minutes` 分で知らせる）。kitty の外のセッションは待ち始めからだけ数える。
+- 知らせた印は `$XDG_RUNTIME_DIR/claude-perm-watch/state.json`（無ければ `/tmp/claude-kitty-<uid>/…`）。中は組の sha1 だけ。送る前に書き、watch を起動し直しても同じ知らせを繰り返さない。
+- 送れない（relay の受け取りを止めている・統括が `relay.receivers` に無い・受け取りの失敗）ときは、理由ごとに 1 回だけ errors.log に残し、送り直さない。デスクトップの通知・音は出さない。
+- `claude-state watch --once` は、許可の待ちの一覧（役割・ツール・待ち始めからの分・知らせ済みか）を出すだけで、送らず、印も付けない（フォーカスでの数え直しは常駐だけが知っているので、分は待ち始めから数える）。統括自身の待ちには「（統括。知らせない）」と添える。
+- `claude-kitty doctor` の「設定: permission_watch」が設定の誤りを、有効なときの「許可の待ちの知らせ」が、統括の名前・`relay.receivers` に入っているか・watch のサービスが動いているか（macOS は launchd に読み込まれているか）を出す。設定が壊れていれば、watch はこの知らせだけを止めて（色の見張りは続ける）errors.log に残す。知らない項目は設定の誤り。`"permission_watch": null` は書いていないのと同じ。
+- 設定と統括の名前は watch の起動時に読む。変えたら `systemctl --user restart claude-state-watch.service`。限界は [README](../README.md) の claude-state の節。
+
 ## statusline（claude-statusline: ステータス行）
 
 任意の `bin/claude-statusline`（Claude Code の `statusLine` に入れたときだけ使う。[statusline.md](statusline.md)）の表示を変える。

@@ -35,6 +35,7 @@ BG_FINISHED = ("completed", "failed", "killed", "stopped", "cancelled")
 # 許可を待っている同じエージェントが、これより後に別のツールを呼び始めたら、その許可は片付いた（断られた）と見なす。
 # 並行するツール呼び出しの PreToolUse は 1 秒以内に続けて来るので、それより長くとる
 STALE_WAIT = 2.0
+_TOOL_NAME = re.compile(r"[A-Za-z0-9_.:-]{1,128}")  # 記録の許可の待ちに残すツール名の形（mcp__x__y も入る）
 # 他のセッションからの「通知」（返事も作業も要らない知らせ）の印。そのターンは色を変えない（設定 state.notice で決める）。
 # 印の言い回しはチームの約束ごとなので、既定は空（何も通知とみなさない）。例は docs/config.md
 DEFAULT_NOTICE = {"contains": [], "prefix": []}
@@ -249,7 +250,7 @@ def _reconcile(agents, tasks, now):
 def transition(prev, event, payload, now):
     """前の状態 prev（state ファイルの中身か None）と hook のイベントから、次の記録を返す。
 
-    記録は待ち（waits: 鍵 → {kind, agent, at}。手の待ちは、付けた後のターンに入ると older も持つ）・
+    記録は待ち（waits: 鍵 → {kind, agent, at}。許可の待ちは形に合うツール名 tool も持つ。手の待ちは、付けた後のターンに入ると older も持つ）・
     サブエージェント（agents: id → {type, start, end, bg}）・本体が動いているか（main）・終わったあと見たか（seen）を持ち、state はそこから derive() で決める。
     変えないときは None。SessionEnd は {"state": "end"}（ファイルを消して色を戻す）。
     """
@@ -390,7 +391,10 @@ def transition(prev, event, payload, now):
             waits[f"ask:{tuid or '?'}"] = {"kind": "ask", "agent": a, "at": now}
     elif event == "PermissionRequest":
         busy()
-        waits[_perm_key(a, payload)] = {"kind": "permission", "agent": a, "at": now}
+        w = {"kind": "permission", "agent": a, "at": now}
+        if isinstance(tool, str) and _TOOL_NAME.fullmatch(tool):
+            w["tool"] = tool  # 許可の待ちの知らせ（lib/permwatch.py）に出す名前だけ。入力は記録に持たない（秘密が混じりうる）
+        waits[_perm_key(a, payload)] = w
     elif event in ("PostToolUse", "PostToolUseFailure"):
         busy()
         if tuid:

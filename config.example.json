@@ -104,6 +104,10 @@
     "notify_role": null,
     "interval_sec": 60
   },
+  "permission_watch": {
+    "enabled": false,
+    "minutes": 5
+  },
   "statusline": {
     "name": false,
     "context": true,

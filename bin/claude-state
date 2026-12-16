@@ -16,7 +16,8 @@
   claude-state judge SESSION_ID  判断待ちの判定の待ち行列を処理する（Stop の hook が切り離して起動する。手では呼ばない）
   claude-state repaint [--to SOCKET]   記録から全ペインの背景を塗り直す（kitty が設定を読み直すと色が消えるため）
   claude-state watch [--to SOCKET]... [--interval 1]   常駐。done のペインを見たら idle に戻す（systemd のユーザーサービスで動かす）。
-                                 ディスクの使用率も見て、閾値を超えたら知らせる（config.json の disk_watch。lib/diskwatch.py）
+                                 ディスクの使用率も見て、閾値を超えたら知らせる（config.json の disk_watch。lib/diskwatch.py）。
+                                 permission_watch を有効にすると、許可の待ちが続いたセッションを統括に知らせる（lib/permwatch.py）
 
 目立たせるのは waiting だけ（背景を少し暖色に、ステータス行の名前をオレンジに）。working はごく少し青み、
 done（終わって、まだ見ていない）はごく薄い緑、idle は元の色（kitty.conf の background）。
@@ -497,10 +498,31 @@ def make_disk_watch(env):
     return DiskWatch(env, dc, log=lambda m: log_error(env, "watch", m)) if dc["enabled"] else None
 
 
+def make_perm_watch(env):
+    """許可の待ちの知らせ（lib/permwatch.py）。設定に無い・切なら None。設定が壊れていれば、この知らせだけを止めて
+    errors.log に残す（色の見張りは続ける）。統括（waits.master_role）も、ここで 1 回だけ読む。"""
+    from config import load_permission_watch_config, load_waits_config
+    from permwatch import PermWatch
+    try:
+        pc = load_permission_watch_config(env)
+    except ValueError as e:
+        log_error(env, "watch", f"perm: 設定が正しくないので知らせない: {e}")
+        return None
+    if not pc["enabled"]:
+        return None
+    master, why = None, None
+    try:
+        master = load_waits_config(env)["master_role"]
+    except ValueError as e:
+        why = f"waits の設定が読めない: {e}"
+    return PermWatch(env, pc, master, master_error=why, log=lambda m: log_error(env, "watch", m))
+
+
 def cmd_watch(env, to=None, interval=1.0, once=False, sleep=time.sleep, now=time.time, monotonic=time.monotonic,
-              disk=None):
+              disk=None, perm=None):
     """常駐: interval 秒ごとに全部の kitty の前面のペインを見て、done が done_dwell 秒続いたら idle にする。
     あわせて disk_watch.interval_sec ごとにディスクの使用率を見る（lib/diskwatch.py。disk は差し替え用）。
+    permission_watch を有効にしていれば、許可の待ちが続いたセッションを統括に知らせる（lib/permwatch.py。perm は差し替え用）。
 
     落ちない（例外は errors.log に残して続ける。それでも落ちたら systemd が起こし直す）。
     """
@@ -511,8 +533,14 @@ def cmd_watch(env, to=None, interval=1.0, once=False, sleep=time.sleep, now=time
     def set_bg(sock, wid, bg):
         return Kitten(kpath, sock, KITTEN_TIMEOUT)("set-colors", "--match", f"id:{wid}", f"background={bg}") is not None
 
+    if perm is None:
+        try:
+            perm = make_perm_watch(env)
+        except Exception as e:  # noqa: BLE001 — 許可の待ちの知らせの失敗で色の見張りを止めない
+            log_error(env, "watch", f"perm: 起動できない: {type(e).__name__}: {e}")
     try:
-        w = Watch(state_dir(env), c["colors"], c["base"], set_bg=set_bg, log=lambda m: log_error(env, "watch", m))
+        w = Watch(state_dir(env), c["colors"], c["base"], set_bg=set_bg, log=lambda m: log_error(env, "watch", m),
+                  on_focus=perm.touch if perm else None)
     except Exception as e:  # noqa: BLE001 — watcher のファイルが無いなど。systemd が起こし直す前に理由を残す
         log_error(env, "watch", f"起動できない: {type(e).__name__}: {e}")
         raise
@@ -542,6 +570,16 @@ def cmd_watch(env, to=None, interval=1.0, once=False, sleep=time.sleep, now=time
                 disk.check()
         except Exception as e:  # noqa: BLE001
             log_error(env, "watch", f"disk: {type(e).__name__}: {e}")
+        try:
+            if perm and once:
+                # 確認用: 許可の待ちの一覧だけ（送らない・印を付けない）
+                for who_, tool, mins, fired, sub, master in perm.preview(t):
+                    print(f"perm {who_}: ツール {tool or '不明'}{'（サブエージェント）' if sub else ''}、{mins:.0f} 分"
+                          + ("（知らせ済み）" if fired else "") + ("（統括。知らせない）" if master else ""))
+            elif perm and perm.due(m0):
+                perm.check(t)
+        except Exception as e:  # noqa: BLE001
+            log_error(env, "watch", f"perm: {type(e).__name__}: {e}")
         if once:
             return 0
         sleep(min(interval, max(0.05, interval - (monotonic() - m0))))  # 待つ時間は単調な時計で（壁時計が戻っても止まらない）
