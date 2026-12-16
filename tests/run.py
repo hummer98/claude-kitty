@@ -3631,6 +3631,165 @@ class ClaudeShowPlaytest(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("ゲームをテストプレイ中なので開かない。終わってから", err.getvalue())
 
+    # ---- --force: ユーザーが見せてと頼んだときだけ、テストプレイ中・共同作業でゲームが前面の断りを越える ----
+
+    def forced_show(self, target=None, front=5):
+        return self.show.show(str(target or self.html), self.env, None, run=self.run_, active_pid=lambda: front,
+                              force=True)
+
+    def test_force_opens_during_playtest(self):
+        code, out = self.forced_show()
+        self.assertEqual(code, 0, out)
+        self.assertIn("記録のファイルが無い", out["forced"])
+        self.assertNotIn("playtest", out)
+        argv = self.opened()[0]
+        self.assertTrue(argv[0].endswith("claude-browser"))
+        self.assertEqual(argv[1:], ["open", self.html.as_uri(), "--area", "others", "--mode", "show", "--focus", "none",
+                                    "--ratio", "1.0", "--no-above"])
+
+    def test_force_opens_with_real_guard_when_kitty_in_front(self):
+        # 実際の設定と同じ view.guard。前面が kitty（ゲームでない）なら開く
+        self.write_conf({"guard": ["^\\./TransportFever3"], "playtest_guard": "tf3-running"})
+        code, out = self.forced_show(front=5)
+        self.assertEqual(code, 0, out)
+        self.assertIn("forced", out)
+        self.assertIn("--no-above", self.opened()[0])
+
+    def test_without_force_still_refused(self):
+        out = self.refused()
+        self.assertNotIn("forced", out)
+        self.assertEqual(out["retry"], "テストプレイが終わってから呼び直す")
+
+    def test_force_without_anything_to_override_is_unchanged(self):
+        self.game_running = False
+        plain = self.show.show(str(self.html), self.env, None, run=self.run_, active_pid=lambda: 5)
+        argv_plain = self.opened()[0]
+        self.runs.clear()
+        forced = self.forced_show()
+        self.assertEqual(plain, forced)
+        self.assertNotIn("forced", forced[1])
+        self.assertEqual(self.opened()[0], argv_plain)
+        self.assertNotIn("--no-above", argv_plain)
+        # 担当の e2e（越えるものが無い）も同じ
+        self.game_running = True
+        self.launched("aom-probe")
+        self.role_in_state("aom-probe")
+        self.runs.clear()
+        code, out = self.forced_show()
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("forced", out)
+        self.assertNotIn("--no-above", self.opened()[0])
+
+    def test_force_still_stopped_by_guarded_front(self):
+        # force でも view.guard は越えない（ゲームの窓の上に出さない）。断ったのはテストプレイでないので playtest は付けない
+        self.write_conf({"guard": ["^\\./TransportFever3"], "playtest_guard": "tf3-running"})
+        code, out = self.forced_show(front=77)
+        self.assertEqual(code, 2, out)
+        self.assertEqual(out["skipped"], "保護する窓（view.guard）が前面にある")
+        self.assertEqual(out["retry"], "ユーザーが kitty に戻ってから呼び直す")
+        self.assertNotIn("playtest", out)
+        self.assertNotIn("forced", out)
+        self.assertEqual(self.opened(), [])
+
+    def test_force_without_guarded_front_has_no_retry_change(self):
+        # force を付けても越えるものが無ければ、view.guard で断ったときの結果は --force 無しと同じ
+        self.write_conf({"guard": ["^\\./TransportFever3"], "playtest_guard": "tf3-running"})
+        self.launched("aom-probe")
+        self.role_in_state("aom-probe")
+        plain = self.show.show(str(self.html), self.env, None, run=self.run_, active_pid=lambda: 77)
+        self.assertEqual(plain, self.forced_show(front=77))
+        self.assertNotIn("retry", plain[1])
+
+    def test_force_image_opens_overlay(self):
+        code, out = self.forced_show(self.img)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out["shown"], "overlay")
+        self.assertIn("forced", out)
+        launch = [c for c in read_calls(self.calls) if "launch" in c][0]
+        self.assertIn("--keep-focus", launch)
+
+    def test_force_with_bad_setting_opens_and_says_why(self):
+        self.write_conf({"guard": [], "playtest_guard": 3})
+        code, out = self.forced_show()
+        self.assertEqual(code, 0, out)
+        self.assertIn("playtest_guard", out["forced"])
+
+    def test_force_coop_game_in_front_opens(self):
+        self.coop_launched()
+        self.my_pane("aom-probe")
+        code, out = self.forced_show(front=77)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out["forced"], "ゲームの窓が前面にある")
+        self.assertIn("共同作業: aom-probe", out["coop"])
+        self.assertIn("--no-above", self.opened()[0])
+
+    def test_force_coop_game_in_front_with_real_guard_refused(self):
+        # 実際の設定（view.guard にゲーム）では、共同作業でゲームが前面なら force でも view.guard で断る
+        self.write_conf({"guard": ["^\\./TransportFever3"], "playtest_guard": "tf3-running"})
+        self.coop_launched()
+        self.my_pane("aom-probe")
+        code, out = self.forced_show(front=77)
+        self.assertEqual(code, 2, out)
+        self.assertEqual(out["skipped"], "保護する窓（view.guard）が前面にある")
+        self.assertEqual(out["retry"], "ユーザーが kitty に戻ってから呼び直す")
+        self.assertIn("共同作業: aom-probe", out["coop"])
+        self.assertNotIn("forced", out)
+        self.assertEqual(self.opened(), [])
+
+    def test_force_guard_unknown_front_has_no_kitty_retry(self):
+        # 越えたあと前面を確認できない（KWin が無い）: kitty に戻っても出せないので retry を付けない
+        self.write_conf({"guard": ["^\\./TransportFever3"], "playtest_guard": "tf3-running"})
+
+        def no_kwin():
+            raise SystemExit(1)
+        code, out = self.show.show(str(self.html), self.env, None, run=self.run_, active_pid=no_kwin, force=True)
+        self.assertEqual((code, out["skipped"]), (2, "前面の窓を確認できない"), out)
+        self.assertNotIn("retry", out)
+
+    def test_force_coop_game_not_in_front_is_unchanged(self):
+        self.coop_launched()
+        self.my_pane("aom-probe")
+        plain = self.coop_show(front=5)
+        self.runs.clear()
+        code, out = self.forced_show(front=5)
+        self.assertEqual((code, out), plain)
+        self.assertNotIn("forced", out)
+        self.assertIn("--no-above", self.opened()[0])
+
+    def test_force_missing_file_is_error(self):
+        code, out = self.show.show(str(self.d / "none.html"), self.env, None, run=self.run_, force=True)
+        self.assertEqual(code, 1)
+        self.assertIn("ファイルが無い", out["error"])
+
+    def test_main_force(self):
+        import contextlib
+        import io
+        self.write_conf({"guard": ["^\\./TransportFever3"], "playtest_guard": "tf3-running"})
+        for front, want in ((5, 0), (77, 2)):
+            err, outbuf = io.StringIO(), io.StringIO()
+            with mock_env(self.env), contextlib.redirect_stderr(err), contextlib.redirect_stdout(outbuf):
+                orig = self.show.show
+                self.show.show = lambda t, env, ratio, force=False: orig(t, env, ratio, run=self.run_,
+                                                                         active_pid=lambda: front, force=force)
+                try:
+                    code = self.show.main([str(self.html), "--force"])
+                finally:
+                    self.show.show = orig
+            self.assertEqual(code, want, outbuf.getvalue())
+            if want == 2:
+                self.assertIn("ので開かない。ユーザーが kitty に戻ってから呼び直す", err.getvalue())
+            else:
+                self.assertIn('"forced"', outbuf.getvalue())
+
+    def test_help_mentions_force(self):
+        import contextlib
+        import io
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), self.assertRaises(SystemExit):
+            self.show.main(["--help"])
+        self.assertIn("--force", buf.getvalue())
+        self.assertIn("見せてと頼んだときだけ", buf.getvalue())
+
 
 def mock_env(env):
     from unittest import mock
@@ -4092,6 +4251,7 @@ SIDE_TESTS = {
     "reboot_test": "Reboot",
     "pending_test": "Pending",
     "copy_link_test": "CopyLink",
+    "perm_watch_test": "PermWatch",
 }
 
 

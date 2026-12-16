@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """見てほしいもの（HTML・画像）を開く（HTML は自分のペインがいない側の画面半分、画像は自分のペインの上）。
 
-  claude-show FILE_OR_URL [--ratio 0.6]
+  claude-show FILE_OR_URL [--ratio 0.6] [--force]
 
 - HTML / URL: claude-browser open <file:// か URL> --area others --mode show --focus none --ratio 1.0（kitty のタブを
   左右に 2 等分し、自分のペインがいない側の半分を縦 100% で覆う。左の列（統括）も覆う。自分のペインが中央をまたぎ、
@@ -20,6 +20,8 @@
   印が効いている間は、このペインの役割が with に無ければ、owner が担当（launch --coop）でも人がプレイ中として断る。
   共同作業の HTML は claude-browser に --no-above も付ける（常に最前面にしない。ユーザーがゲームの窓に戻ったとき、
   Chrome がゲームの上に残らないように）。
+- --force: ユーザーが見せてと頼んだときだけ付ける。人がテストプレイ中の断りと、共同作業でゲームの窓が前面の断りを越えて開く
+  （越えたときは結果の forced に越えた理由、HTML は --no-above も付ける）。保護する窓（view.guard）が前面なら force でも断る。
 - kitty の外では xdg-open（macOS は open）に渡す。
 - 設定の browser.enabled が false なら、kitty の中でも HTML・画像・URL（ほかの種類も kitty の外と同じく）を xdg-open（macOS は open）に渡す
   （結果の shown がそのコマンド、via が "browser.enabled: false"）。
@@ -91,11 +93,14 @@ def classify(target):
     return "other", p
 
 
+GUARD_FRONT = "保護する窓（view.guard）が前面にある"
+
+
 def is_guarded(env, run=subprocess.run, active_pid=None):
     """(保護する窓が前面か, 理由)。前面の窓を確認できないときも「動かさない」側に倒す。"""
     try:
         patterns = load_view_config(env)["guard"]
-        return guarded_in_front(patterns, run=run, active_pid=active_pid), "保護する窓（view.guard）が前面にある"
+        return guarded_in_front(patterns, run=run, active_pid=active_pid), GUARD_FRONT
     except ValueError as e:
         return True, str(e)
     except SystemExit:  # kwin.die（前面の窓が分からない）
@@ -174,20 +179,34 @@ def browser_staged(stdout):
     return {}
 
 
-def show(target, env, ratio, run=subprocess.run, active_pid=None):
-    """(exit code, 結果の dict)。"""
+def show(target, env, ratio, run=subprocess.run, active_pid=None, force=False):
+    """(exit code, 結果の dict)。force（ユーザーが見せてと頼んだとき）は、テストプレイ中と、共同作業でゲームの窓が
+    前面の断りだけを越える（保護する窓 view.guard は越えない）。"""
     kind, val = classify(target)
     if kind != "url" and not Path(val).is_file():
         return 1, {"error": f"ファイルが無い: {val}"}
     playing, why, warn, coop = playtesting(env, run=run)
+    forced = None  # 越えた断りの理由（越えなければ None で、--force 無しと同じ結果）
     if playing:  # 前面かどうかに関わらず、ユーザーの遊んでいる画面に何も出さない
-        return 2, {"skipped": "ゲームをテストプレイ中", "playtest": why, "target": str(val),
-                   "retry": "テストプレイが終わってから呼び直す"}
-    if coop and game_in_front(env, coop, run=run, active_pid=active_pid):
+        if not force:
+            return 2, {"skipped": "ゲームをテストプレイ中", "playtest": why, "target": str(val),
+                       "retry": "テストプレイが終わってから呼び直す"}
+        forced = why  # 設定の誤りで断っていたときも、その文を残す（保護が効いていないことに気づけるように）
+    elif coop and game_in_front(env, coop, run=run, active_pid=active_pid):
         # 一緒に操作していても、ゲームの窓に重ねたり入力先を動かしたりはしない
-        return 2, {"skipped": "ゲームの窓が前面にある", "coop": why, "target": str(val),
-                   "retry": "ゲームの窓が前面でなくなってから呼び直す"}
-    code, out = _show(kind, val, env, ratio, run, active_pid, coop=bool(coop))
+        if not force:
+            return 2, {"skipped": "ゲームの窓が前面にある", "coop": why, "target": str(val),
+                       "retry": "ゲームの窓が前面でなくなってから呼び直す"}
+        forced = "ゲームの窓が前面にある"
+    # 人がゲームを操作している（共同作業・force で越えた）: Chrome をゲームの窓の上に残さない
+    code, out = _show(kind, val, env, ratio, run, active_pid, no_above=bool(coop) or forced is not None)
+    if forced is not None:
+        if code == 0:
+            out["forced"] = forced
+        elif code == 2 and out.get("skipped") == GUARD_FRONT:
+            # 越えたあと保護する窓（ゲームなど）が前面で断った: 人が kitty に戻れば出せる
+            # （view.guard の設定の誤り・前面を確認できないときは、戻っても出せないので付けない）
+            out["retry"] = "ユーザーが kitty に戻ってから呼び直す"
     if coop:
         out["coop"] = why
     if warn:  # ガードが見つからないなど: 開くが、テストプレイの保護が効いていないことを呼び手に知らせる
@@ -195,7 +214,7 @@ def show(target, env, ratio, run=subprocess.run, active_pid=None):
     return code, out
 
 
-def _show(kind, val, env, ratio, run, active_pid, coop=False):
+def _show(kind, val, env, ratio, run, active_pid, no_above=False):
     """テストプレイの判定のあと: 保護する窓 → kitty の外・browser.enabled → claude-browser / overlay。"""
     guarded, why = is_guarded(env, run=run, active_pid=active_pid)
     if guarded:
@@ -211,7 +230,7 @@ def _show(kind, val, env, ratio, run, active_pid, coop=False):
         # 省いたときも 1.0 を明示する（claude-browser は同じ area なら前回の ratio を引き継ぐので、
         # 前に --ratio 0.6 で見せたあとも、いつも縦いっぱいで開くように）
         cmd += ["--ratio", str(1.0 if ratio is None else ratio)]
-        if coop:  # ユーザーがゲームを操作している: ゲームの窓の上に Chrome を残さない
+        if no_above:  # ユーザーがゲームを操作している: ゲームの窓の上に Chrome を残さない
             cmd += ["--no-above"]
         r = run(cmd, capture_output=True, text=True)
         out = {"shown": "browser", "target": url}
@@ -249,11 +268,17 @@ def main(argv=None):
     ap = argparse.ArgumentParser(prog="claude-show")
     ap.add_argument("target", help="HTML・画像のファイル、または URL")
     ap.add_argument("--ratio", type=float, help="HTML のとき、開く場所の上から何割をブラウザにするか（既定 1.0 = 縦 100%%。省いても前回の値は引き継がない）")
+    ap.add_argument("--force", action="store_true",
+                    help="ユーザーが見せてと頼んだときだけ付ける。人がテストプレイ中・共同作業でゲームの窓が前面でも開く"
+                         "（保護する窓 view.guard が前面なら断る）")
     args = ap.parse_args(argv)
-    code, out = show(args.target, os.environ, args.ratio)
+    # force を付けたときだけ渡す（付けないときの呼び方は今までどおり）
+    code, out = show(args.target, os.environ, args.ratio, **({"force": True} if args.force else {}))
     print(json.dumps(out, ensure_ascii=False))
     if code == 2 and "playtest" in out:
         print(f"claude-show: {out['skipped']}なので開かない。終わってから（{out['playtest']}）", file=sys.stderr)
+    elif code == 2 and args.force and "retry" in out:
+        print(f"claude-show: {out['skipped']}ので開かない。{out['retry']}", file=sys.stderr)
     elif code == 2:
         print(f"claude-show: {out['skipped']}ので開かない", file=sys.stderr)
     return code

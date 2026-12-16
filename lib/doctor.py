@@ -500,6 +500,8 @@ def check_config(ctx, rep):
     strict("model_policy", lambda: load_model_policy(ctx.env, path))
     from config import load_disk_watch_config
     strict("disk_watch", lambda: load_disk_watch_config(ctx.env, path))
+    from config import load_permission_watch_config
+    strict("permission_watch", lambda: load_permission_watch_config(ctx.env, path))
     from config import load_statusline_config
     strict("statusline", lambda: load_statusline_config(ctx.env, path))
     from config import load_waits_config
@@ -768,6 +770,56 @@ def check_disk(ctx, rep):
             rep.warn(name, detail, f"{path} の中の要らないもの（テストの一時フォルダの残りなど）を確認して消す")
 
 
+# ---- 許可の待ちの知らせ（claude-state watch の permission_watch） --------------------------------------
+
+def state_watch_running(ctx):
+    """常駐の claude-state watch のサービスが動いているか（True / False / 分からなければ None）。macOS は launchd に
+    読み込まれているか（動いているかまでは見ない）。"""
+    if ctx.os_name == "Darwin":
+        lc = ctx.which("launchctl") or ("/bin/launchctl" if os.path.exists("/bin/launchctl") else None)
+        if not lc:
+            return None
+        rc, _out = ctx.run([lc, "print", f"gui/{os.getuid()}/claude-kitty.state-watch"])
+        return rc == 0
+    sc = ctx.which("systemctl")
+    if ctx.os_name != "Linux" or not sc:
+        return None
+    rc, out = ctx.run([sc, "--user", "is-active", "claude-state-watch.service"])
+    if rc is None:
+        return None
+    return (out or "").strip() == "active"
+
+
+def check_permission_watch(ctx, rep):
+    """有効なときだけ: 知らせの届け先（統括の名前・relay.receivers にいるか）と、watch が動いているか。"""
+    from config import load_permission_watch_config, load_relay_config, load_waits_config
+    try:
+        pc = load_permission_watch_config(ctx.env)
+    except ValueError:
+        return  # 「設定: permission_watch」の行で NG にする
+    if not pc["enabled"]:
+        return  # 既定は切。切のときは行を出さない（使わない人の doctor を増やさない）
+    name = "許可の待ちの知らせ"
+    try:
+        master = load_waits_config(ctx.env)["master_role"]
+        rconf = load_relay_config(ctx.env)
+    except ValueError as e:
+        rep.ng(name, f"統括か relay の設定が読めない（知らせない）: {e}", "設定の waits・relay を直す（docs/config.md）")
+        return
+    running = state_watch_running(ctx)
+    detail = (f"{pc['minutes']:g} 分続いた許可の待ちを統括 {master} に知らせる"
+              + ("" if running is None else ("。watch のサービスは動いている" if running else "。watch のサービスが動いていない")))
+    if not rconf["enabled"] or master not in rconf["receivers"]:
+        why = "relay.enabled が false" if not rconf["enabled"] else f"統括 {master} が relay.receivers に無い"
+        rep.ng(name, f"{detail}。{why}（知らせを受信箱に置けない）",
+               f"設定の relay.receivers に {master} を足す（waits.master_role で統括を変えられる）")
+    elif running is False:
+        rep.ng(name, detail, "claude-state watch を起動する（systemctl --user restart claude-state-watch.service など。"
+               "サービスを使わずに手で動かしているなら、この行は気にしなくてよい）")
+    else:
+        rep.ok(name, detail + "（設定を変えたら watch を起動し直す）")
+
+
 # ---- 待ちの台帳（claude-waits） ------------------------------------------------------------------
 
 def check_waits(ctx, rep):
@@ -1024,7 +1076,7 @@ def check_records(ctx, rep):
 
 
 CHECKS = [check_kitty, check_kitty_conf, check_runtimes, check_links, check_hooks, check_statusline, check_systemd, check_config, check_desktop,
-          check_relay, check_model_policy, check_waits, check_disk, check_bg_shells, check_agent_view, check_records]
+          check_relay, check_model_policy, check_waits, check_disk, check_permission_watch, check_bg_shells, check_agent_view, check_records]
 MARK = {"ok": "OK  ", "ng": "NG  ", "warn": "注意", "skip": "--  "}
 
 

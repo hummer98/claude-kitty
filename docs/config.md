@@ -20,7 +20,7 @@ claude-kitty のツールは、1 つの設定ファイルの節（`view`・`kitt
 | `leads` | `[]` | タブごとの統括にする役割のリスト（文字列 1 つでもよい。1 つの kitty にプロジェクトごとのタブがあり、それぞれに統括がいる使い方のため）。「そのタブの統括」は、そのタブに `left` がいればそれ、いなければ `leads` のうちそのタブにいる最初の役割（2 つ以上いれば書いた順の先。ほかはふつうの役として段に並ぶ）。使うのはキーから呼ぶ 2 つだけ: `claude-view equalize --window`（押したタブの統括を左の列の縦 100% にして、統括のタブと同じ並べ方。`--balance`・最大化中（`stack`）と `tall` の扱い・入力先を押したペインへ戻す、も同じ）と `claude-view hot`（そのタブの統括のすぐ右の 2 列目に出す）。`leads` の役が統括のタブでは `pinned` を使わず、並べるのはそのタブにいる役だけ（ほかのタブのペインは動かさない。並べ直しの間は standby でなく作業用のタブ `claude-view-work` へ一時的に移す）。`pinned` を使わない・作業用のタブへ移すのは、この 2 つで `leads` の役を統括にしたときだけ。`equalize --window` は、そのタブに role の無いペインがあると何も送らずに止める（役割の名前で並べるため。理由は errors.log にも）。`--window` の無い操作（`add`・`remove`・`rows`・`focus`・`restore` など）は今までどおり `left` のタブだけを扱うので、`leads` のタブを扱うなら `--left ROLE` を付ける。そのときは通常の並べ替えなので `pinned` が効き、下げる先は standby。`--left` を明示したときは `leads` を見ない（明示した役がそのタブにいなければ統括なし）。`left` と同じ役割は `leads` として使わない（`equalize --window` のときは警告を 1 行出す）。名前に `,` `/` 空白は使えない。`relay.receivers` の `"left"`、`statusline.weekly_roles`、`claude-roster` が段組みを覚えるタブ（`left` のタブだけ）は変わらない。`claude-roster sleep` は `leads` の役も断らずに止める（`left` だけを断る）。`claude-view all` は今までどおり、`leads` のタブにいる役も `left` のタブへ引き込む |
 | `restore` | `[["dev-a"], ["dev-b"]]` | `claude-view restore` の配置。段（上から）のリストで、各段は左から並べる役割名。`"dev-a,dev-c/dev-b"` の文字列でも書ける |
 | `guard` | `[]` | 前面にあったら画面を並べ替えない窓のプロセス（`pgrep -f` の正規表現。文字列 1 つでもよい）。全画面のアプリや発表中の画面など。空なら前面の窓を調べない。前面の窓は KDE Plasma なら KWin、macOS なら `lsappinfo` で読む（macOS で読めないときは、当たるプロセスが動いているだけで並べ替えを控える） |
-| `playtest_guard` | `null` | `claude-show` が「人がテストプレイ中か」を見る claude-guard のガードの名前（例 `"tf3-running"`）。そのガードの `process` が動いていて、`commands` の `allow_owner` の起動の記録が無い・記録の pid が動いていないか別のプロセス・owner が役割（`claude-roster` の名簿か `claude-state` の記録の role）でない、のどれかなら、人がプレイ中として何も開かない（exit 2）。記録が生きていて、共同作業の印（`coop` のキー）が無く、owner が役割なら担当の e2e として今までどおり。記録に期限切れ・形の誤りの印が残っていれば、ユーザーがいる扱いで誰が呼んでも断る（理由に「共同作業の期限（HH:MM JST）が切れた。続けるならユーザーと決めてから coop start で延ばす（サブエージェントには打たせない）。終えるなら coop end」か「共同作業の印の形が正しくない」。coop end でキーが消えるか、ゲームが終わって pid が違えば元に戻る）。記録に共同作業の印（`coop`。[docs/guard-hook.md](guard-hook.md#共同作業coop)）があり、呼んだペインの役割（claude-state の記録の `window`・`socket` が `KITTY_WINDOW_ID`・`KITTY_LISTEN_ON` と同じもの）が `coop.with` にあれば、ユーザーと一緒に操作しているので開く（結果の `coop` に印の説明）。ただしゲームの窓（そのガードの `process`）が前面なら断る（exit 2、`skipped` は「ゲームの窓が前面にある」。前面を確認できないときも断る）。共同作業の HTML は claude-browser に `--no-above` も付ける（常に最前面にしない）。印が効いている間、ほかの担当は owner が役割（`launch --coop`）でも人がプレイ中として断る（e2e とみなすのは印が無いときだけ）。`null`・ガードが無い・無効・プロセスが動いていない（ガードの `process_unless` が 0 で終わったときも）ときは今までどおり（[README の claude-show](../README.md#claude-show見てほしいものを開く)） |
+| `playtest_guard` | `null` | `claude-show` が「人がテストプレイ中か」を見る claude-guard のガードの名前（例 `"tf3-running"`）。そのガードの `process` が動いていて、`commands` の `allow_owner` の起動の記録が無い・記録の pid が動いていないか別のプロセス・owner が役割（`claude-roster` の名簿か `claude-state` の記録の role）でない、のどれかなら、人がプレイ中として何も開かない（exit 2）。記録が生きていて、共同作業の印（`coop` のキー）が無く、owner が役割なら担当の e2e として今までどおり。記録に期限切れ・形の誤りの印が残っていれば、ユーザーがいる扱いで誰が呼んでも断る（理由に「共同作業の期限（HH:MM JST）が切れた。続けるならユーザーと決めてから coop start で延ばす（サブエージェントには打たせない）。終えるなら coop end」か「共同作業の印の形が正しくない」。coop end でキーが消えるか、ゲームが終わって pid が違えば元に戻る）。記録に共同作業の印（`coop`。[docs/guard-hook.md](guard-hook.md#共同作業coop)）があり、呼んだペインの役割（claude-state の記録の `window`・`socket` が `KITTY_WINDOW_ID`・`KITTY_LISTEN_ON` と同じもの）が `coop.with` にあれば、ユーザーと一緒に操作しているので開く（結果の `coop` に印の説明）。ただしゲームの窓（そのガードの `process`）が前面なら断る（exit 2、`skipped` は「ゲームの窓が前面にある」。前面を確認できないときも断る）。共同作業の HTML は claude-browser に `--no-above` も付ける（常に最前面にしない）。印が効いている間、ほかの担当は owner が役割（`launch --coop`）でも人がプレイ中として断る（e2e とみなすのは印が無いときだけ）。ユーザーが見せてと頼んだときは `claude-show --force` で、人がプレイ中・共同作業でゲームの窓が前面の断りを越えて開ける（結果の `forced` に越えた理由、HTML は `--no-above`。`view.guard` の断りは越えない）。`null`・ガードが無い・無効・プロセスが動いていない（ガードの `process_unless` が 0 で終わったときも）ときは今までどおり（[README の claude-show](../README.md#claude-show見てほしいものを開く)） |
 
 環境変数が設定より優先します: `CLAUDE_VIEW_LEFT`、`CLAUDE_VIEW_RESTORE`（`"a,b/c"`）、`CLAUDE_VIEW_GUARD`（`none` で止める）。空文字は未設定と同じです。
 
@@ -223,6 +223,25 @@ hook は `tools/install.sh --hooks=lang` と明示したときだけ入ります
 - `claude-kitty doctor` の「ディスク: <path>」の行に、使用率と、閾値を超えているか（超えていれば注意）を出す。設定が壊れていれば「設定: disk_watch」が NG になり、watch は見張りだけを止めて（色の見張りは続ける）errors.log に残す。
 - 設定を変えたら `systemctl --user restart claude-state-watch.service`（watch は起動したときに設定を読む）。
 
+## permission_watch（claude-state watch: 許可の待ちの知らせ）
+
+常駐の `claude-state watch` が、claude-state の記録の許可の待ち（Claude Code の許可の確認。サブエージェントのツールのものも）が `minutes` 分続いたセッションを、統括の受信箱に 1 回知らせる。確認がペインに出たまま誰も気づかずに、長く止まることがあるため。既定は切。
+
+| 項目 | 既定 | 意味 |
+|---|---|---|
+| `enabled` | `false` | `true` で知らせる |
+| `minutes` | `5` | 待ちがこれだけ（分。1〜1440）続いたら知らせる。人がそのペインの前にいて、すぐ答える場合に鳴らさないため |
+
+- 送り先は `waits.master_role`（`null` なら `view.left`、無ければ `main`）。`disk_watch.notify_role` とは別の設定で、受信箱に置いて会話に渡すため（claude-relay の受け口。止まっているセッションでも、次のターンで受け取る）。**統括が `relay.receivers` に入っていて、relay の hook（`tools/install.sh --hooks=relay`）が入っている必要がある**（[relay.md](relay.md)）。届いた枠の送り元は `claude-state`、返信不要。
+- 本文は、1 回の見回り（5 秒ごと）で見つかった分を 1 通に、1 件 1 行: `許可の確認が 5 分以上、答えられていない: 役割 dev-a のツール Bash（サブエージェントの待ち）、待ち始め 12/16 10:03`。役割の無い記録は「役割不明（kitty のペイン 12）」か「役割不明（セッション <id の頭 8 文字>）」、ツール名が分からなければ「ツール不明」。本文は `relay.max_bytes` に収め、入らない行は行ごと省いて末尾に「（ほか N 件。長いので省いた）」と添える。コマンドの本文・ツールの入力は、本文にもログにも出さない（秘密が混じりうるため）。
+- 同じ待ち（セッション・待ち・待ち始めの時刻の組）は 1 回だけ。待ちが解消したら（2 回続けての見回りで記録に見えなければ。1 回だけ見えなかったときは、同じ待ちで鳴らし直さない）、次の待ちでまた知らせる。統括自身の待ちは知らせない（`view.leads` のタブごとの統括は統括として扱わず、その待ちも知らせる）。
+- 数え始めは、待ち始めと、そのあとにそのペインへフォーカスが入った・出た最後の時刻の遅い方（人がそのペインに触れたら数え直すが、見て答えずに離れた待ちも、そこから `minutes` 分で知らせる）。kitty の外のセッションは待ち始めからだけ数える。
+- 知らせた印は `$XDG_RUNTIME_DIR/claude-perm-watch/state.json`（無ければ `/tmp/claude-kitty-<uid>/…`）。中は組の sha1 だけ。送る前に書き、watch を起動し直しても同じ知らせを繰り返さない。
+- 送れない（relay の受け取りを止めている・統括が `relay.receivers` に無い・受け取りの失敗）ときは、理由ごとに 1 回だけ errors.log に残し、送り直さない。デスクトップの通知・音は出さない。
+- `claude-state watch --once` は、許可の待ちの一覧（役割・ツール・待ち始めからの分・知らせ済みか）を出すだけで、送らず、印も付けない（フォーカスでの数え直しは常駐だけが知っているので、分は待ち始めから数える）。統括自身の待ちには「（統括。知らせない）」と添える。
+- `claude-kitty doctor` の「設定: permission_watch」が設定の誤りを、有効なときの「許可の待ちの知らせ」が、統括の名前・`relay.receivers` に入っているか・watch のサービスが動いているか（macOS は launchd に読み込まれているか）を出す。設定が壊れていれば、watch はこの知らせだけを止めて（色の見張りは続ける）errors.log に残す。知らない項目は設定の誤り。`"permission_watch": null` は書いていないのと同じ。
+- 設定と統括の名前は watch の起動時に読む。変えたら `systemctl --user restart claude-state-watch.service`。限界は [README](../README.md) の claude-state の節。
+
 ## statusline（claude-statusline: ステータス行）
 
 任意の `bin/claude-statusline`（Claude Code の `statusLine` に入れたときだけ使う。[statusline.md](statusline.md)）の表示を変える。
@@ -240,8 +259,10 @@ hook は `tools/install.sh --hooks=lang` と明示したときだけ入ります
 | `usage_file` | `true` | `rate_limits` の 7 日・5 時間の % と戻る時刻を書き出す場所（[statusline.md の「使用量のファイル」](statusline.md#使用量のファイルusagejson)）。`true` は既定の置き場（`$XDG_STATE_HOME/claude-kitty/usage.json`。`CLAUDE_CONFIG_DIR` が `~/.claude` 以外なら `usage-<8 桁>.json`）。絶対パスか `~/…` で変える（どの `CLAUDE_CONFIG_DIR` のセッションもそこに書く）。`false` / `null` で書かない。相対パスと `~` だけは誤り |
 | `usage_warn_percent` | `96` | `claude-statusline usage` が「以上」と判定する %（0〜100）。1 つの数なら両方の窓に、`{"seven_day": 96, "five_hour": 90}` の形なら窓ごと（書かない窓は 96）。`--over N` が優先 |
 | `usage_accounts_file` | `true` | アカウントごとの使用量の記録（kitty のタブバーの右に出す。[statusline.md の「タブバーの使用量」](statusline.md#タブバーの使用量アカウントごと)）の置き場。`true` は `$XDG_STATE_HOME/claude-kitty/usage-accounts.json`（`CLAUDE_CONFIG_DIR` で分けない）。書き方は `usage_file` と同じ（絶対パスか `~/…`、`false` / `null` で書かない） |
-| `account_labels` | `{}` | タブバーに出すアカウントの名前。`{"<accountUuid の頭 4 文字以上>": "名前"}`（名前は 16 文字まで。大文字小文字は区別しない。いくつも合えば長い方）。書かないアカウントは、初めて見た順に `A`・`B`… |
+| `account_labels` | `{}` | タブバーに出すアカウントの名前。`{"<accountUuid の頭 4 文字以上>": "名前"}`（名前は 16 文字まで。大文字小文字は区別しない。いくつも合えば長い方）。書かないアカウントは、初めて見た順に `A`・`B`…（`tabbar_accounts` が `"labeled"` のときは出さない） |
 | `tabbar_window` | `"seven_day"` | タブバーに出す窓（`"seven_day"` か `"five_hour"`）。% の色は `weekly_thresholds` / `weekly_colors` を使う（文字の色そのものは変えられない） |
+| `tabbar_accounts` | `"all"` | タブバーに出すアカウント。`"all"` は記録にある全部、`"labeled"` は `account_labels` に名前を書いたアカウントだけ（いまログインしているアカウントでも、名前が無ければ出さない。名前が 1 つも当たらなければ右に何も出さない）。記録（`usage_accounts_file`）には、どちらでも全部を残す。`"all"` / `"labeled"` 以外は誤り |
+| `tabbar_current` | `true` | `false` で、いまログインしているアカウントを明るい色と太字で見分ける表示をやめ、全部を同じ明るい色・太字なしで出す（灰色も使わない。% の色は `weekly_thresholds` / `weekly_colors` のまま）。`true` / `false` 以外（`null` も）は誤り |
 
 - 設定が壊れていれば、既定で出したうえで、行の末尾に「設定の誤り（claude-kitty doctor）」と出す（`claude-kitty doctor` の「設定: statusline」が NG）。`state` が壊れていても同じ（`name: true` のときの名前の色は既定に戻す）。
 - `name: true` のときの名前の色は `state.colors.<状態>.name`、`sub: N` の色は `state.subagent_colors.running`（claude-state と同じ設定）。
