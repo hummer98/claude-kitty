@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""見てほしいもの（HTML・画像）を開く（HTML は他のペインの場所、画像は自分のペインの上）。
+"""見てほしいもの（HTML・画像）を開く（HTML は自分のペインがいない側の画面半分、画像は自分のペインの上）。
 
   claude-show FILE_OR_URL [--ratio 0.6]
 
-- HTML / URL: claude-browser open <file:// か URL> --area others --mode show --focus none（左の列（統括）を除いた
-  kitty の右側のうち、自分のペインの横を避けた広い方を縦 100% で覆う。ユーザーに見せる用途なので広く、
-  自分の会話は見せたまま）
+- HTML / URL: claude-browser open <file:// か URL> --area others --mode show --focus none --ratio 1.0（kitty のタブを
+  左右に 2 等分し、自分のペインがいない側の半分を縦 100% で覆う。左の列（統括）も覆う。自分のペインが中央をまたぎ、
+  幅が半分未満なら、重ならないよう縮める。自分の幅が半分以上なら重なってよい。自分の会話は見せたまま）。
+  --ratio を省いても 1.0 を渡す（claude-browser は省くと前回の ratio を引き継ぐので、いつも縦いっぱいにする）
 - 画像（png/jpg/jpeg/webp/gif/svg）: 自分のペインの上に kitty の overlay で kitten icat を出す。
   閉じるには、overlay をクリックしてからキーを押す。
 - 入力先は動かさない（HTML の Chrome も画像の overlay も、フォーカスを取らない。ユーザーが打っている途中の
@@ -207,8 +208,9 @@ def _show(kind, val, env, ratio, run, active_pid, coop=False):
     if kind in ("url", "html"):
         url = val if kind == "url" else val.as_uri()
         cmd = [str(BROWSER), "open", url, "--area", "others", "--mode", "show", "--focus", "none"]
-        if ratio is not None:
-            cmd += ["--ratio", str(ratio)]
+        # 省いたときも 1.0 を明示する（claude-browser は同じ area なら前回の ratio を引き継ぐので、
+        # 前に --ratio 0.6 で見せたあとも、いつも縦いっぱいで開くように）
+        cmd += ["--ratio", str(1.0 if ratio is None else ratio)]
         if coop:  # ユーザーがゲームを操作している: ゲームの窓の上に Chrome を残さない
             cmd += ["--no-above"]
         r = run(cmd, capture_output=True, text=True)
@@ -246,7 +248,7 @@ def main(argv=None):
         return 0
     ap = argparse.ArgumentParser(prog="claude-show")
     ap.add_argument("target", help="HTML・画像のファイル、または URL")
-    ap.add_argument("--ratio", type=float, help="HTML のとき、開く場所の上から何割をブラウザにするか（既定 1.0 = 縦 100%%）")
+    ap.add_argument("--ratio", type=float, help="HTML のとき、開く場所の上から何割をブラウザにするか（既定 1.0 = 縦 100%%。省いても前回の値は引き継がない）")
     args = ap.parse_args(argv)
     code, out = show(args.target, os.environ, args.ratio)
     print(json.dumps(out, ensure_ascii=False))

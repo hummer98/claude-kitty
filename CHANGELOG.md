@@ -6,6 +6,11 @@
 
 ## [Unreleased]
 
+### 変更
+
+- `claude-show` の HTML・URL と `claude-browser --mode show`（`--area others`）の置き方: kitty のタブを左右に 2 等分し、自分のペインがいない側の半分に縦 100% で開く（統括の列も覆う）。自分が中央をまたぎ、幅が半分未満なら、自分に重ならないよう縮める（最小でおよそ 1/4）。半分以上なら重なってよい。今までの「統括の列を除いた右側のうち、自分の横を避けた広い方」は、呼んだペインの位置で幅が大きく変わり、毎回手で大きさを直していたため。`claude-browser login wait` の窓と macOS の重ね置きも同じ置き方になる。`--area pane`・`--area right`・`--over`・`--mode self` は変わらない。
+- `claude-show`: `--ratio` を省いたときも `--ratio 1.0` を claude-browser に渡す。claude-browser は同じ area なら前回の ratio を引き継ぐので、前に `--ratio` を付けて見せたあと、縦いっぱいで開かないことがあったため。
+
 ## [0.9.17] - 2026-12-16
 
 ### 追加

@@ -426,6 +426,14 @@ class BrowserMac(unittest.TestCase):
         self.assertIsNone(rect)
         self.assertIn("置けなかった", err)
 
+    def test_show_others_uses_the_other_half(self):
+        # show の既定 others も KWin と同じ決め方: 自分（2、右上で幅 3/4・中心が右）の反対の左半分の全高
+        self.answers = {"window": (0, "7\n"), "place": (0, json.dumps([0, 53, 720, 847]))}
+        rect, st, _err = self.place(mode="show", area="others", ratio=1.0, focus="none")
+        self.assertEqual(rect, (0, 53, 720, 847))
+        self.assertEqual(self.calls[-1], (9222, "place", "7", "0", "53", "720", "847"))
+        self.assertEqual(st["area"], "others")
+
     def test_off_by_a_lot_is_reported(self):
         self.answers = {"window": (0, "7"), "place": (0, json.dumps([0, 0, 500, 500]))}
         _rect, _st, err = self.place()

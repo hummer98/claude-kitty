@@ -50,7 +50,7 @@ claude-kitty doctor                       # 足りないものと直し方を 1 
 | `bin/claude-wait` | 別の場所で動いている同じセッションの終了を待ってから resume する | プロセスの情報（`lib/proc.py`。Linux は `/proc`、macOS は `sysctl`） |
 | `bin/claude-browser` | ペインごとの Chrome を、そのペインに重ねる | 窓の配置は KWin（macOS は試験的に CoreGraphics と CDP）。Chrome はネイティブでも Flatpak でもよい |
 | `bin/claude-state` | セッションの状態（作業中・待受中・完了（未読）・idle）をペインの背景色で見せる（Claude Code の hook から呼ぶ。`claude-statusline` を `statusline.name: true` で使うときは、ステータス行の名前の色でも）。`claude-state watch` は kitty の外の常駐で、見た完了のペインを idle に戻し、消えた色を塗り直す（[下の節](#claude-state状態の色)）。状態の移り・届いたメッセージ・タスクリストの札を後から数える記録に残す（[docs/records.md](docs/records.md)） | 入れ子の claude の判定にプロセスの情報（`lib/proc.py`） |
-| `bin/claude-show` | 見てほしい HTML（他のペインの場所に縦 100%）・画像（自分のペインの上）を開く（[下の節](#claude-show見てほしいものを開く)） | 保護する窓の確認だけ KWin（macOS は `lsappinfo`）。kitty の外では `xdg-open`（macOS は `open`） |
+| `bin/claude-show` | 見てほしい HTML（自分のいない側の画面半分に縦 100%）・画像（自分のペインの上）を開く（[下の節](#claude-show見てほしいものを開く)） | 保護する窓の確認だけ KWin（macOS は `lsappinfo`）。kitty の外では `xdg-open`（macOS は `open`） |
 | `bin/claude-guard` | PreToolUse hook。名前の付いたガードが働いている間、決めたパスへの書き込みと決めたコマンドを止める。until / while のループの中の `pgrep -f`（待つシェル自身に一致して終わらない）は常に止めて `claude-waitfor` を案内する。止めたものは記録に残す（[docs/guard-hook.md](docs/guard-hook.md)、[docs/records.md](docs/records.md)） | 働く条件の `pgrep` |
 | `bin/claude-lang-check` | Stop hook で最後の返答の言語を調べ、設定の `lang.language` で決めた言語でなければ書き直させる（決めていなければ何もしない。[docs/lang-check.md](docs/lang-check.md)） | なし |
 | `bin/claude-session-stats` | 会話の記録から、言い直し・英語の返答・返答の長さなどを期間ごとに数えて Markdown に書く（[docs/session-stats.md](docs/session-stats.md)） | なし |
@@ -173,11 +173,12 @@ map ctrl+shift+m launch --type=background claude-view hot @active-kitty-window-i
 - 既存の Chrome はプロセスの引数（`--user-data-dir` と `--remote-debugging-port`）から見つけるので、state が消えても引き継ぎ・close できる。
 - `open URL [--mode self|show] [--ratio R] [--area pane|others|right] [--over SLOT|ID] [--focus kitty|browser|none] [--no-above]`
   - self（既定）: 自分だけで確認するとき。自分のペイン全体を覆う（他のペインの邪魔をしない）。既定の area は `pane`
-  - show: ユーザーに見せるとき。既定の area は `others` で、自分以外のペインの場所に縦 100% で開く（自分の会話は見せたまま）
-  - `--area others`（show の既定）: 左の列（`view.left` の役割のペイン。いなければ分割の根の左側。左右に分かれていなければタブ全体）を除いた右側のうち、自分のペインの横の範囲を除いた左右の隙間の広い方を、右側の全高で使う。広い方でも右側の幅の 30% 未満なら（自分が右側をほぼ横断している）、右側を左右半分に分けて自分の中心が無い方を使う。自分が左の列にいれば右側全体。避けるのは常に呼び出した自分のペインで、`--over` の先ではない
+  - show: ユーザーに見せるとき。既定の area は `others` で、kitty のタブの左右の半分のうち、自分のペインがいない側に縦 100% で開く（自分の会話は見せたまま）
+  - `--area others`（show の既定）: kitty のタブを左右に 2 等分し、自分のペインがいない側の半分を全高で使う（左の列も覆う。左の列から呼んでも、ほかのペインと同じ決め方）。自分が中央をまたぎ、幅が半分未満なら、自分に重ならないよう、自分の中心の反対側を自分の端まで縮めて使う（最小でおよそ 1/4。中心がちょうど中央なら右側）。自分の幅が半分以上（全画面を含む）なら重なってよく、中心の反対側の半分（ちょうど中央なら右半分）。自分のペインが分からない（kitty の外・`--over` で別のタブ）なら右半分。避けるのは常に呼び出した自分のペインで、`--over` の先ではない
   - `--area pane`: そのペイン（`--over` の先、既定は自分）。show と組み合わせると、前からのペインの上 ratio だけ覆う動き
   - `--area right`: 左の列を除いた kitty の右側全体
   - `--ratio`: show のとき、範囲の上から何割を覆うか（0.1〜1.0）。省いたときは others なら 1.0（全高）、pane・right なら 0.65
+  - `claude-browser open --mode show` を直接、`--ratio` なしで呼ぶと、前回の ratio を引き継ぐ（前回と同じ area のとき。下の行）。いつも縦いっぱいになるのは `claude-show`（省いても 1.0 を渡す）
   - `--over`: 別のペイン（slot 名 left/right-top/right-bottom か window id）に重ねる。`--over` を指定して area を省くと `pane`（show でもその先のペインの上）
   - `--focus none`: 入力先を変えない（全画面のアプリを使っている最中など）
   - `--no-above`: 常に最前面（KWin の keepAbove）にしない（前に付いていれば外す）。一回ごとの指定。ユーザーがゲームなどを操作している最中に見せるとき（claude-show の共同作業）
@@ -277,7 +278,7 @@ Claude Code の hook から呼び、セッションの状態をペインの背�
 
 `claude-show FILE_OR_URL [--ratio 0.6]` — 見てほしいものを開く。結果は 1 行の JSON。
 
-- HTML（`.html`/`.htm`）と URL: `claude-browser open <file:// か URL> --area others --mode show --focus none`（左の列を除いた右側のうち、自分のペインの横を避けた広い方を縦 100% で覆い、会話は見せたまま。入力先は動かさない。`--ratio` を付ければその場所の上から何割）。Flatpak / Snap の Chrome から見えない場所なら、claude-browser が表示用のコピーを写して開く（claude-browser の項）。
+- HTML（`.html`/`.htm`）と URL: `claude-browser open <file:// か URL> --area others --mode show --focus none --ratio 1.0`（kitty のタブを左右に 2 等分し、自分のペインがいない側の半分を縦 100% で覆い、会話は見せたまま。左の列も覆う。自分のペインが中央をまたぎ、幅が半分未満なら、重ならないよう縮める。半分以上なら重なってよい。入力先は動かさない。`--ratio` を省いても 1.0 を渡すので、前回の ratio を引き継がず、いつも縦いっぱい。`--ratio` を付ければその場所の上から何割）。Flatpak / Snap の Chrome から見えない場所なら、claude-browser が表示用のコピーを写して開く（claude-browser の項）。
   - そのときも `target` は元のファイルのままで、`staged` に表示用のコピー、`note` に「直すのは元のファイル。直したらもう一度呼ぶと写し直す」が入る。写さなかった参照などの知らせは `warnings` に入る。
 - 画像（png/jpg/jpeg/webp/gif/svg）: 自分のペインに kitty の overlay を重ねて `kitten icat --hold` で表示する。閉じるには、overlay をクリックしてからキーを押す。svg などは ImageMagick があれば表示できる。
 - 入力先は変えない（overlay も常に `--keep-focus`。ユーザーが打っている途中の文字が overlay に吸われないように）。自分のペインが表示されていないタブにあれば、その旨を `note` に書く。

@@ -14,7 +14,8 @@
   共通: --key NAME でプロファイル名を明示する
 
 mode self（既定）: 自分だけで確認する。自分のペイン全体（他のペインの邪魔をしない）。
-mode show: ユーザーに見せる。自分以外のペインの場所（左の列を除いた右側のうち、自分の横を避けた広い方）に縦 100%。
+mode show: ユーザーに見せる。kitty のタブを左右に 2 等分し、自分のペインがいない側の半分に縦 100%（左の列も覆う。
+  自分が中央をまたぎ幅が半分未満なら、自分に重ならないよう縮める。半分以上なら重なってよい）。
 
 kitty は縮めない（縮めると全ペインの claude-code が再描画で崩れることがある）。
 プロファイル名は起動し直しても変わらないもの（ペインの user var role > slot > セッション ID）。
@@ -431,19 +432,19 @@ def _off(want, got):
 
 def area_fraction(opts, tab, pane, own_id=None):
     """重ねる場所の割合。pane: そのペイン。right: 左の列（統括）を除いた右側全体。
-    others: 右側のうち、自分（呼び出したペイン own_id。--over の先ではない）の横を避けた場所の全高。"""
+    others: タブを左右に 2 等分し、自分（呼び出したペイン own_id。--over の先ではない）がいない側の半分の全高
+    （統括の列も覆う。自分が中央をまたぐときの縮め方は geometry.others_area_fraction）。"""
     area = opts.get("area")
-    if area in ("right", "others"):
-        right = right_area_fraction(tab, left_window_id(tab))
-        if area == "right":
-            return right
+    if area == "right":
+        return right_area_fraction(tab, left_window_id(tab))
+    if area == "others":
         own = None  # 自分がこのタブにいない（--over で別のタブ）なら、避けるものが無い
         if own_id is not None and any(w.get("id") == own_id for w in tab.get("windows", [])):
             try:
                 own = tab_pane_fraction(tab, own_id)
             except (KeyError, ValueError):
                 pass
-        return others_area_fraction(right, own)
+        return others_area_fraction(own)
     return tab_pane_fraction(tab, pane["id"])
 
 
@@ -1002,13 +1003,14 @@ def main(argv=None):
 
     def place_opts(p):
         p.add_argument("--mode", choices=["self", "show"],
-                       help="self: 自分だけで確認する（既定、自分のペイン）。show: ユーザーに見せる（既定で他のペインの場所に縦 100%%）")
+                       help="self: 自分だけで確認する（既定、自分のペイン）。show: ユーザーに見せる（既定で自分のペインがいない側の画面半分に縦 100%%）")
         p.add_argument("--ratio", type=float,
                        help="show のとき範囲の上から何割をブラウザにするか（0.1〜1.0。既定 others は 1.0、pane / right は 0.65）")
         p.add_argument("--over", help="重ねるペイン（slot 名・role 名・kitty の window id、self で自分）。既定は前回の値（area が pane のときだけ）か自分のペイン")
         p.add_argument("--area", choices=["pane", "others", "right"],
                        help="重ねる場所。既定は self なら pane、show なら others（--over を指定すれば pane、move で省くと前回の場所）。"
-                            "pane: ペイン、others: 左の列（統括）を除いた右側のうち自分の横を避けた広い方、"
+                            "pane: ペイン、others: タブを左右に 2 等分した、自分のいない側の半分（左の列も覆う。自分が中央をまたぐときは"
+                            "重ならないよう縮める）、"
                             "right: 左の列を除いた kitty の右側全体")
         p.add_argument("--focus", choices=["kitty", "browser", "none"],
                        help="配置後の入力先。none は何も変えない（全画面のアプリを使っている最中など）")

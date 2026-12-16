@@ -65,7 +65,7 @@ def profile_processes(procs, profile, loose=False):
     return out
 
 
-AREA_FOR_MODE = {"self": "pane", "show": "others"}  # area を省いたときの既定（自分の確認は自分のペイン、見せるときは他のペイン）
+AREA_FOR_MODE = {"self": "pane", "show": "others"}  # area を省いたときの既定（自分の確認は自分のペイン、見せるときは自分のいない側の画面半分）
 RATIO_FOR_AREA = {"others": 1.0}  # ratio を省いたときの既定。others は縦 100%、pane / right は前からの 0.65
 DEFAULT_RATIO = 0.65
 
@@ -76,8 +76,8 @@ def resolve_place_opts(given, state, move=False):
     - mode・over: 未指定なら前回の値（open を呼び直しても show が self に戻って会話を隠さないように）。
       ただし open では、前回が他のペインの場所（others・right）なら mode を引き継がず self に戻す
       （claude-show で見せたあとの、自分の作業用の open が他のペインを覆わないように）。
-      over を引き継ぐのは、決まった area が pane のときだけ。others・right は「呼び出した自分のペインを避ける」
-      「左の列を除く」規則で over は関係ないので、前回の over の先（見えないタブに移ったかもしれない）を探しに
+      over を引き継ぐのは、決まった area が pane のときだけ。others は「自分のいない側の半分」、right は
+      「左の列を除いた右側」で決まり、over は関係ないので、前回の over の先（見えないタブに移ったかもしれない）を探しに
       行かないよう None にする。引き継いだ先が見つからないときに自分のペインに戻すのは prepare。
     - focus: 一回ごとの指定（保護する窓が前面のときの none が以後ずっと残らないように）。
     - area: 明示が最優先。move で mode も area も省いたときは前回の area（同じものを置き直すだけ）。

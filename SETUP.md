@@ -145,7 +145,7 @@ kitten @ ls | head                      # 3. リモート操作が通る（読�
 claude-view status                      # 4. タブごとの役割の一覧
 claude-view --dry-run restore           # 5. 並べ替えの操作を表示するだけ（kitty には ls しかしない）
 claude-view restore                     # 6. 実際に並べる
-claude-browser open https://example.com --mode show   # 7. 自分以外のペインの場所に縦 100% で Chrome
+claude-browser open https://example.com --mode show   # 7. 自分のペインがいない側の画面半分に縦 100% で Chrome
 claude-browser shot /tmp/shot.png && claude-browser close
 ```
 
@@ -155,7 +155,7 @@ claude-browser shot /tmp/shot.png && claude-browser close
   - session ファイルでは、そのタブの統括のペインを `launch --title proj-main --var role=proj-main bash -lic 'claude-wait proj-main <SESSION-ID>'` のように `role` を付けて起動し、その役割を `view.leads` に並べる（例は `kitty/example.session` の末尾）。`claude-view` は役割の名前で並べるので、そのタブのほかのペインにも `role` を付ける（`role` の無いペインがあると `equalize --window` は止まる）。`--var slot=left` は付けなくてよい（`claude-view` は `slot` を見ない。`claude-browser` のプロファイル名も `role` が先）。
   - キーから呼ぶ `equalize --window` と `hot` は、`view.leads` だけで、押したタブの統括を見つける。
   - コマンドでそのタブを並べ替えるときは `claude-view --left proj-main rows …` のように `--left` を付ける（通常の並べ替えなので `view.pinned` が効き、下げる先は standby。[docs/config.md](docs/config.md) の `leads`）。
-  - 統括のペインに `--env CLAUDE_VIEW_LEFT=proj-main` を付ける必要は無い。`claude-browser --mode show` は、`claude-view` で並べた配置（統括が左の列の縦 100%）なら、環境変数が無くても左の列を避ける（同じタブの担当のペインから呼んでも同じ）。付けると、そのペインから呼ぶ `claude-view`（`--left` なし）がそのタブを扱い、そのペインのステータス行に週の使用量が出る（`statusline.weekly_roles` の `"left"`）が、次の 2 つがある。(1) そのペインの `claude-state`（hook）と `claude-relay` の印の付け直しも「統括のタブ」をそのタブとみなすので、待受中の印「●」を付けるタブの判定が、ほかのペインの hook と食い違う（`view.left` のタブに印が付いたり、このタブの印が外れたりする）。(2) `claude-roster` で起こし直すと、環境変数は付かない（`role`・`slot` とフォルダだけを引き継ぐ）。
+  - 統括のペインに `--env CLAUDE_VIEW_LEFT=proj-main` を付ける必要は無い。`claude-browser --area right` は、`claude-view` で並べた配置（統括が左の列の縦 100%）なら、環境変数が無くても左の列を避ける（同じタブの担当のペインから呼んでも同じ。`--mode show` の既定の others は左右の半分で決めるので、左の列は関係ない）。付けると、そのペインから呼ぶ `claude-view`（`--left` なし）がそのタブを扱い、そのペインのステータス行に週の使用量が出る（`statusline.weekly_roles` の `"left"`）が、次の 2 つがある。(1) そのペインの `claude-state`（hook）と `claude-relay` の印の付け直しも「統括のタブ」をそのタブとみなすので、待受中の印「●」を付けるタブの判定が、ほかのペインの hook と食い違う（`view.left` のタブに印が付いたり、このタブの印が外れたりする）。(2) `claude-roster` で起こし直すと、環境変数は付かない（`role`・`slot` とフォルダだけを引き継ぐ）。
 - `claude-wait` の確認のしかた: 別の端末で `claude` を開き、そのセッション ID で `claude-wait test <ID>` を kitty のペインで実行する。元の端末で `/exit` すると、kitty 側で resume される。
 
 ## 5. 状態の色（claude-state）
@@ -371,7 +371,7 @@ macOS で一度通して、結果（出力のコピーか、OK / NG）を返し�
 6. 入れ子の判定: ペインの claude の Bash ツールで `claude -p hi` を動かしても、そのペインの色が変わらない。
 7. `claude-view status`・`claude-view --dry-run restore`・`claude-view equalize` が動く。
 8. `claude-wait`: 別の端末で `claude` を開き、その ID で kitty のペインから `claude-wait test <ID>`。元の端末で `/exit` すると kitty 側で再開する（再開しないなら、`~/.claude/sessions/<pid>.json` の `procStart` の値を教えてほしい）。
-9. `claude-browser open https://example.com` で Chrome が自分のペインの上に重なる（ずれるなら、`claude-browser status` の `rect` と、実際の位置・kitty のタイトルバーの有無）。`claude-browser shot /tmp/x.png`・`claude-browser close` が動く。`--mode show` で他のペインの場所に出る。初めて開くとき・2 回目に開くときに、入力先が Chrome に移るか（kitty で打っていた文字が Chrome に入らないか）。`--focus browser` で Chrome が前に出るか。
+9. `claude-browser open https://example.com` で Chrome が自分のペインの上に重なる（ずれるなら、`claude-browser status` の `rect` と、実際の位置・kitty のタイトルバーの有無）。`claude-browser shot /tmp/x.png`・`claude-browser close` が動く。`--mode show` で自分のペインがいない側の画面半分に出る。初めて開くとき・2 回目に開くときに、入力先が Chrome に移るか（kitty で打っていた文字が Chrome に入らないか）。`--focus browser` で Chrome が前に出るか。
 10. `view.guard` に Keynote などのプロセスを書き、そのアプリを前面にして `claude-view equalize` が「保護する窓」で止まる。`lsappinfo info -only pid "$(lsappinfo front)"` の出力。
 11. kitty の外で `claude-show <画像>` が「プレビュー」で開く。
 12. 再起動（ログインし直し）のあとも LaunchAgent が動いている。

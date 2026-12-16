@@ -169,24 +169,38 @@ class BrowserPlacement(unittest.TestCase):
         # 自分は 23（上段の右端）、--over の先は 31（下段の左）。others は「自分」を避ける（--over の先ではない）
         self.b.own_window_id = lambda: 23
         self.b.left_window_id = lambda tab: 10
-        seq = [(800, 40, 2133, 2000)] * 2
+        seq = [(0, 40, 2000, 2000)] * 2
         self.b.place_browser = lambda cls, bid, kid, rect, focus, above=True: (
             self.placed.append((rect, focus)), self.above.append(above), seq.pop(0))[2]
         self.b.browser_rect = lambda bid: seq.pop(0)
         st = {"class": "c"}
         o = {"mode": "show", "ratio": 1.0, "over": "31", "area": "others", "focus": "none"}
         rect = self.b.placement(st, o, ("K", (0, 40, 4000, 2000)), OthersArea.TAB, {"id": 31}, settle=0)
-        self.assertEqual((rect, st["area"]), ((800, 40, 2133, 2000), "others"))  # 23 の左の隙間（31 の上も覆う）
+        self.assertEqual((rect, st["area"]), ((0, 40, 2000, 2000), "others"))  # 23（右半分）の反対の左半分（統括も覆う）
         one = {"layout_state": {"class": "Splits", "pairs": 5}, "groups": [{"id": 5, "windows": [7]}],
                "windows": [{"id": 7}]}
         frac = self.b.area_fraction({"area": "others"}, one, {"id": 7}, own_id=3)
-        self.assertEqual(frac, (0.0, 0.0, 1.0, 1.0))  # 自分は別のタブ（ペイン 1 つのタブでも自分と取り違えない）
+        self.assertEqual(frac, (0.5, 0.0, 0.5, 1.0))  # 自分は別のタブ（ペイン 1 つのタブでも自分と取り違えない）→ 右半分
         frac = self.b.area_fraction({"area": "others"}, BrowserArea.TAB, {"id": 2}, own_id=1)
-        self.assertEqual(frac, (0.25, 0.0, 0.75, 1.0))  # 自分が統括なら右側全体
+        self.assertEqual(frac, (0.5, 0.0, 0.5, 1.0))  # 自分が統括（左 1/4）でも、ほかと同じく右半分
+        frac = self.b.area_fraction({"area": "others"}, BrowserArea.TAB, {"id": 2}, own_id=2)
+        self.assertEqual(frac, (0.0, 0.0, 0.5, 1.0))  # 右上 2（幅 3/4、中心が右）→ 左半分（重なってよい）
         frac = self.b.area_fraction({"area": "others"}, BrowserArea.TAB, {"id": 2}, own_id=99)
-        self.assertEqual(frac, (0.25, 0.0, 0.75, 1.0))  # 自分がこのタブにいない
+        self.assertEqual(frac, (0.5, 0.0, 0.5, 1.0))  # 自分がこのタブにいない
         frac = self.b.area_fraction({"area": "others"}, BrowserArea.TAB, {"id": 2}, own_id=None)
-        self.assertEqual(frac, (0.25, 0.0, 0.75, 1.0))
+        self.assertEqual(frac, (0.5, 0.0, 0.5, 1.0))
+        broken = dict(BrowserArea.TAB, layout_state={"class": "Splits", "pairs": {"horizontal": True, "one": 10,
+                                                                               "two": 20}})
+        frac = self.b.area_fraction({"area": "others"}, broken, {"id": 2}, own_id=3)
+        self.assertEqual(frac, (0.5, 0.0, 0.5, 1.0))  # 自分（3）が木に無い（KeyError）→ 右半分
+        # --area right は今までどおり、統括を除いた右側全体（right_area_fraction）
+        self.assertEqual(self.b.area_fraction({"area": "right"}, BrowserArea.TAB, {"id": 2}, own_id=2),
+                         (0.25, 0.0, 0.75, 1.0))
+        self.assertEqual(self.b.area_fraction({"area": "pane"}, BrowserArea.TAB, {"id": 3}, own_id=2),
+                         (0.25, 0.5, 0.75, 0.5))
+        self.b.tab_pane_fraction = lambda tab, wid: (_ for _ in ()).throw(ValueError("neighbors が読めない"))
+        frac = self.b.area_fraction({"area": "others"}, BrowserArea.TAB, {"id": 2}, own_id=2)
+        self.assertEqual(frac, (0.5, 0.0, 0.5, 1.0))  # ValueError でも右半分
 
     def test_pane_area(self):
         rect, _ = self.run_([(1000, 40, 3000, 600), (1000, 40, 3000, 600)], {"area": "pane"})
@@ -545,7 +559,7 @@ def _near(test, got, want):
 
 
 class OthersArea(unittest.TestCase):
-    """show の既定 others: 自分以外のペインの場所に縦 100%。"""
+    """show の既定 others: タブを左右に 2 等分し、自分のいない側の半分に縦 100%（統括の列も覆う）。"""
     # 左 2 割の統括（1）。右は上下に分かれ、上段は 3 列（21, 22, 23）、下段は 2 列（31, 32）
     TAB = {"layout_state": {"class": "Splits", "pairs": {
         "horizontal": True, "bias": 0.2, "one": 10,
@@ -554,67 +568,80 @@ class OthersArea(unittest.TestCase):
                 "two": {"horizontal": True, "bias": 0.5, "one": 31, "two": 32}}}},
         "groups": [{"id": g, "windows": [g]} for g in (10, 21, 22, 23, 31, 32)],
         "windows": [{"id": 10, "user_vars": {"role": "main"}}] + [{"id": g} for g in (21, 22, 23, 31, 32)]}
+    LEFT, RIGHT = (0.0, 0.0, 0.5, 1.0), (0.5, 0.0, 0.5, 1.0)
+    E = 1e-12  # 分割の木の bias の浮動小数の誤差（EPS より小さい）
 
     def area(self, tab, own):
-        right = right_area_fraction(tab, 10)
-        return others_area_fraction(right, tab_pane_fraction(tab, own) if own is not None else None)
+        return others_area_fraction(tab_pane_fraction(tab, own) if own is not None else None)
 
-    def test_top_row_third_column_uses_left_gap(self):
-        _near(self, self.area(self.TAB, 23), (0.2, 0.0, 0.8 * 2 / 3, 1.0))  # 右端に接する: 左の隙間を全高で
+    def test_a1_own_in_left_half_opens_right_half(self):
+        _near(self, others_area_fraction((0.0, 0.0, 0.3, 1.0)), self.RIGHT)
+        _near(self, others_area_fraction((0.1, 0.5, 0.4, 0.5)), self.RIGHT)   # 右端がちょうど 0.5
+        _near(self, others_area_fraction((0.1, 0.0, 0.4 + self.E, 1.0)), self.RIGHT)  # 0.5 + 誤差もまたがない
+        _near(self, others_area_fraction((0.1, 0.0, 0.4 - self.E, 1.0)), self.RIGHT)
+        _near(self, self.area(self.TAB, 21), self.RIGHT)  # 上段の左（0.2〜0.467）
 
-    def test_bottom_row_first_column_uses_right_gap(self):
-        _near(self, self.area(self.TAB, 31), (0.6, 0.0, 0.4, 1.0))  # 左の列に接する: 右の隙間
+    def test_a2_own_in_right_half_opens_left_half(self):
+        _near(self, others_area_fraction((0.5, 0.0, 0.5, 1.0)), self.LEFT)   # 左端がちょうど 0.5
+        _near(self, others_area_fraction((0.7, 0.0, 0.3, 0.5)), self.LEFT)
+        _near(self, others_area_fraction((0.5 - self.E, 0.0, 0.5, 1.0)), self.LEFT)  # 0.5 - 誤差もまたがない
+        _near(self, others_area_fraction((0.5 + self.E, 0.0, 0.3, 1.0)), self.LEFT)
+        _near(self, self.area(self.TAB, 23), self.LEFT)  # 上段の右端（0.733〜1.0）
+        _near(self, self.area(self.TAB, 32), self.LEFT)  # 下段の右（0.6〜1.0）
 
-    def test_middle_column_tie_goes_right(self):
-        _near(self, self.area(self.TAB, 22), (0.2 + 0.8 * 2 / 3, 0.0, 0.8 / 3, 1.0))
+    def test_a3_straddling_narrow_pane_shrinks_to_avoid_it(self):
+        # 中心が左: 自分の右端から右。中心が右: 左端まで
+        _near(self, others_area_fraction((0.3, 0.0, 0.3, 1.0)), (0.6, 0.0, 0.4, 1.0))
+        _near(self, others_area_fraction((0.4, 0.0, 0.3, 1.0)), (0.0, 0.0, 0.4, 1.0))
+        _near(self, others_area_fraction((0.26, 0.0, 0.48, 1.0)), (0.74, 0.0, 0.26, 1.0))  # 中心ちょうど 0.5 → 右側
+        _near(self, others_area_fraction((0.25 + 1e-6, 0.0, 0.5 - 2e-6, 1.0)), (0.75 - 1e-6, 0.0, 0.25 + 1e-6, 1.0))
+        _near(self, others_area_fraction((0.26 + self.E, 0.0, 0.48, 1.0)), (0.74 + self.E, 0.0, 0.26 - self.E, 1.0))  # 中心 0.5 + 誤差も中央
+        # 実際の木: 上段の中央 22（0.467〜0.733、中心 0.6 は右）→ 左端まで。下段の左 31（0.2〜0.6）→ 右端から
+        _near(self, self.area(self.TAB, 22), (0.0, 0.0, 0.2 + 0.8 / 3, 1.0))
+        _near(self, self.area(self.TAB, 31), (0.6, 0.0, 0.4, 1.0))
 
-    def test_main_column_gets_whole_right(self):
-        _near(self, self.area(self.TAB, 10), (0.2, 0.0, 0.8, 1.0))
-        _near(self, self.area(self.TAB, None), (0.2, 0.0, 0.8, 1.0))
-        self.assertEqual(target_rect((0, 40, 4000, 2000), self.area(self.TAB, 31), "show", 1.0),
-                         (2400, 40, 1600, 2000))
-        self.assertEqual(target_rect((0, 40, 4000, 2000), self.area(self.TAB, 31), "show", 0.5),
-                         (2400, 40, 1600, 1000))  # ratio を明示すれば、その矩形の上から
-
-    def test_pane_across_right_side_takes_the_other_half(self):
+    def test_a4_wide_pane_may_be_covered(self):
+        _near(self, others_area_fraction((0.0, 0.0, 1.0, 1.0)), self.RIGHT)   # 全画面: 中心ちょうど 0.5 → 右半分
+        _near(self, others_area_fraction((0.25, 0.0, 0.5, 1.0)), self.RIGHT)  # 幅ちょうど 0.5、中心 0.5
+        _near(self, others_area_fraction((0.25, 0.0, 0.5 - self.E, 1.0)), self.RIGHT)  # 誤差の分だけ狭くても A4
+        _near(self, others_area_fraction((0.25 + self.E, 0.0, 0.5, 1.0)), self.RIGHT)  # 中心 0.5 + 誤差も中央 → 右半分
+        _near(self, others_area_fraction((0.0, 0.0, 0.7, 1.0)), self.RIGHT)   # 中心が左 → 右半分（重なる）
+        _near(self, others_area_fraction((0.3, 0.0, 0.7, 0.5)), self.LEFT)    # 中心が右 → 左半分
+        _near(self, others_area_fraction((0.2, 0.0, 0.8, 0.5)), self.LEFT)
         tab = json.loads(json.dumps(self.TAB))
-        tab["layout_state"]["pairs"]["two"]["two"]["bias"] = 0.85  # 下段の 31 が右側の 85% を占める
-        _near(self, self.area(tab, 31), (0.6, 0.0, 0.4, 1.0))  # 隙間 15% < 30%: 中心が左なので右半分
-        _near(self, self.area(tab, 32), (0.2, 0.0, 0.8 * 0.85, 1.0))  # 細い 32 は左の広い隙間
-        tab["layout_state"]["pairs"]["two"]["two"]["bias"] = 0.15  # 32 が 85%: 中心が右なので左半分
-        _near(self, self.area(tab, 32), (0.2, 0.0, 0.4, 1.0))
+        tab["layout_state"]["pairs"]["two"]["two"]["bias"] = 0.85  # 下段の 31 が 0.2〜0.88
+        _near(self, self.area(tab, 31), self.LEFT)   # 幅 0.68、中心 0.54（右）→ 左半分（重なる）
+        tab["layout_state"]["pairs"]["two"]["two"]["bias"] = 0.7   # 31 が 0.2〜0.76
+        _near(self, self.area(tab, 31), self.RIGHT)  # 幅 0.56、中心 0.48（左）→ 右半分（重なる）
 
-    def test_gap_threshold(self):
-        right = (0.0, 0.0, 1.0, 1.0)
-        _near(self, others_area_fraction(right, (0.0, 0.0, 0.7, 0.5)), (0.7, 0.0, 0.3, 1.0))  # ちょうど 30% は使う
-        _near(self, others_area_fraction(right, (0.0, 0.0, 0.71, 0.5)), (0.5, 0.0, 0.5, 1.0))
-        _near(self, others_area_fraction(right, (0.25, 0.0, 0.7, 0.5)), (0.0, 0.0, 0.5, 1.0))  # 中心 0.6 → 左半分
-        self.assertEqual(others_area_fraction(right, None), right)
-        self.assertEqual(others_area_fraction((0.3, 0.0, 0.0, 1.0), (0.0, 0.0, 0.3, 1.0)), (0.3, 0.0, 0.0, 1.0))
+    def test_a5_unknown_own_pane_opens_right_half(self):
+        self.assertEqual(others_area_fraction(None), self.RIGHT)
+
+    def test_a6_main_column_is_not_excluded(self):
+        _near(self, self.area(self.TAB, 10), self.RIGHT)  # 統括（0〜0.2）から呼んでも、ほかと同じく右半分
+        self.assertEqual(target_rect((0, 40, 4000, 2000), self.area(self.TAB, 23), "show", 1.0),
+                         (0, 40, 2000, 2000))  # 統括の列も覆う
+        self.assertEqual(target_rect((0, 40, 4000, 2000), self.area(self.TAB, 23), "show", 0.5),
+                         (0, 40, 2000, 1000))  # ratio を明示すれば、その矩形の上から
 
     def test_single_pane_tab(self):
         one = {"layout_state": {"class": "Splits", "pairs": 5}, "groups": [{"id": 5, "windows": [7]}],
                "windows": [{"id": 7}]}
-        right = right_area_fraction(one, None)
-        _near(self, others_area_fraction(right, tab_pane_fraction(one, 7)), (0.5, 0.0, 0.5, 1.0))
+        _near(self, others_area_fraction(tab_pane_fraction(one, 7)), self.RIGHT)  # 全画面 → 右半分
 
-    def test_unsplit_root_uses_whole_tab(self):
-        # 根が上下の分割（左の列が無い）: 右側 = タブ全体。上のペインが全幅なので半分に分ける
+    def test_unsplit_root(self):
+        # 根が上下の分割: 上のペイン 1 は全幅（右半分に重なる）、左下の 2 は左半分 → 右半分、右下の 3 → 左半分
         tab = {"layout_state": {"class": "Splits", "pairs": {"horizontal": False, "one": 1,
                                                              "two": {"horizontal": True, "one": 2, "two": 3}}},
                "groups": [{"id": i, "windows": [i]} for i in (1, 2, 3)], "windows": [{"id": i} for i in (1, 2, 3)]}
-        _near(self, others_area_fraction(right_area_fraction(tab, None), tab_pane_fraction(tab, 1)),
-              (0.5, 0.0, 0.5, 1.0))
-        _near(self, others_area_fraction(right_area_fraction(tab, None), tab_pane_fraction(tab, 2)),
-              (0.5, 0.0, 0.5, 1.0))  # 左下の 2 は右の隙間（50%）
+        _near(self, self.area(tab, 1), self.RIGHT)
+        _near(self, self.area(tab, 2), self.RIGHT)
+        _near(self, self.area(tab, 3), self.LEFT)
 
     def test_not_splits_layout_uses_neighbors(self):
         tab = {"layout_state": {"class": "Tall"}, "windows": THREE}
-        right = right_area_fraction(tab, 1)
-        _near(self, right, (98 / 393, 0.0, 295 / 393, 1.0))
-        _near(self, others_area_fraction(right, tab_pane_fraction(tab, 1)), right)  # 統括
-        mid = 98 / 393 + 295 / 393 / 2
-        _near(self, others_area_fraction(right, tab_pane_fraction(tab, 2)), (mid, 0.0, 1.0 - mid, 1.0))
+        _near(self, self.area(tab, 1), self.RIGHT)  # 左の列（0〜98/393）
+        _near(self, self.area(tab, 2), self.LEFT)   # 右の 98/393〜1: 幅が半分以上で中心が右 → 左半分（重なる）
 
 
 class Journal(unittest.TestCase):
@@ -3139,8 +3166,9 @@ class ClaudeShow(unittest.TestCase):
 
     def test_url(self):
         self.show.show("https://example.com/", self.env, None, run=self.run_)
+        # --ratio を省いても 1.0 を明示する（claude-browser が前回の ratio を引き継いで縦いっぱいにならないことを防ぐ）
         self.assertEqual(self.runs[-1][1:], ["open", "https://example.com/", "--area", "others", "--mode", "show",
-                                             "--focus", "none"])
+                                             "--focus", "none", "--ratio", "1.0"])
 
     def test_outside_kitty_uses_xdg_open(self):
         env = {k: v for k, v in self.env.items() if not k.startswith("KITTY_")}
@@ -3405,7 +3433,7 @@ class ClaudeShowPlaytest(unittest.TestCase):
         self.assertEqual(self.coop_show()[0], 0)
         argv = self.opened()[0]
         self.assertEqual(argv[1:], ["open", self.html.as_uri(), "--area", "others", "--mode", "show", "--focus", "none",
-                                    "--no-above"])
+                                    "--ratio", "1.0", "--no-above"])
         self.runs.clear()
         self.coop_show(target=self.img)          # 画像は今までどおり overlay（--keep-focus）
         launch = [c for c in read_calls(self.calls) if "launch" in c][0]

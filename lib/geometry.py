@@ -146,35 +146,35 @@ def right_area_fraction(tab, left_window_id=None):
 
 
 
-MIN_GAP = 0.3  # others の隙間が右側の幅のこれ未満なら、右側を左右半分に分けて使う
+EPS = 1e-9  # 分割の木の bias は浮動小数なので、中央（0.5）ちょうどの判定に誤差を見込む
 
 
-def others_area_fraction(right, own, min_gap=MIN_GAP):
-    """右側 right=(x, y, w, h) のうち、自分のペイン own=(x, y, w, h) を横に避けた矩形の割合を返す。
+def others_area_fraction(own):
+    """ユーザーに見せる場所: タブを左右に 2 等分し、自分のペイン own=(x, y, w, h) がいない側の半分（縦 100%）。
 
-    ユーザーに見せるときは、自分以外のペインの場所に縦 100% で開く（自分の会話は見せたまま、
-    小さなペインの上の一部だけでは小さすぎるので）。自分の横の範囲を除いた左右の隙間のうち広い方を、
-    right の全高で使う（同じ幅なら右）。広い方でも right の幅の min_gap 未満なら（自分が右側をほぼ横断している）、
-    right を左右半分に分け、自分の中心が無い方を使う。own が None か、right より左（左の列＝統括）なら right 全体。
+    前は「統括の列を除いた右側のうち、自分の横を避けた広い方」だったが、呼んだペインの位置で幅が大きく変わり、
+    ユーザーが毎回手で大きさを直していた。自分の会話が見えたまま、いつも同じくらいの大きさで開くよう半分に決める
+    （統括の列も覆ってよい: ユーザーの了承）。
+    - 自分が左半分に収まる → 右半分。右半分に収まる → 左半分。
+    - 中央をまたぎ、自分の幅が半分未満 → 自分に重ならないよう、自分の中心の反対側を自分の端まで縮めて使う
+      （開く幅は最小でおよそ 1/4）。中心がちょうど中央なら右側。
+    - 自分の幅が半分以上（全画面を含む）→ 縮めると小さすぎるので重なってよい。中心の反対側の半分（ちょうど中央なら右）。
+    - own が None（自分のペインが分からない・別のタブ）→ 右半分。
     """
-    rx, ry, rw, rh = right
-    if own is None or rw <= 0:
-        return right
+    if own is None:
+        return (0.5, 0.0, 0.5, 1.0)
     px, _py, pw, _ph = own
-    eps = 1e-9
-    if px + pw <= rx + eps or px >= rx + rw - eps:
-        return right  # 自分は右側の外（左の列）にいる
-    left_w = max(0.0, px - rx)
-    right_x = min(rx + rw, px + pw)
-    right_w = max(0.0, rx + rw - right_x)
-    if max(left_w, right_w) >= min_gap * rw - eps:
-        if right_w >= left_w - eps:  # 同じ幅（浮動小数の誤差を含む）なら右
-            return (right_x, ry, right_w, rh)
-        return (rx, ry, left_w, rh)
-    mid = rx + rw / 2
-    if px + pw / 2 <= mid:
-        return (mid, ry, rx + rw - mid, rh)
-    return (rx, ry, mid - rx, rh)
+    left, right, center = px, px + pw, px + pw / 2
+    if right <= 0.5 + EPS:
+        return (0.5, 0.0, 0.5, 1.0)
+    if left >= 0.5 - EPS:
+        return (0.0, 0.0, 0.5, 1.0)
+    on_right = center > 0.5 + EPS  # 中心がちょうど中央なら左寄りとして扱い、右側に開く
+    if pw >= 0.5 - EPS:
+        return (0.0, 0.0, 0.5, 1.0) if on_right else (0.5, 0.0, 0.5, 1.0)
+    if on_right:
+        return (0.0, 0.0, left, 1.0)
+    return (right, 0.0, 1.0 - right, 1.0)
 
 
 MAX_OFFSET = 64  # 一定のずれとして打ち消す上限（窓の装飾・影の大きさ）
