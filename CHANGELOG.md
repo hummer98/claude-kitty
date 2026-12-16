@@ -6,6 +6,15 @@
 
 ## [Unreleased]
 
+### 追加
+
+- `claude-state watch`: 許可の待ちの知らせ（設定 `permission_watch`、既定は切）。claude-state の記録の許可の待ち（サブエージェントのものも）が `minutes` 分（既定 5）続いたセッションを、統括（`waits.master_role`）の受信箱に claude-relay の受け口で 1 回知らせる。サブエージェントのツールの許可の確認が親のペインに出たまま、半日誰も気づかなかったため。載せるのは役割・ツール名・待ち始めた時刻だけで、コマンドの本文は載せない。同じ待ちでは 1 回だけ、解消したら次の待ちでまた知らせる。統括自身の待ちは知らせない。人がそのペインに触れたら数え直す。`claude-state watch --once` は一覧を出すだけ、`claude-kitty doctor` は「設定: permission_watch」と、有効なときの「許可の待ちの知らせ」（統括・`relay.receivers`・watch が動いているか）を出す。限界は README の claude-state の節（[docs/config.md](docs/config.md#permission_watchclaude-state-watch-許可の待ちの知らせ)）。
+- 記録の許可の待ちにツール名（`tool`）を残す（上の知らせに出すため。ツールの入力は残さない）。claude-relay の同じ端末のツールの印（`via`）に `claude-state` を足した（枠の送り元が `claude-state`、返信不要）。
+
+### 上げるときに手で行うこと
+
+- 許可の待ちの知らせを使うなら、設定に `"permission_watch": {"enabled": true}` を書き、統括が `relay.receivers` に入っていることを確認して、watch を起動し直す（`systemctl --user restart claude-state-watch.service`、macOS は `launchctl kickstart -k gui/$(id -u)/claude-kitty.state-watch`）。使わなければ何もしなくてよい。
+
 ## [0.9.17] - 2026-12-16
 
 ### 追加

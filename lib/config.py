@@ -456,6 +456,42 @@ def load_disk_watch_config(env, path=None):
     return out
 
 
+DEFAULT_PERMISSION_WATCH = {"enabled": False, "minutes": 5}
+
+
+def load_permission_watch_config(env, path=None):
+    """claude-state watch の許可の待ちの知らせの設定 {"enabled", "minutes"} を返す（無ければ既定: 切、5 分）。
+
+      {"permission_watch": {"enabled": true, "minutes": 5}}
+
+    送り先は waits.master_role（統括。lib/permwatch.py）。minutes は 1〜1440 の数。壊れていれば ValueError
+    （watch はこの知らせだけを止めて errors.log に残す）。"""
+    path = Path(path) if path else config_path(env)
+    out = dict(DEFAULT_PERMISSION_WATCH)
+    try:
+        data = json.loads(path.read_text())
+    except FileNotFoundError:
+        return out
+    except (OSError, ValueError) as e:
+        raise ValueError(f"設定ファイルを読めない: {path}: {e}")
+    p = data.get("permission_watch", {}) if isinstance(data, dict) else {}
+    if p is None:
+        p = {}  # "permission_watch": null は書いていないのと同じ
+    if not isinstance(p, dict):
+        raise ValueError(f"{path} の permission_watch がオブジェクトでない")
+    unknown = sorted(set(p) - set(DEFAULT_PERMISSION_WATCH))
+    if unknown:  # 書き間違いで、黙って既定のまま動かない
+        raise ValueError(f"{path} の permission_watch に知らない項目: {', '.join(unknown)}")
+    e = p.get("enabled", False)
+    if not isinstance(e, bool):
+        raise ValueError(f"{path} の permission_watch.enabled は true / false: {e!r}")
+    m = p.get("minutes", DEFAULT_PERMISSION_WATCH["minutes"])
+    if not _num_in(m, 1, 1440):
+        raise ValueError(f"{path} の permission_watch.minutes は 1〜1440 の数（分）: {m!r}")
+    out.update(enabled=e, minutes=m)
+    return out
+
+
 # 会話の長さは淡い黄・くすんだ橙にして、週の使用量（鮮やかな橙 208・赤 196）や待受中の名前（208）と見分ける
 DEFAULT_STATUSLINE = {"name": False, "context": True, "context_thresholds": [200000, 400000], "context_colors": [186, 173],
                       "weekly_roles": ["left"], "weekly_thresholds": [85, 95], "weekly_colors": [208, 196],

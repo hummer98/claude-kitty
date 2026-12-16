@@ -54,7 +54,7 @@ SSH_TIMEOUT = 30
 # 同じ端末への宛先と送り元の名前。trust・pair では使えない（相手の名前と取り違えないよう予約する）
 LOCAL = "local"
 # 同じ端末の claude-kitty のツールが receive() で置く知らせの印（返事の宛先が無い。枠の送り元をツールの名前にする）
-LOCAL_VIA = ("claude-waits",)
+LOCAL_VIA = ("claude-waits", "claude-state")  # claude-state は watch の許可の待ちの知らせ（lib/permwatch.py）
 STDIN_SLACK = 8192          # 本文の上限に足す、JSON の枠の分
 CONTEXT_BUDGET = 9000       # hook の additionalContext は 1 つ 10,000 字まで（超えるとファイルに逃がされ、読まれない）
 LOG_MAX = 1024 * 1024       # これを超えたら log.jsonl.1 に回す

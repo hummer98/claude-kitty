@@ -238,7 +238,13 @@ Claude Code の hook から呼び、セッションの状態をペインの背�
   - ls と get-colors は kitten を起こさず、kitty の socket にリモート操作の文を直接書いて読む（ls 1 回は kitty 側で約 15 ms、get-colors は約 1 ms）。色を変える set-colors だけ kitten で。エラーは `errors.log` に残して続ける（ls の失敗は続くあいだ 1 回だけ）。落ちても systemd が起こし直す（`Restart=always`）。
   - 色の確認: kitty が設定を読み直すと全ペインの色が消える。watch は 1 秒ごとに、記録のある各ペインの色を get-colors で見て（1 回約 1 ms）、記録の `background`（hook が書いた色。watch が起動時に読んだ設定ではない）と 2 回続けて違ったペインを、記録の色で塗り直す。1 回だけの違いは、hook が記録を書いてから set-colors するまでの間かもしれないので待つ。set-colors の失敗や、idle にした直後に hook が割り込んだときの食い違いも、これで直る。手で `set-colors` した色も、記録のあるペインなら 2 秒ほどで戻される。
   - 制限: 1 秒ごとに見るので、1 秒より短くよそへ移ってすぐ戻ったのは、離れたと気づかないことがある。消えるのは、続けて 2 秒見てから最大 1 秒後。設定（`state.watch_sockets`）は起動時にだけ読む（変えたら `systemctl --user restart claude-state-watch`、macOS は `launchctl kickstart -k gui/$(id -u)/claude-kitty.state-watch`）。`watch_sockets` や `--to` で固定のパスを使い、kitty を起動し直すと、ペインの id が振り直されて古い記録に当たることがある（既定の `kitty-<pid>` では起きない）。
-- `claude-state watch [--to SOCKET]... [--interval 1] [--once]`: 上の常駐。`--once` は 1 回だけ見て終わる（数え始めるだけなので、ふつうは何も変えない。socket に届くかの確認用）。
+- `claude-state watch [--to SOCKET]... [--interval 1] [--once]`: 上の常駐。`--once` は 1 回だけ見て終わる（数え始めるだけなので、ふつうは何も変えない。socket に届くかの確認用）。許可の待ちの知らせを有効にしていれば、許可の待ちの一覧（役割・ツール・経過の分・知らせ済みか）も出す（送らない・印を付けない）。
+- 許可の待ちの知らせ（任意。設定 `permission_watch.enabled`、既定は切。lib/permwatch.py）: 許可の確認がペインに出たまま誰も気づかずに長く止まることがあるので、watch が、記録の許可の待ち（サブエージェントのものも）が `permission_watch.minutes` 分（既定 5）続いたセッションを、統括（`waits.master_role`）の受信箱に claude-relay の受け口で 1 回知らせる。載せるのは役割・ツール名・待ち始めた時刻だけで、コマンドの本文は載せない。同じ待ちでは 1 回だけ、解消したら次の待ちでまた知らせる。統括自身の待ちは知らせない。数え始めは、待ち始めと、そのペインにフォーカスが入った・出た最後の時刻の遅い方。記録の許可の待ちには、このためにツール名（`tool`）を残す（入力は残さない）。設定と細部は [docs/config.md](docs/config.md#permission_watchclaude-state-watch-許可の待ちの知らせ)。限界:
+  - 許可に答えたあと、ツールが `minutes` 分より長く動くと、答え済みなのに 1 回鳴る（答えて離れたときも、そのペインを見たままのときも）。答えたことを知らせる hook が無く、待ちはツールが終わったときに外れるため。
+  - Notification 由来の待ち（`permnote:*`。PermissionRequest の hook が無いときなど）は、どのエージェントのツールが終わっても外れるので、ほかのエージェントが動き続けていると記録から消え、気づけないことがある。ツール名も出ない。
+  - 設定と統括の名前は watch の起動時に読む（変えたら watch を起動し直す）。
+  - 統括が受け取れない（relay の hook が無い・`relay.receivers` に無い）と、知らせは失われ、errors.log に残るだけ。
+  - kitty の外のセッションは、フォーカスが分からないので待ち始めからだけ数える。
 - `claude-state waiting [--tag T] [--clear]`: ふつうの文で問いを残したときに担当が手で呼ぶ。`--tag` は名前つきの手の待ち。外れ方は同じだが、tag `login`（`claude-browser login wait` が使う）だけは、ターンの規則と人の入力では外れず、`--clear` と SessionStart でだけ外れる。tag つきは、記録の無いペインと、いまのセッションが違うペインには付けない。`--clear` は付けた手の待ち（`--tag` ならその tag のものだけ）を外す。そのターンの Stop でも done に変わらず、人が打てば working に戻る。人が打たずに次のターンが始まったとき（他のセッションからのメッセージなど）は、そのターンの最後の返答でも呼べば待受のまま、呼ばなければその Stop で待受が消える。
 - `claude-state pending [SESSION_ID] [--json] [--clear]`: 判断待ち（ユーザーの判断を待っている問い）の一覧を出す・手で下ろす。一覧はターンが終わるたびに外から安いモデルが決め直し、一覧があれば待受中の色にする（設定 `state.pending_judge.enabled`、既定は無効。[docs/pending.md](docs/pending.md)）。
 - `claude-state list [--json] [--all]`: 統括用。1 行 1 セッションで role・状態・続いている時間（waiting・done・working・idle の順）。`--all` は claude が動いていない古い記録も出す。
