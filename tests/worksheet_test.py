@@ -199,6 +199,11 @@ class Reply(Base):
         self.assertEqual(self.post(self.port, meta["id"], None, raw=b'{"x": 1}')[0], 400)
         self.assertEqual(self.post(self.port, meta["id"], None, raw=b"not json")[0], 400)
         self.assertEqual(len(self.inbox()), 2)
+        # 対になっていないサロゲート（頁の側で絵文字の途中を切ったもの）は、切断せずに 400
+        st, j = self.post(self.port, meta["id"], None, raw=b'{"value": "\\ud83d"}')
+        self.assertEqual(st, 400, j)
+        self.assertEqual(len(self.inbox()), 2)
+        self.assertEqual(self.post(self.port, meta["id"], "\U0001F600")[0], 200)  # 対になったものは通す
 
     def test_rejects_foreign_origin(self):
         # A3: Host・Origin・Content-Type が合わない POST は 403
@@ -390,6 +395,17 @@ class Serve(Base):
         self.assertEqual(started, [1])
         stop2.set()
 
+    def test_serve_env_and_log_mode(self):
+        env = dict(self.env, KITTY_LISTEN_ON="unix:/x", CLAUDE_CODE_SESSION_ID="s", LANG="C.UTF-8")
+        e = W.serve_env(env)
+        self.assertNotIn("KITTY_LISTEN_ON", e)
+        self.assertNotIn("CLAUDE_CODE_SESSION_ID", e)
+        for k in ("HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR", "CLAUDE_KITTY_CONFIG", "PATH", "LANG"):
+            self.assertEqual(e[k], env[k], k)
+        fd = W.open_log(self.env)
+        os.close(fd)
+        self.assertEqual(stat.S_IMODE((W.state_dir(self.env) / "serve.log").stat().st_mode), 0o600)
+
     def test_detach_argv(self):
         argv = W.serve_argv()
         self.assertEqual(argv[1:], [str(BIN), "serve"])
@@ -439,7 +455,7 @@ class Js(unittest.TestCase):
 
     def test_js_api_and_syntax(self):
         text = self.JS.read_text(encoding="utf-8")
-        for word in ("send", "comments", "info", "attachShadow", "まとめて送る", "コメント", "h1,h2,h3,h4,h5,h6", " > "):
+        for word in ("send", "comments", "info", "attachShadow", "まとめて送る", "コメント", "h1,h2,h3,h4,h5,h6", " > ", "Array.from", "sending"):
             self.assertIn(word, text)
         self.assertNotRegex(text, r"(?m)^\s*import\s|require\(")  # 依存なし・1 ファイル
         node = shutil.which("node")

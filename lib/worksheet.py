@@ -109,6 +109,20 @@ def read_json(path):
     return data if isinstance(data, dict) else None
 
 
+def open_log(env):
+    """serve.log を 600 で開いた fd（追記）。"""
+    p = state_dir(env) / "serve.log"
+    relay.mkdir_private(p.parent)
+    return os.open(p, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+
+
+def serve_env(env):
+    """常駐に渡す環境。起こしたセッションの kitty・Claude Code の値を最長 30 日抱えないよう、置き場と言語と PATH だけ。"""
+    keep = ("HOME", "PATH", "LANG", "LC_ALL", "LC_CTYPE", "USER", "LOGNAME", "XDG_STATE_HOME", "XDG_CONFIG_HOME",
+            "XDG_RUNTIME_DIR", "CLAUDE_KITTY_CONFIG", "DBUS_SESSION_BUS_ADDRESS")
+    return {k: env[k] for k in keep if env.get(k)}
+
+
 def log(env, text):
     """serve.log に 1 行（失敗しても止めない）。256 KiB を超えたら serve.log.1 に回す。"""
     with contextlib.suppress(OSError):
@@ -117,8 +131,7 @@ def log(env, text):
         with contextlib.suppress(FileNotFoundError):
             if p.stat().st_size > 256 * 1024:
                 os.replace(p, p.with_name("serve.log.1"))
-        fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-        with os.fdopen(fd, "a", encoding="utf-8") as f:
+        with os.fdopen(open_log(env), "a", encoding="utf-8") as f:
             f.write(f"{relay.now_iso()} {text}\n")
 
 
@@ -245,7 +258,11 @@ def accept_reply(env, wid, value, now=None):
     except ValueError as e:
         return 503, {"ok": False, "error": f"受け取る側の設定が読めない: {e}"}
     body = json.dumps(value, ensure_ascii=False)
-    size = len(body.encode("utf-8"))
+    try:
+        size = len(body.encode("utf-8"))
+    except UnicodeEncodeError:
+        # 対になっていないサロゲート（JSON の \\ud83d だけ）。UTF-8 にできず、受信箱にも書けない
+        return 400, {"ok": False, "error": "文字が壊れている（対になっていないサロゲート）"}
     if size > conf["max_bytes"]:
         return 413, {"ok": False, "error": f"大きすぎる（{size} バイト。{conf['max_bytes']} バイトまで）"}
     with state_lock(env):
@@ -513,18 +530,18 @@ def spawn_detached(env):
     methods = detach_methods(sys.platform, shutil.which, env.get("CLAUDE_WORKSHEET_DETACH"))
     if not methods:
         raise RuntimeError("常駐を起こす手段が無い（CLAUDE_WORKSHEET_DETACH=none か、systemd-run も fork も使えない）")
-    d = state_dir(env)
-    relay.mkdir_private(d)
-    log_path = str(d / "serve.log")
+    os.close(open_log(env))  # 600 で作っておく（systemd-run の道でも、二重 fork の道でも）
+    log_path = str(state_dir(env) / "serve.log")
     argv = serve_argv()
+    senv = serve_env(env)
     name, exe = methods[0]
     if name == "systemd-run":
-        with open(log_path, "ab") as logf:
+        with os.fdopen(open_log(env), "ab") as logf:
             subprocess.Popen(systemd_argv(exe, f"claude-worksheet-serve-{os.getpid()}-{int(time.time())}", argv),
-                             stdin=subprocess.DEVNULL, stdout=logf, stderr=subprocess.STDOUT, env=dict(env),
+                             stdin=subprocess.DEVNULL, stdout=logf, stderr=subprocess.STDOUT, env=senv,
                              cwd=str(Path.home()), start_new_session=True)
     else:
-        double_fork(argv, dict(env), log_path)
+        double_fork(argv, senv, log_path)
     return name
 
 

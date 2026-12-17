@@ -9,6 +9,8 @@
 
 頁には `<script src="/worksheet.js"></script>` を足し、`worksheet.send(value)` で返答を送る（`worksheet.comments()` で、
 文字を選んでコメントをためて「まとめて送る」）。返答は relay の hook が `<worksheet-reply>` の枠で渡す。
+頁の中の script も人の操作なしに送れ、手元の返答は「直しの求め」として渡るので、外から来た文（issue・Web の抜き書きなど）を
+エスケープせずに頁へ埋めない。
 show の出力は JSON 1 行（id・url・expires_at・shown）。終了コード: 0 = 置いた（開けなくても）、1 = 常駐が起きない・止める ID が無い、
 2 = 引数・設定の誤り（打った役割が relay.receivers に無いなど。置かない）。仕様は docs/worksheet.md、中身は lib/worksheet.py。
 """
