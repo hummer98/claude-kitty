@@ -140,6 +140,8 @@ class Hook(Base):
         text = self.context(self.start())
         self.assertEqual(text, big + "\n\n" + big + "\n\n短い")  # 3 つ目（合計 12,004 字になる）だけ入らない
         self.assertLessEqual(len(text), AC.TOTAL_MAX)
+        for i in range(2):  # 起動のたびに同じ行を書き足さない
+            self.hook("SubagentStart", {"agent_id": f"b{i}"})
         lines = [x for x in self.errors() if "agent_context" in x]
         self.assertEqual(len(lines), 1)
         self.assertIn("rules[2]", lines[0])
@@ -147,10 +149,10 @@ class Hook(Base):
     def test_config_shape_errors_output_nothing_and_log_reason(self):
         cases = [({"rules": {"text": "x"}}, "並びでない"),
                  ({"rules": [{"text": ""}]}, "text が空"),
-                 ({"rules": [{"text": "   "}]}, "text が空"),
                  ({"rules": [{"text": "x", "role": ["env"]}]}, "知らない項目: role"),
                  ({"rules": [{"text": "x"}], "enabled": True}, "知らない項目: enabled"),
                  ({"rules": [{"text": "x" * (AC.TEXT_MAX + 1)}]}, f"{AC.TEXT_MAX} 字を超える"),
+                 ({"rules": [{"text": "   "}]}, "text が空"),  # 直前の行と違う文になる並びにする（同じ文は書き足さない）
                  ({"rules": [{"text": "ok"}, {"text": 3}]}, "text が空"),  # 正しい規則の分も入れない
                  ({"rules": [{"roles": "env", "text": "x"}]}, "roles"),
                  ({"rules": [{"roles": [], "text": "x"}]}, "roles"),
@@ -167,6 +169,36 @@ class Hook(Base):
             self.assertIn("設定が正しくない", new[0])
             self.assertIn(reason, new[0], section)
         self.assertEqual(len(self.state()["agents"]), len(cases))  # 状態の記録は今までどおり
+
+    def test_broken_config_file_adds_nothing_to_errors_log(self):
+        self.hook("UserPromptSubmit", {"prompt": "hi"})
+        self.cfg.write_text("{broken")
+        n = len(self.errors())
+        for i in range(3):
+            self.assertEqual(self.hook("SubagentStart", {"agent_id": f"a{i}"}).stdout, "")
+        self.assertEqual(len(self.errors()), n)
+        self.assertEqual(len(self.state()["agents"]), 3)
+
+    def test_same_section_error_logged_once_until_it_changes(self):
+        self.hook("UserPromptSubmit", {"prompt": "hi"})
+        self.rules({"text": ""})
+        for i in range(3):
+            self.hook("SubagentStart", {"agent_id": f"a{i}"})
+        self.assertEqual(len(self.errors()), 1)
+        self.rules({"text": "x", "rolez": ["env"]})  # 誤りの文が変わった
+        self.hook("SubagentStart", {"agent_id": "b"})
+        self.assertEqual(len(self.errors()), 2)
+        self.assertIn("rolez", self.errors()[-1])
+        self.rules({"text": ""})  # 前の誤りに戻ったら、直前の行と違うのでまた書く
+        self.hook("SubagentStart", {"agent_id": "c"})
+        self.assertEqual(len(self.errors()), 3)
+
+    def test_output_survives_non_utf8_stdout(self):
+        self.rules({"text": RULE_TEXT})
+        self.hook("UserPromptSubmit", {"prompt": "hi"})
+        r = self.hook("SubagentStart", {"agent_id": "a1"}, PYTHONIOENCODING="ascii", LC_ALL="C", LANG="C")
+        self.assertTrue(r.stdout.isascii())
+        self.assertEqual(self.context(r.stdout), RULE_TEXT)
 
     def test_exception_while_building_keeps_state_and_exits_zero_silently(self):
         self.rules({"text": RULE_TEXT})
@@ -189,8 +221,14 @@ class Hook(Base):
         self.assertTrue(any("agent_context: RuntimeError" in x for x in self.errors()))
 
     def test_role_from_parent_record_not_cwd(self):
-        self.rules({"roles": ["env"], "text": RULE_TEXT})
+        # 記録の役割（env）と、いま kitty が答える役割（main）を別にして、記録の側が使われることを見る
+        self.env["CLAUDE_KITTY_KITTEN"] = str(fake_kitten(self.d, "main"))
+        self.rules({"roles": ["env"], "text": RULE_TEXT}, {"roles": ["main"], "text": "kitty の役割"})
         self.hook("UserPromptSubmit", {"prompt": "hi", "cwd": "/somewhere/main"})
+        rec = self.state()
+        self.assertEqual(rec["role"], "main")
+        rec["role"] = "env"
+        (self.d / "claude-state" / f"{SID}.json").write_text(json.dumps(rec))
         out = self.hook("SubagentStart", {"agent_id": "a1", "cwd": "/elsewhere/other-role"}).stdout
         self.assertEqual(self.context(out), RULE_TEXT)
         r = subprocess.run([sys.executable, str(STATE_BIN), "hook", "SubagentStart"],  # hook の作業フォルダも別
@@ -254,6 +292,15 @@ class Doctor(unittest.TestCase):
         row = self.run_doctor({"rules": [{"text": ""}]})["設定: agent_context"]
         self.assertEqual(row["status"], "ng")
         self.assertIn("設定が正しくない", row["detail"])
+
+    def test_worst_case_total_over_limit_warns(self):
+        big = "あ" * AC.TEXT_MAX
+        row = self.run_doctor({"rules": [{"text": big}, {"roles": ["main"], "text": big}, {"text": "x" * 999}]})
+        self.assertEqual(row["設定: agent_context"]["status"], "ok")
+        self.assertEqual(row["agent_context の字数"]["status"], "warn")  # 4000 + 2 + 4000 + 2 + 999 = 9003
+        self.assertIn("超えうる", row["agent_context の字数"]["detail"])
+        self.assertNotIn("agent_context の字数",
+                         self.run_doctor({"rules": [{"text": big}, {"text": big}, {"text": "x" * 996}]}))  # ちょうど 9000
 
     def test_good_config_ok(self):
         self.assertEqual(self.run_doctor({"rules": [{"roles": ["env"], "text": "x"}]})["設定: agent_context"]["status"], "ok")

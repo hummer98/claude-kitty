@@ -312,8 +312,11 @@ def cmd_hook(event, env):
 def agent_context_output(payload, env):
     """サブエージェントの会話の先頭に入れる JSON の文字列（無ければ None）。役割は親のセッションの記録から。"""
     import agentcontext
-    return agentcontext.build_output(payload, env, lambda sid: record_role(env, sid) if valid_session_id(sid) else None,
-                                     lambda msg: log_error(env, "SubagentStart", msg))
+    def log(msg):
+        # サブエージェントの起動のたびに同じ誤りを書いて errors.log を上限まで埋めない（ほかのエラーが残らなくなる）
+        if agentcontext.last_logged(state_dir(env) / "errors.log", "SubagentStart: agent_context:") != f"SubagentStart: {msg}":
+            log_error(env, "SubagentStart", msg)
+    return agentcontext.build_output(payload, env, lambda sid: record_role(env, sid) if valid_session_id(sid) else None, log)
 
 
 def start_judge(payload, env, result, now=None, spawn=None):

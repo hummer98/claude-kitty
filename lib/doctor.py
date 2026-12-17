@@ -508,8 +508,13 @@ def check_config(ctx, rep):
     strict("waits", lambda: load_waits_config(ctx.env, path))
     from agentcontext import load_config as load_agent_context_config
     try:
-        load_agent_context_config(ctx.env, path)
+        ac = load_agent_context_config(ctx.env, path)
         rep.ok("設定: agent_context", "読める")
+        from agentcontext import TOTAL_MAX, worst_total
+        if worst_total(ac["rules"]) > TOTAL_MAX:
+            rep.warn("agent_context の字数",
+                     f"全部の規則が当たると合計 {worst_total(ac['rules'])} 字で、上限 {TOTAL_MAX} 字を超えうる"
+                     "（超えた規則の文は入らない）", f"{path} の agent_context.rules の text を短くする")
     except ValueError as e:  # hook はどの規則の文も入れない（docs/agent-context.md）
         rep.ng("設定: agent_context", f"設定が正しくない（サブエージェントに文を入れない）: {e}", fix)
 

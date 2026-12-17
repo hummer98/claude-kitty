@@ -15,6 +15,11 @@ RULE_KEYS = ("roles", "except_types", "text")
 TEXT_MAX = 4000    # 規則 1 つの文の上限（字）
 TOTAL_MAX = 9000   # 入れる文の合計の上限（字）。additionalContext は 10,000 字を超えるとファイルに回され、読まれないため
 ANY_ROLE = "*"
+LOG_TAIL = 16 * 1024  # 直前の agent_context の行を探す errors.log の末尾の大きさ
+
+
+class ConfigFileError(ValueError):
+    """設定ファイル全体が読めない（agent_context の節の誤りとは分ける。hook はこれを errors.log に書かない）。"""
 
 
 def _names(v, where, allow_empty):
@@ -38,7 +43,7 @@ def load_config(env, path=None):
     except FileNotFoundError:
         return out
     except (OSError, ValueError) as e:
-        raise ValueError(f"設定ファイルを読めない: {path}: {e}")
+        raise ConfigFileError(f"設定ファイルを読めない: {path}: {e}")
     a = data.get("agent_context", {}) if isinstance(data, dict) else {}
     if a is None:
         a = {}  # "agent_context": null は書いていないのと同じ
@@ -61,7 +66,7 @@ def load_config(env, path=None):
         excepts = _names(r.get("except_types", []), f"{where}.except_types", allow_empty=True)
         t = r.get("text")
         if not isinstance(t, str) or not t.strip():
-            raise ValueError(f"{where}.text が空（1 文字以上の文字列）")
+            raise ValueError(f"{where}.text が空（空白だけでない 1 文字以上の文字列）")
         if len(t) > TEXT_MAX:
             raise ValueError(f"{where}.text が {TEXT_MAX} 字を超える（{len(t)} 字）")
         out["rules"].append({"roles": roles, "except_types": excepts, "text": t})
@@ -94,12 +99,37 @@ def build(rules, role, agent_type):
     return ("\n\n".join(parts) if parts else None), dropped
 
 
+def worst_total(rules):
+    """全部の規則が当たったときの文の合計（つなぎの空行を含む）。doctor が上限を超えうるかを見るため。"""
+    return sum(len(r["text"]) for r in rules) + 2 * max(0, len(rules) - 1)
+
+
+def last_logged(log_path, mark):
+    """errors.log の末尾で mark を含む最後の行の、時刻より後ろの文（無ければ None）。"""
+    try:
+        with open(log_path, "rb") as f:
+            f.seek(0, 2)
+            size = f.tell()
+            f.seek(max(0, size - LOG_TAIL))
+            lines = f.read().decode("utf-8", "replace").splitlines()
+    except OSError:
+        return None
+    for line in reversed(lines):
+        if mark in line:
+            return line.split(" ", 1)[-1]
+    return None
+
+
 def build_output(payload, env, role_of, log):
     """SubagentStart の hook が出す JSON の文字列（入れる文が無ければ None）。
 
-    role_of(sid) は親のセッションの役割（記録から）。設定の誤りと、合計の上限で入れなかった規則は log(理由) に 1 行。"""
+    role_of(sid) は親のセッションの役割（記録から）。節の誤りと、合計の上限で入れなかった規則は log(理由) に渡す
+    （同じ文を続けて書かないのは log の側）。設定ファイル全体が読めないときは何も渡さない（前の版と同じく、
+    errors.log を増やさない。誤りは claude-kitty doctor が出す）。"""
     try:
         cfg = load_config(env)
+    except ConfigFileError:
+        return None
     except ValueError as e:
         log(f"agent_context: 設定が正しくない（何も入れない）: {e}")
         return None
@@ -111,5 +141,6 @@ def build_output(payload, env, role_of, log):
         log(f"agent_context: 文の合計が {TOTAL_MAX} 字を超えるため、rules[{', '.join(map(str, dropped))}] を入れなかった")
     if text is None:
         return None
+    # ensure_ascii: ロケールが UTF-8 でない端末でも、標準出力に書けずに空になることがないように
     return json.dumps({"hookSpecificOutput": {"hookEventName": "SubagentStart", "additionalContext": text}},
-                      ensure_ascii=False)
+                      ensure_ascii=True)

@@ -343,8 +343,8 @@ hook は `tools/install.sh --hooks=lang` と明示したときだけ入ります
 | `rules[].except_types` | `[]` | 文を入れないサブエージェントの種類（hook の入力の `agent_type`）の並び。入力に `agent_type` が無いときは除かない |
 | `rules[].text` | （必須） | 入れる文（空白だけでない 1〜4,000 字） |
 
-- 入れる文の合計（つなぎの空行を含む）が 9,000 字を超えるときは、超える規則の分を入れず（後ろの規則は続けて見る）、claude-state の errors.log に 1 行残す（`additionalContext` は 10,000 字を超えるとファイルに回され、読まれないため）。
-- 設定の形が正しくないとき（`rules` が並びでない・`text` が空や 4,000 字超え・知らない項目がある、など）は、どの規則の文も入れず、errors.log に理由を 1 行残す。`claude-kitty doctor` の「設定: agent_context」が「設定が正しくない」と NG。状態の記録は今までどおり行う。`"agent_context": null` は書いていないのと同じ。
+- 入れる文の合計（つなぎの空行を含む）が 9,000 字を超えるときは、超える規則の分を入れず（後ろの規則は続けて見る）、claude-state の errors.log に 1 行残す（直前に書いた agent_context の行と同じ文なら書き足さない。`additionalContext` は 10,000 字を超えるとファイルに回され、読まれないため）。
+- 設定の形が正しくないとき（`rules` が並びでない・`text` が空や 4,000 字超え・知らない項目がある、など）は、どの規則の文も入れず、errors.log に理由を 1 行残す（同じ文が続くときは書き足さない。設定ファイル全体が JSON として読めないときは errors.log に書かない）。`claude-kitty doctor` の「設定: agent_context」が「設定が正しくない」と NG。全部の規則が当たったときの合計が 9,000 字を超えうるなら、doctor の「agent_context の字数」が WARN。状態の記録は今までどおり行う。`"agent_context": null` は書いていないのと同じ。
 - 入れたかどうかは記録しない。読み直すのは hook のたび（変えたらすぐ効く）。
 
 ## 設定ファイルの外のもの

@@ -231,7 +231,7 @@ Claude Code の hook から呼び、セッションの状態をペインの背�
 
 使い方:
 
-- `claude-state hook EVENT`: hook 用。stdin の JSON（`session_id` など）を読む。何が起きても exit 0 で、stdout には何も出さない（UserPromptSubmit では stdout が会話に入る。PermissionRequest では何も出さない = 許可の判断をしない）。kitten の呼び出しは 2 秒で打ち切る。エラーは `$XDG_RUNTIME_DIR/claude-state/errors.log` にだけ残す。同じセッションの hook と watcher は `.<session_id>.lock` で 1 つずつ書く。
+- `claude-state hook EVENT`: hook 用。stdin の JSON（`session_id` など）を読む。何が起きても exit 0。stdout には、SubagentStart で設定 `agent_context` の文があるときだけ JSON を 1 つ出し（[docs/agent-context.md](docs/agent-context.md)）、ほかは何も出さない（UserPromptSubmit では stdout が会話に入る。PermissionRequest では何も出さない = 許可の判断をしない）。kitten の呼び出しは 2 秒で打ち切る。エラーは `$XDG_RUNTIME_DIR/claude-state/errors.log` にだけ残す。同じセッションの hook と watcher は `.<session_id>.lock` で 1 つずつ書く。
 - 「見ている」は、kitty の OS 窓が前面で、そのタブが表示中で、そのペインが入力先のとき（`kitten @ ls` の OS 窓・タブ・ペインの `is_focused` / `is_active`）。別のアプリや別のデスクトップを見ているときの Stop は done。
 - done → idle は常駐の `claude-state watch`（lib/statewatch.py。systemd のユーザーサービス `contrib/systemd/claude-state-watch.service`）が行う。1 秒ごとに全部の kitty（`$XDG_RUNTIME_DIR/kitty-*` の、kitty がまだ動いているもの。設定 `state.watch_sockets` か `--to` で決めることもできる）の ls を読み、前面の OS 窓（`is_focused`）の表示中のタブ（`is_active`）の入力先のペイン（`is_focused`）が done で、そこへのフォーカスが `state.done_dwell_seconds`（既定 2 秒）続いたら idle にして背景を戻す。数え始めは、そのペインにフォーカスが来た時と done になった時の遅い方。途中で別のペインへ動いたり、kitty が前面でなくなったり、ls に失敗したりしたら数え直す。
   - watch が要る理由: kitty の watcher（`kitty/claude_state_watcher.py`、kitty.conf の `watcher`）は、kitty がペインを作るときに写し取られるので、動いている kitty で `load-config` しても前からあるペインには付かない。`on_tab_bar_dirty` の経路でも効くはずだったが、実物では前面の done のペインに 3.5 秒フォーカスしても消えなかった。kitty を再起動すると全セッションが落ちるので、kitty の外で同じ規則を行う。watcher は残す（新しいペインと再起動後の kitty では、こちらも効く）。
