@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+### 修正
+
+- タブバーの使用量: `CLAUDE_SECURESTORAGE_CONFIG_DIR` でログインを替えたとき、値を前のアカウントの欄に書いていた。その置き場の `.claude.json` に accountUuid があれば先に読む（無ければ今までどおり）。lib が変わるので kitty の起動し直しが要る。
+
 ## [0.9.18] - 2026-12-17
 
 ### 追加

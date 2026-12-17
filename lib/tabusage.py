@@ -83,15 +83,31 @@ def _valid_uuid(u):
     return isinstance(u, str) and 0 < len(u) <= 64 and all(c in "0123456789abcdefABCDEF-" for c in u)
 
 
-def account_uuid(env):
-    """いまログインしているアカウントの accountUuid（小文字）。分からなければ None（例外は投げない）。"""
+def _uuid_in(path):
+    """path（.claude.json）の oauthAccount.accountUuid（小文字）。分からなければ None（例外は投げない）。"""
     try:
-        data = json.loads(claude_json_path(env).read_text())
+        data = json.loads(Path(path).read_text())
     except (OSError, ValueError):
         return None
     oa = data.get("oauthAccount") if isinstance(data, dict) else None
     u = oa.get("accountUuid") if isinstance(oa, dict) else None
     return u.lower() if _valid_uuid(u) else None
+
+
+def account_uuid(env):
+    """いまログインしているアカウントの accountUuid（小文字）。分からなければ None（例外は投げない）。
+
+    CLAUDE_SECURESTORAGE_CONFIG_DIR（公式の文書に無い変数。ログインの置き場だけを CLAUDE_CONFIG_DIR から分ける）が
+    あり、そこの .claude.json に正しい accountUuid があれば、それを先に読む。ログインをこの変数で切り替えると、
+    CLAUDE_CONFIG_DIR 側の .claude.json の oauthAccount は前のアカウントのまま残る（2026-12-17 に claude 2.1.351 で
+    1 往復させて確かめた）ので、そちらを読むと値を別のアカウントの欄に書いてしまう。無ければ今までどおり。
+    """
+    sec = env.get("CLAUDE_SECURESTORAGE_CONFIG_DIR")
+    if sec:
+        u = _uuid_in(Path(sec) / ".claude.json")
+        if u:
+            return u
+    return _uuid_in(claude_json_path(env))
 
 
 def empty_doc(now):

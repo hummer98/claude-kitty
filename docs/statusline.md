@@ -130,7 +130,7 @@ claude-waits add usage-5h-back --role main --repeat --expires never --every 2m \
 
 claude-statusline が動くたびに、いまログインしているアカウントの値を `$XDG_STATE_HOME/claude-kitty/usage-accounts.json`（設定 `statusline.usage_accounts_file`）に、アカウントごとに分けて残します。usage.json と `claude-statusline usage` は今までどおりです。
 
-- アカウントは `<CLAUDE_CONFIG_DIR か HOME>/.claude.json` の `oauthAccount.accountUuid` で見分けます。動いているセッションは、ほかのセッションで `/login` すると新しいアカウントで動くので、どのセッションの値も、いまログインしている側の値とみます（ステータス行の入力の JSON には、アカウントの情報がありません）。分からないとき（ファイルが読めない・API キーで使っている）は、この記録を書きません。
+- アカウントは `<CLAUDE_CONFIG_DIR か HOME>/.claude.json` の `oauthAccount.accountUuid` で見分けます。ただし `CLAUDE_SECURESTORAGE_CONFIG_DIR`（公式の文書に無い変数。ログインの置き場だけを分ける）があり、そこの `.claude.json` に正しい accountUuid があれば、そちらを先に読みます（この変数でログインを替えても、`CLAUDE_CONFIG_DIR` 側の `oauthAccount` は前のアカウントのまま残るため。claude 2.1.351 で確かめた）。動いているセッションは、ほかのセッションで `/login` すると新しいアカウントで動くので、どのセッションの値も、いまログインしている側の値とみます（ステータス行の入力の JSON には、アカウントの情報がありません）。分からないとき（ファイルが読めない・API キーで使っている）は、この記録を書きません。
 - 切り替えたあと、まだ応答していない止まったセッションは、前のアカウントの値を送り続けます。次の 3 つで、前のアカウントの値が新しい側に入らないようにします。
   - 入ってきた窓が、ほかのアカウントの記録にある、まだ戻っていない窓と同じ（戻る時刻の差が 1 時間未満）で、% も同じなら採りません（窓だけでは見分けられません。A の 5 時間の窓を使い切って 30 分後に B に移ると、窓が重なります）。
   - そのセッションが最後に API の応答を受けた時刻（会話の記録 `transcript_path` の末尾にある、最後の応答の行の `timestamp`）が、切り替えに気づいた時刻より前なら、その値は採りません（= 切り替えのあと、まだ応答していない。記録を初めて作ったときも、作った時刻より前のものは採りません）。ファイルの更新時刻は、入力・hook・compact などで応答なしでも進むので使いません。

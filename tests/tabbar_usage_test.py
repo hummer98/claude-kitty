@@ -184,6 +184,31 @@ class Record(Env):
         self.write(limits(20, NOW + LEFT), env=env)
         self.assertEqual(self.read()["current"], UB)
 
+    def test_securestorage_dir_is_read_first(self):
+        proj, sec = self.d / "proj", self.d / "sec"
+        self.login(UA, where=proj)  # プロジェクト側には前のアカウントが残っている
+        self.login(UB, where=sec)
+        env = dict(self.env, CLAUDE_CONFIG_DIR=str(proj), CLAUDE_SECURESTORAGE_CONFIG_DIR=str(sec))
+        self.assertEqual(TU.account_uuid(env), UB)
+        self.write(limits(20, NOW + LEFT), env=env)
+        self.assertEqual(self.read()["current"], UB)
+
+    def test_securestorage_dir_without_uuid_falls_back(self):
+        proj, sec = self.d / "proj", self.d / "sec"
+        self.login(UA, where=proj)
+        for name, content in {"no dir": None, "no file": "", "no uuid": json.dumps({"numStartups": 1}),
+                              "bad uuid": json.dumps({"oauthAccount": {"accountUuid": "../../x"}})}.items():
+            with self.subTest(name=name):
+                if content is not None:
+                    sec.mkdir(exist_ok=True)
+                    f = sec / ".claude.json"
+                    if content:
+                        f.write_text(content)
+                    else:
+                        f.unlink(missing_ok=True)
+                env = dict(self.env, CLAUDE_CONFIG_DIR=str(proj), CLAUDE_SECURESTORAGE_CONFIG_DIR=str(sec))
+                self.assertEqual(TU.account_uuid(env), UA)
+
     def test_uuid_is_lowercased(self):
         self.login(UA.upper())
         self.assertEqual(TU.account_uuid(self.env), UA)
