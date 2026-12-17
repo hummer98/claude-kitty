@@ -3,7 +3,8 @@
 name = "claude-worksheet"
 main = "src/index.mjs"
 compatibility_date = "2025-06-01"
-workers_dev = false
+workers_dev = false   # カスタムドメインだけで配る（*.workers.dev と版ごとの preview の URL を出さない）
+preview_urls = false
 
 [[d1_databases]]
 binding = "DB"

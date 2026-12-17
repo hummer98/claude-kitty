@@ -110,6 +110,28 @@ async function servePage(env, token, rest, request) {
   return text(200, request.method === "HEAD" ? null : row.html, "text/html; charset=utf-8", PAGE_HEADERS);
 }
 
+// 本文を max バイトまで読む。超えたら読むのをやめて null（Content-Length の無い chunked の POST でも、上限の先を読まない）
+async function readCapped(request, max) {
+  if (!request.body) return "";
+  const reader = request.body.getReader();
+  const chunks = [];
+  let n = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    n += value.byteLength;
+    if (n > max) {
+      await reader.cancel().catch(() => {});
+      return null;
+    }
+    chunks.push(value);
+  }
+  const all = new Uint8Array(n);
+  let o = 0;
+  for (const c of chunks) { all.set(c, o); o += c.byteLength; }
+  return new TextDecoder().decode(all);
+}
+
 async function acceptReply(env, token, request, url) {
   // ほかのサイトの頁から送らせない: Origin が同じで、JSON の Content-Type のものだけ（ほかの origin からは preflight が要り、
   // この口は CORS を返さない）
@@ -121,8 +143,8 @@ async function acceptReply(env, token, request, url) {
   const limit = link.max_bytes;
   const declared = Number(request.headers.get("Content-Length") || "0");
   if (declared > limit + BODY_SLACK) return json(413, { ok: false, error: `大きすぎる（${limit} バイトまで）` });
-  const raw = await request.text();
-  if (bytes(raw) > limit + BODY_SLACK) return json(413, { ok: false, error: `大きすぎる（${limit} バイトまで）` });
+  const raw = await readCapped(request, limit + BODY_SLACK);
+  if (raw === null) return json(413, { ok: false, error: `大きすぎる（${limit} バイトまで）` });
   let msg;
   try { msg = JSON.parse(raw); } catch (e) { return json(400, { ok: false, error: "JSON として読めない" }); }
   if (!msg || typeof msg !== "object" || Array.isArray(msg) || !("value" in msg)) return json(400, { ok: false, error: "value が無い" });

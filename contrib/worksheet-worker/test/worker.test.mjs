@@ -225,6 +225,25 @@ test("B5b: put で渡した大きさを超える返答は 413、件数の上限�
   assert.equal((await reply(t, "あ".repeat(17))).status, 413); // 数えるのは UTF-8 のバイト（51 + 引用符 2）
   // 本文そのものが上限＋枠の分より大きければ、読まずに 413
   assert.equal((await reply(t, null, { raw: "x".repeat(50 + 8192 + 1) })).status, 413);
+  // Content-Length の無い（chunked の）本文でも、上限を超えたら読むのをやめて 413
+  let pulled = 0;
+  const endless = new ReadableStream({
+    pull(c) { pulled += 1; if (pulled > 10000) { c.close(); return; } c.enqueue(new TextEncoder().encode("x".repeat(1024))); },
+  });
+  // workerd（miniflare）では、送り手が書いている途中で Worker が読むのをやめると、送り手の側は 413 を受け取る前に
+  // 接続を切られることがある（ECONNRESET・EPIPE）。それも「上限の先を読まなかった」の結果として受ける
+  try {
+    const r = await h.fetch(`${BASE}/w/${t}/reply`, {
+      method: "POST", duplex: "half", body: endless,
+      headers: { "Content-Type": "application/json", Origin: BASE },
+    });
+    assert.equal(r.status, 413);
+    await r.text();
+  } catch (e) {
+    if (h.runtime === "node" || !/ECONNRESET|EPIPE|other side closed/.test(String(e && e.cause))) throw e;
+  }
+  assert.ok(pulled < 10000, `読んだ塊 ${pulled}`);
+  if (h.runtime === "node") assert.ok(pulled < 100, `読んだ塊 ${pulled}`); // 上限（約 8 KB）の先を読まない
   assert.equal((await h.sql("SELECT COUNT(*) AS n FROM replies WHERE ws_id = ?1", w.id))[0].n, 0);
   assert.equal((await reply(t, "x".repeat(48))).status, 200); // ちょうど 50 バイト
   assert.equal((await reply(t, 2)).status, 200);

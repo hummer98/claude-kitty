@@ -147,8 +147,12 @@ def log(env, text):
 # ---- ワークシート ------------------------------------------------------------------
 
 def new_id():
-    """128 ビットの乱数（URL に使える 22 字）。"""
-    return secrets.token_urlsafe(16)
+    """128 ビットの乱数（URL に使える 22 字）。- で始まるものは引き直す（`claude-worksheet revoke <ID>` で
+    オプションと読まれないように。64 回に 1 回、試験が揺れていた）。"""
+    while True:
+        wid = secrets.token_urlsafe(16)
+        if not wid.startswith("-"):
+            return wid
 
 
 def parse_expires(text):
@@ -461,8 +465,9 @@ def last_port(env):
 
 
 def _pull_tick(env, pull, state):
-    """外に置いた生きているワークシートがあれば、返答を 1 回取りに行く（失敗しても常駐は止めない。同じ失敗はログに 1 回）。"""
-    if not any(is_remote(m) for m in live(env)):
+    """外に置いたワークシートが手元に残っていれば（期限が過ぎて、まだ片付けていないものも）、返答を 1 回取りに行く
+    （失敗しても常駐は止めない。同じ失敗はログに 1 回）。期限の直前に来た返答を、片付ける前に取るため、sweep の前に呼ぶ。"""
+    if not any(is_remote(m) for m in all_metas(env)):
         return
     try:
         res = pull(env)
@@ -508,10 +513,14 @@ def run_serve(env, check_seconds=CHECK_SECONDS, stop=None, lock_timeout=LOCK_WAI
                 if time.monotonic() >= end:
                     return 0
                 time.sleep(0.05)
-        gone = sweep(env)
+        pull_state = {}
+        t0 = time.time()
+        if any(is_remote(m) and not alive(m, t0) for m in all_metas(env)):
+            _pull_tick(env, pull, pull_state)  # 期限の過ぎた外のものは、片付ける前に 1 回取りに行く
+        gone = sweep(env, t0)  # 取りに行く前に期限の過ぎていたものだけ（取ったあとに過ぎたものは次の回）
         if gone:
             _log_expired(env, gone)
-        if not live(env):
+        if not live(env, t0):  # 取ったあとに期限の来たものが残っていれば、次の回に取ってから片付ける
             return 0
         srv = make_server(env, last_port(env))
         port = srv.server_address[1]
@@ -522,17 +531,17 @@ def run_serve(env, check_seconds=CHECK_SECONDS, stop=None, lock_timeout=LOCK_WAI
         log(env, f"start pid={pid} port={port}")
         t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.2}, daemon=True)
         t.start()
-        pull_state = {}
         try:
             _pull_tick(env, pull, pull_state)  # 起き直したら、まず続きから取る
             while not stop.wait(check_seconds):
-                gone = sweep(env)
+                t0 = time.time()
+                _pull_tick(env, pull, pull_state)  # 片付ける前に取る（期限の直前に来た返答を落とさない）
+                gone = sweep(env, t0)  # 取りに行く前に期限の過ぎていたものだけ（取ったあとに過ぎたものは次の回）
                 if gone:
                     _log_expired(env, gone)
                     refresh_remote_until(env)
-                _pull_tick(env, pull, pull_state)
                 with state_lock(env):
-                    if not live(env):
+                    if not live(env, t0):  # 取ったあとに期限の来たものは、次の回に取ってから片付ける
                         # 残りなしと決めたら、ロックの中で serve.json を消す（このあと置いた show は、新しい常駐を起こす）
                         with contextlib.suppress(FileNotFoundError):
                             if (read_serve(env) or {}).get("pid") == pid:

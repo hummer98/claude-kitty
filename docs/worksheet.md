@@ -95,7 +95,7 @@ claude-worksheet serve                                            常駐（ふ�
 
 ### 外に置く・リンクの形（put --link）
 
-- 置き場は Worker（`contrib/worksheet-worker/`）。ホスト・トークンは設定ファイルで、リポジトリには書かない。公開は `claude-worksheet deploy --host <ホスト>`（D1 を作る → スキーマを入れる → 秘密のトークンを作って手元に 600 で置く → カスタムドメインと cron つきで公開 → 同じトークンを Worker の secret に入れる → 手元の `worker.json` に URL。手順の細部は [contrib/worksheet-worker/README.md](../contrib/worksheet-worker/README.md)）。
+- 置き場は Worker（`contrib/worksheet-worker/`）。ホスト・トークンは設定ファイルで、リポジトリには書かない。公開は `claude-worksheet deploy --host <ホスト>`（既存のものとぶつからないかを読むだけで調べる → D1 を作る → スキーマを入れる → 秘密のトークンを作って手元に 600 で置く → カスタムドメインと cron つきで公開 → 同じトークンを Worker の secret に入れる → 手元の `worker.json` に URL。手順の細部は [contrib/worksheet-worker/README.md](../contrib/worksheet-worker/README.md)）。
 
 | 口 | だれが | 通し方 |
 |---|---|---|
@@ -106,7 +106,8 @@ claude-worksheet serve                                            常駐（ふ�
 - 保存は D1（書いた直後に読めるため。KV は一覧に出るまで遅れることがある）。期限切れは、読むときに断り、1 時間ごとの cron で消す。
 - 配る頁に付けるヘッダ: `Content-Security-Policy`（`connect-src 'self'`・`form-action 'self'`・`frame-ancestors 'none'`。script・style・img・font は https を許す）、`Referrer-Policy: no-referrer`、`X-Robots-Tag: noindex`、`Cache-Control: no-store`。
 - 置ける頁は 1 ファイルの HTML、1 MiB まで（画像は data: で埋めるか、https の外の場所を指す）。
-- **置く前の点検**: HTML の中に、秘密の値らしい文字列（`sk-`・`ghp_`・`Bearer ` に続く長い英数字、`-----BEGIN … PRIVATE KEY-----`）、手元のパス（`/home/`・`/var/home/`・`/Users/`）、メールアドレスがあれば、置かずに終了コード 2 で、行番号と種類を出す。確認して置くなら `--checked` を付ける。
+- **1 つの置き場（と秘密のトークン）を使うのは 1 台だけ。** 2 台で使うと、片方が取った返答を置き場が消すので、もう片方には届かず、返答が消える。
+- **置く前の点検**: HTML の中に、秘密の値らしい文字列（`sk-`・`ghp_`・`github_pat_`・`xoxb-` などの `xox?-`・`AKIA`・`glpat-`・`Bearer ` に続く長い英数字、`-----BEGIN … PRIVATE KEY-----`）、手元のパス（`/home/`・`/var/home/`・`/Users/`）、メールアドレスがあれば、置かずに終了コード 2 で、行番号と種類を出す。確認して置くなら `--checked` を付ける。
 - D1 に置くのは URL の token の SHA-256 だけ。`after` は手元が受け取った印で、置き場はそれ以前の返答を消す。
 - 常駐は、外に置いたワークシートが生きている間、30 秒ごとに `GET /api/replies?via=<流れ>&after=<前回の続き>` で返答を取り、受信箱に入れる。続きの位置は状態に残す（常駐が落ちても、次に起きたとき続きから取る。同じ返答を 2 回入れない）。常駐が動いていなければ、`claude-worksheet` のどのコマンドも起こし直す。relay の hook も、外に置いた生きているワークシートがあって常駐がいなければ、起こし直す（relay の hook の変更なので、docs/relay.md にも書く）。
 - 秘密のトークンは `~/.config/claude-kitty/worksheet/`（700・600）。値はファイル・出力・ログに書かない。手元の設定は `worker.json`（`{"url": "https://<ホスト>"}`）と `token`（1 行）。`token` が 600 でなければ使わない。
@@ -118,7 +119,7 @@ claude-worksheet serve                                            常駐（ふ�
 - Cloudflare Access を、置き場の `/l/*` に付ける。ログインは、メールに届く 1 回かぎりのコード。持続は 1 か月（同じブラウザなら、その間に置かれた別のワークシートもログインなしで開ける）。リンクの形の `/w/*` と、機械の口 `/api/*` は Access の外。
 - `GET /l/<ID>/`・`POST /l/<ID>/reply`: Worker が `Cf-Access-Jwt-Assertion` を検証する（署名 RS256・`iss`・`aud`・`exp`・`nbf`。鍵は Access の certs の口から取り、`kid` で選ぶ）。通らなければ 403。メールアドレスは、検証した JWT の `email` だけを使う。
 - `--to EMAIL…` を付けると、そのアドレスだけが開ける（ほかは Access を通っても 403）。付けなければ、Access が通した人は開ける。
-- 本人のアドレスは設定（`worksheet.owner_emails`）に書く。一致した返答だけ、`sender` が `確認済み・本人: …` になる。
+- 本人のアドレスは設定（`worksheet.owner_emails`）に書く。一致した返答だけ、`sender` が `確認済み・本人: …` になる。**本人かどうかは、置き場の流れ（owner）の言い分だけで決めず、手元で `worksheet.owner_emails` と照らして決める**（段 2 の手元は、owner・login の流れの返答を受け取らずに飛ばし、ログに残す。段 3 でこの照らし合わせを入れてから受け取る）。
 - 段 3 が入ったら、`put` の初期値はログインの形。段 3 までは `--link` が必須（無ければ終了コード 2 で断る。初期値があとから変わらないように）。
 
 ## 受入条件

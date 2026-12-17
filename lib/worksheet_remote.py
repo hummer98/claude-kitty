@@ -47,6 +47,10 @@ PRECHECK = (
     ("秘密の値らしい文字列（sk-）", re.compile(r"(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{20,}")),
     ("秘密の値らしい文字列（ghp_）", re.compile(r"(?<![A-Za-z0-9])ghp_[A-Za-z0-9]{20,}")),
     ("秘密の値らしい文字列（Bearer）", re.compile(r"Bearer\s+[A-Za-z0-9._~+/=-]{20,}")),
+    ("秘密の値らしい文字列（github_pat_）", re.compile(r"(?<![A-Za-z0-9])github_pat_[A-Za-z0-9_]{20,}")),
+    ("秘密の値らしい文字列（xox?-）", re.compile(r"(?<![A-Za-z0-9])xox[bpas]-[A-Za-z0-9-]{10,}")),
+    ("秘密の値らしい文字列（AKIA）", re.compile(r"(?<![A-Za-z0-9])AKIA[0-9A-Z]{16}(?![A-Za-z0-9])")),
+    ("秘密の値らしい文字列（glpat-）", re.compile(r"(?<![A-Za-z0-9])glpat-[A-Za-z0-9_-]{20,}")),
     ("秘密鍵", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
     ("手元のパス", re.compile(r"/(?:var/home|home|Users)/")),
     ("メールアドレス", re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}")),
@@ -283,8 +287,16 @@ def put(env, file, link=False, to=None, title=None, expires=W.DEFAULT_EXPIRES, m
     try:
         client.put(payload)
     except RemoteError as e:
-        with W.state_lock(env):  # 置けなかったものは手元にも残さない（置き場には無いので DELETE は要らない）
+        with W.state_lock(env):  # 置けなかったものは手元にも残さない
             W._remove(env, meta["id"])
+        # 時間切れなどで、置き場には置けていたかもしれない。消すのを 1 回だけ試す（それ以上は追わず、ログに残す）
+        try:
+            r = client.delete(meta["id"])
+            gone = (r or {}).get("deleted") if isinstance(r, dict) else None
+            W.log(env, f"put failed {meta['id']}: 置き場から消した" if gone is not False else
+                  f"put failed {meta['id']}: 置き場に無かった（あとから置かれたなら、期限 {meta['expires_at']} で消える）")
+        except Exception as e2:  # noqa: BLE001
+            W.log(env, f"put failed {meta['id']}: 置き場から消せない（{type(e2).__name__}）。期限 {meta['expires_at']} で消える")
         return f"claude-worksheet: {e}", 1
     write_remote_until(env, meta["expires"])
     W.log(env, f"put {meta['id']} links={len(links)} expires={meta['expires_at']}")  # URL（token）はログに書かない
@@ -388,19 +400,21 @@ def already_received(env, stream, seq):
     return False
 
 
-def sender_of(stream, item):
-    """(通し方, 送り主, 本人か)。形が違えば None。"""
+def sender_of(stream, item, meta, env):
+    """(通し方, 送り主, 本人か) か、飛ばす理由（str）。
+    置き場の言い分をそのまま信じない: リンクの名前は、手元の meta の links の to にあるもの（名前なしの URL を置いたときだけ
+    名前なし）。"""
     if stream == "link":
         name = item.get("name")
-        if name is None:
-            return "link", LINK_SENDER, False
-        if isinstance(name, str) and TO_RE.match(name):
-            return "link", f"未確認（リンク: {name}）", False
-        return None
-    email = item.get("email")
-    if not isinstance(email, str) or not re.match(r"^[^\s@<>\"]{1,64}@[^\s@<>\"]{1,190}\Z", email):
-        return None
-    return ("login", f"確認済み・本人: {email}", True) if stream == "owner" else ("login", f"確認済み: {email}", False)
+        tos = {l.get("to") for l in (meta.get("links") or []) if isinstance(l, dict)}
+        if name is not None and not (isinstance(name, str) and TO_RE.match(name)):
+            return "送り主の形が違う"
+        if name not in tos:
+            return "置いたときに無いリンクの名前"
+        return ("link", LINK_SENDER, False) if name is None else ("link", f"未確認（リンク: {name}）", False)
+    # 段 3（ログインの流れ）が入るまで、owner・login の流れは受け取らない。置き場の言い分だけで「確認済み・本人」に
+    # しないため（段 3 では、本人かどうかを手元の worksheet.owner_emails と照らして決める。docs/worksheet.md の段 3）
+    return "段 3 まで、ログインの流れ（owner・login）は受け取らない"
 
 
 def _value_body(value):
@@ -420,11 +434,13 @@ def _deliver(env, stream, item, now):
     """1 件を受信箱へ。("ok"|"skip"|"rate"|"halt", 説明)。"""
     wid = item.get("worksheet")
     meta = W.load_meta(env, wid) if isinstance(wid, str) and W.ID_RE.match(wid) else None
-    if not W.alive(meta, now) or not W.is_remote(meta):
-        return "skip", "期限切れか、止めた"
-    who = sender_of(stream, item)
-    if who is None:
-        return "skip", "送り主の形が違う"
+    # 期限の過ぎたものも、手元に残っている（片付ける前の）間は入れる。置き場は期限のあとの返答を断るので、
+    # ここに来るのは期限の前に送られたもの（期限の直前の返答を、片付ける前の 1 回で取る）
+    if not W.is_remote(meta):
+        return "skip", "止めたか、片付けた"
+    who = sender_of(stream, item, meta, env)
+    if isinstance(who, str):
+        return "skip", who
     body = _value_body(item.get("value"))
     if body is None:
         return "skip", "本文が厳密な JSON でない"
@@ -462,7 +478,8 @@ def pull_once(env, client=None, now=None, page=PAGE):
     """外の返答を 1 回取りに行く。{"inserted", "skipped", "blocked": [流れ], "error"}。
     取る流れは、外に置いた生きているワークシートの streams（段 2 は link）。"""
     now = time.time() if now is None else now
-    wanted = {s for m in W.live(env, now) if W.is_remote(m) for s in (m.get("streams") or ["link"]) if s in STREAMS}
+    # 片付ける前の期限切れのものも含める（期限の直前に来た返答を、片付ける前の 1 回で取る）
+    wanted = {s for m in W.all_metas(env) if W.is_remote(m) for s in (m.get("streams") or ["link"]) if s in STREAMS}
     res = {"inserted": 0, "skipped": 0, "blocked": [], "error": None}
     if not wanted:
         return res

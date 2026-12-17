@@ -47,13 +47,14 @@ claude-worksheet deploy --host ws.example.com
 
 前提:
 
-- `npx`（node）。wrangler は `npx --yes wrangler@4` で取る（`$CLAUDE_WORKSHEET_WRANGLER` で別のコマンドにできる）。
-- Cloudflare の認証: 環境変数 `CLOUDFLARE_API_TOKEN`・`CLOUDFLARE_ACCOUNT_ID`。環境に無ければ `~/.config/claude-kitty/worksheet/cloudflare.env`（`KEY=VALUE` の行。600）から読む。値は出さない。トークンに要る権限: Workers Scripts の編集、D1 の編集、ゾーンの Workers Routes の編集（カスタムドメイン）。
+- `npx`（node）。wrangler は確認した版に固めて `npx --yes wrangler@4.170.0` で取る（`$CLAUDE_WORKSHEET_WRANGLER` で別のコマンドにできる）。
+- Cloudflare の認証: 環境変数 `CLOUDFLARE_API_TOKEN`・`CLOUDFLARE_ACCOUNT_ID`。環境に無ければ `~/.config/claude-kitty/worksheet/cloudflare.env`（`KEY=VALUE` の行。600）から読む。値は出さない。トークンに要る権限: Workers Scripts の編集、D1 の編集、ゾーンの Workers Routes の編集（カスタムドメイン）。0 の調べのために、ゾーンと DNS の記録の読み取りも要る。
 - ホスト名のゾーンが、そのアカウントの Cloudflare にあること（カスタムドメインは、そのゾーンに DNS の記録と証明書を作る）。
 
 `deploy` がすること:
 
-1. D1 を作る（`wrangler d1 list --json` に名前が無ければ `wrangler d1 create <名前>`。名前は `--name`、既定 `claude-worksheet`）
+0. ぶつかりを調べる（Cloudflare の API の読むだけの呼び出し）。そのホスト名の DNS の記録・Workers のカスタムドメイン、同じ名前の Worker・D1 のどれかがあって、この `deploy` が前に作ったもの（`deploy/owned.json` の印。作ったアカウント・Worker の名前・ホスト名・D1 の uuid。同じアカウントのときだけ効く）でなければ、何も書かずに終了コード 2 で、何がぶつかったかを出す。調べが失敗した（権限が無い・届かない）ときも進まない。wrangler は端末でないと、既存の DNS の記録やカスタムドメインを確認なしに上書きするため。上書きを通す `--force` は無い（要らないなら、人がダッシュボードで消してから打ち直す。`--name`・`--host` を変えてもよい）。`--dry-run` も、認証があればこの調べの結果まで出す。印を失ったら、自分が作ったものでも断る（ダッシュボードで消してから打ち直す）。ワイルドカードの DNS の記録・ルートは調べない
+1. D1 を作る（前に作ったものがあれば使う。無ければ `wrangler d1 create <名前>`、uuid は API で読む。名前は `--name`、既定 `claude-worksheet`）
 2. リポジトリの外（`$XDG_STATE_HOME/claude-kitty/worksheet/deploy/`）に `wrangler.toml` と Worker の写しを作る（ホスト名・D1 の uuid はここにだけ書く）
 3. スキーマを入れる（`wrangler d1 execute <名前> --remote --file schema.sql`）
 4. 秘密のトークンを、無ければ作って `~/.config/claude-kitty/worksheet/token`（600）に置く
@@ -62,6 +63,12 @@ claude-worksheet deploy --host ws.example.com
 7. `~/.config/claude-kitty/worksheet/worker.json` に `{"url": "https://<ホスト>"}` を書く
 
 secret を公開のあとに入れるのは、まだ無い Worker に secret を入れると wrangler が下書きの Worker を作ろうとするため。入るまでの間、Worker は `/api` を全部 404 にする。
+
+`wrangler.toml` は `workers_dev = false`・`preview_urls = false`（`*.workers.dev` と版ごとの preview の URL を出さず、カスタムドメインだけで配る）。
+
+**1 つの置き場（と秘密のトークン）を使うのは 1 台だけ。** 取りに行くと、置き場はそれより前の返答を消す。同じ置き場とトークンを 2 台で使うと、片方が取った返答をもう片方は受け取れず、返答が消える。
+
+**無料枠と Rate Limiting**: 頁と返答の口（`/w/*`・`/worksheet.js`）は認証なしで、知らない人が叩いても Workers の要求数（と D1 の読み書き）の無料枠を使う（知らない token は D1 を 1 回引いて 404）。気になるなら、そのゾーンに Rate Limiting のルール（例: そのホスト名の `/w/` に、IP ごとに 10 秒で 20 回まで）を足す。
 
 手元の設定（`~/.config/claude-kitty/worksheet/`。フォルダ 700・ファイル 600）:
 

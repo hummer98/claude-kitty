@@ -3,7 +3,10 @@
   claude-worksheet deploy --host ws.example.com [--name claude-worksheet] [--dry-run]
 
 手順（何度打っても同じ所に落ちる。あるものは作り直さない）:
-  1. D1 を作る（`wrangler d1 list --json` に名前が無ければ `wrangler d1 create`）
+  0. ぶつかりを調べる（Cloudflare の API の読むだけの呼び出し）: そのホスト名の DNS の記録・Workers のカスタムドメイン、
+     同じ名前の Worker・D1 のどれかがあって、この deploy が前に作ったもの（deploy/owned.json の印）でなければ、何も書かずに
+     終了コード 2。調べが失敗しても進まない。上書きを通す --force は無い（要るときは人がダッシュボードで消す）
+  1. D1 を作る（前に作ったものがあれば使う。無ければ `wrangler d1 create`、uuid は API で読む）
   2. リポジトリの外（$XDG_STATE_HOME/claude-kitty/worksheet/deploy/）に wrangler.toml と Worker の写しを作る
      （ホスト名・D1 の uuid はここにだけ書く。lib/worksheet.js を src/worksheet_js.mjs に埋める）
   3. スキーマを入れる（`wrangler d1 execute --remote --file schema.sql`。IF NOT EXISTS なので何度でも）
@@ -16,7 +19,7 @@
 
 Cloudflare の認証は環境変数 CLOUDFLARE_API_TOKEN・CLOUDFLARE_ACCOUNT_ID。環境に無ければ
 ~/.config/claude-kitty/worksheet/cloudflare.env（KEY=VALUE の行）から読む。値は出さない。
-wrangler は `npx --yes wrangler@4`（$CLAUDE_WORKSHEET_WRANGLER で別のコマンドにできる。空白で区切る）。
+wrangler は `npx --yes wrangler@4.170.0`（確認した版に固める。$CLAUDE_WORKSHEET_WRANGLER で別のコマンドにできる。空白で区切る）。
 """
 import contextlib
 import json
@@ -82,7 +85,7 @@ def wrangler_argv(env):
     if env.get("CLAUDE_WORKSHEET_WRANGLER"):
         return shlex.split(env["CLAUDE_WORKSHEET_WRANGLER"])
     npx = shutil.which("npx", path=env.get("PATH"))
-    return [npx, "--yes", "wrangler@4"] if npx else None
+    return [npx, "--yes", f"wrangler@{WRANGLER_VERSION}"] if npx else None
 
 
 def wrangler_toml(name, host, d1_id):
@@ -92,6 +95,7 @@ def wrangler_toml(name, host, d1_id):
         'main = "src/index.mjs"',
         f'compatibility_date = "{COMPAT_DATE}"',
         "workers_dev = false",
+        "preview_urls = false",
         "",
         "[[d1_databases]]",
         'binding = "DB"',
@@ -140,19 +144,118 @@ def ensure_token(env):
     return tok, True
 
 
-def find_d1(rows, name):
-    if not isinstance(rows, list):
-        return None
-    for r in rows:
-        if isinstance(r, dict) and r.get("name") == name:
-            u = r.get("uuid") or r.get("id")
-            if isinstance(u, str) and UUID_RE.match(u):
-                return u
-    return None
+WRANGLER_VERSION = "4.170.0"  # 確認した版に固める（非 TTY での振る舞いが版で変わらないように）
+CF_API = "https://api.cloudflare.com/client/v4"
 
 
-def deploy(env, host, name="claude-worksheet", dry_run=False, run=subprocess.run, out=None, err=None):
-    """公開する。終了コード（0 = 済んだ、1 = wrangler が失敗した、2 = 引数・設定の誤り）。"""
+class CheckError(Exception):
+    """読むだけの調べが失敗した（権限が無い・届かない）。文に認証の値は入れない。"""
+
+
+def cf_api(renv, timeout=20):
+    """Cloudflare の API の読むだけの呼び出し get(path, params) → 全部のページの result の並び。失敗は CheckError。"""
+    import urllib.error
+    import urllib.parse
+    import urllib.request
+    token = renv.get("CLOUDFLARE_API_TOKEN") or ""
+
+    def get(path, params=None):
+        shown = re.sub(r"^/accounts/[^/]+", "/accounts/<account>", path)  # 文にアカウント ID を出さない
+        out, page = [], 1
+        while page <= 50:
+            q = dict(params or {})
+            q.update(page=page, per_page=50)  # ゾーンの一覧は 50 まで（ほかの口もそれに合わせる）
+            req = urllib.request.Request(f"{CF_API}{path}?{urllib.parse.urlencode(q)}", method="GET")
+            req.add_header("Authorization", f"Bearer {token}")
+            req.add_header("User-Agent", "claude-worksheet")
+            try:
+                with R._OPENER.open(req, timeout=timeout) as r:
+                    j = json.loads(r.read().decode("utf-8"))
+            except urllib.error.HTTPError as e:
+                raise CheckError(f"{shown} が {e.code}（トークンの権限が足りないか、無い）") from None
+            except (urllib.error.URLError, OSError, ValueError) as e:
+                raise CheckError(f"{shown} に届かない・読めない（{type(e).__name__}）") from None
+            if not isinstance(j, dict) or not j.get("success") or not isinstance(j.get("result"), list):
+                raise CheckError(f"{shown} の返事が成功でない")
+            out += j["result"]
+            info = j.get("result_info") or {}
+            total = info.get("total_pages")
+            if not isinstance(total, int) or page >= total or not j["result"]:
+                return out
+            page += 1
+        return out
+    return get
+
+
+def owned_path(env):
+    return deploy_dir(env) / "owned.json"
+
+
+def read_owned(env):
+    """この deploy が前に作ったものの印 {"worker", "host", "d1_id"}（無ければ {}）。"""
+    return W.read_json(owned_path(env)) or {}
+
+
+def write_owned(env, **kv):
+    o = read_owned(env)
+    o.update(kv)
+    relay.mkdir_private(deploy_dir(env))
+    W.write_json(owned_path(env), o)
+
+
+def preflight(get, account, host, name, owned):
+    """公開の前に、読むだけの呼び出しで、上書き・使い回しうるものを調べる。(ぶつかりの文の並び, 使える D1 の uuid か None)。
+    ぶつかり = そのホスト名の DNS の記録・Workers のカスタムドメイン、同じ名前の Worker・D1 のうち、この deploy が
+    前に作ったもの（owned）でないもの。wrangler は端末でないと、既存の DNS の記録やカスタムドメインを確認なしに上書きするため。"""
+    acc = f"/accounts/{account}"
+    conflicts = []
+    # ゾーン（ホスト名のいちばん長い親から）
+    labels = host.split(".")
+    zone = None
+    for i in range(0, len(labels) - 1):
+        cand = ".".join(labels[i:])
+        rows = get("/zones", {"name": cand, "account.id": account})
+        hit = [z for z in rows if isinstance(z, dict) and z.get("name") == cand and isinstance(z.get("id"), str)]
+        if hit:
+            zone = hit[0]
+            break
+    if zone is None:
+        conflicts.append(f"ホスト名 {host} のゾーンが、このアカウントに無い（カスタムドメインを置けない）")
+        return conflicts, None
+    # 印は、同じアカウントで作ったものにだけ効く（アカウントを替えて打ち直したとき、同じ名前の人の Worker を自分のものとみなさない）
+    same_acc = owned.get("account") == account
+    mine_worker = same_acc and owned.get("worker") == name
+    mine_host = mine_worker and owned.get("host") == host
+    # (d) D1
+    d1 = [r for r in get(f"{acc}/d1/database", {"name": name}) if isinstance(r, dict) and r.get("name") == name]
+    d1_id = None
+    for r in d1:
+        u = r.get("uuid") or r.get("id")
+        if isinstance(u, str) and same_acc and u == owned.get("d1_id"):
+            d1_id = u
+        else:
+            conflicts.append(f"D1 {name} がもうある（uuid {u}）。この deploy が作ったものでない")
+    # (c) 同じ名前の Worker
+    scripts = [r for r in get(f"{acc}/workers/scripts") if isinstance(r, dict) and r.get("id") == name]
+    if scripts and not mine_worker:
+        conflicts.append(f"Worker {name} がもうある。この deploy が作ったものでない")
+    # (b) そのホスト名の Workers のカスタムドメイン
+    domains = [r for r in get(f"{acc}/workers/domains", {"hostname": host}) if isinstance(r, dict) and r.get("hostname") == host]
+    ours = [r for r in domains if r.get("service") == name]
+    for r in domains:
+        if not (mine_host and r.get("service") == name):
+            conflicts.append(f"ホスト名 {host} に Workers のカスタムドメインがもうある（Worker {r.get('service')}）。この deploy が作ったものでない")
+    # (a) そのホスト名の DNS の記録（前にこの deploy が置いたカスタムドメインのものだけ許す）
+    dns = [r for r in get(f"/zones/{zone['id']}/dns_records", {"name": host}) if isinstance(r, dict) and r.get("name") == host]
+    if dns and not (mine_host and ours):
+        kinds = ", ".join(sorted({str(r.get("type")) for r in dns}))
+        conflicts.append(f"ホスト名 {host} に DNS の記録がもうある（{kinds}）。この deploy が作ったものでない")
+    return conflicts, d1_id
+
+
+def deploy(env, host, name="claude-worksheet", dry_run=False, run=subprocess.run, out=None, err=None, api=None):
+    """公開する。終了コード（0 = 済んだ、1 = wrangler が失敗した、2 = 引数・設定の誤り・ぶつかり・読むだけの調べの失敗）。
+    api は Cloudflare の API の読むだけの呼び出し get(path, params)（試験で差し替える。既定 cf_api）。"""
     out = out or (lambda s: print(s, flush=True))
     err = err or (lambda s: print(s, file=sys.stderr, flush=True))
     host = (host or "").strip().lower().rstrip(".")
@@ -166,7 +269,7 @@ def deploy(env, host, name="claude-worksheet", dry_run=False, run=subprocess.run
     if not wr and not dry_run:
         err("claude-worksheet deploy: npx が無い（node を入れる）。$CLAUDE_WORKSHEET_WRANGLER で wrangler のコマンドを指せる")
         return 2
-    wr = wr or ["npx", "--yes", "wrangler@4"]
+    wr = wr or ["npx", "--yes", f"wrangler@{WRANGLER_VERSION}"]
     renv, missing = cf_env(env)
     if missing and not dry_run:
         err(f"claude-worksheet deploy: Cloudflare の認証が無い（{', '.join(missing)}）。環境か {R.conf_dir(env) / 'cloudflare.env'} に置く")
@@ -181,31 +284,58 @@ def deploy(env, host, name="claude-worksheet", dry_run=False, run=subprocess.run
         show(step, argv, "（秘密のトークンは標準入力で渡す）" if stdin is not None else "")
         if dry_run:
             return 0, ""
-        # 標準入力は渡すもの（秘密のトークン）か空（wrangler の確認は、端末でなければ既定の答えで進む）
+        # 標準入力は渡すもの（秘密のトークン）か空。ぶつかりは 0 の調べで先に断るので、wrangler の確認が既定の答えで
+        # 進んでも、人のものを上書きしない
         io = {"input": stdin} if stdin is not None else {"stdin": subprocess.DEVNULL}
         r = run(argv, stdout=subprocess.PIPE if capture else None, text=True, env=renv, cwd=str(d), **io)
         return r.returncode, (r.stdout or "") if capture else ""
 
     if dry_run:
-        out("（--dry-run: 打つコマンドを出すだけ。Cloudflare にも手元の設定にも触らない）")
+        out("（--dry-run: 打つコマンドを出すだけ。Cloudflare には読むだけの調べのほか触らず、手元の設定にも触らない）")
+    # 0. ぶつかりを調べる（読むだけ）
+    owned = read_owned(env)
+    get = api or cf_api(renv)
+    d1_id = None
+    if missing:
+        out(f"[0/7 ぶつかりを調べる] 調べない（Cloudflare の認証が無い: {', '.join(missing)}）")
     else:
+        try:
+            conflicts, d1_id = preflight(get, renv["CLOUDFLARE_ACCOUNT_ID"], host, name, owned)
+        except CheckError as e:
+            err(f"claude-worksheet deploy: 読むだけの調べが失敗したので進まない: {e}")
+            return 2
+        if conflicts:
+            err("claude-worksheet deploy: 上書き・使い回しになるものがあるので、何も書かずに止めた"
+                "（要らないなら Cloudflare のダッシュボードで消してから打ち直す。--name・--host を変えてもよい）:")
+            for c in conflicts:
+                err(f"  - {c}")
+            return 2
+        out(f"[0/7 ぶつかりを調べる] ぶつかり無し{'（D1 は前に作ったものを使う）' if d1_id else ''}")
+    if not dry_run:
         relay.mkdir_private(d)
     # 1. D1
-    rc, text = call("1/7 D1 を探す", wr + ["d1", "list", "--json"], capture=True)
-    if rc != 0:
-        err("claude-worksheet deploy: d1 list が失敗した")
-        return 1
-    d1_id = None if dry_run else find_d1(_json(text), name)
-    if not d1_id:
+    if d1_id:
+        out(f"[1/7 D1] 前に作ったものを使う: {name}")
+    else:
         rc, _ = call("1/7 D1 を作る", wr + ["d1", "create", name])
         if rc != 0:
             err("claude-worksheet deploy: d1 create が失敗した")
             return 1
-        rc, text = call("1/7 D1 を探す", wr + ["d1", "list", "--json"], capture=True)
-        d1_id = "<d1 の uuid>" if dry_run else find_d1(_json(text), name)
-        if rc != 0 or not d1_id:
-            err(f"claude-worksheet deploy: 作った D1（{name}）の uuid が読めない")
-            return 1
+        if dry_run:
+            d1_id = "<d1 の uuid>"
+        else:
+            try:
+                rows = [r for r in get(f"/accounts/{renv['CLOUDFLARE_ACCOUNT_ID']}/d1/database", {"name": name})
+                        if isinstance(r, dict) and r.get("name") == name]
+            except CheckError as e:
+                err(f"claude-worksheet deploy: 作った D1 の uuid を読めない: {e}")
+                return 1
+            ids = [r.get("uuid") for r in rows if isinstance(r.get("uuid"), str) and UUID_RE.match(r["uuid"])]
+            if len(ids) != 1:
+                err(f"claude-worksheet deploy: 作った D1（{name}）の uuid が 1 つに決まらない")
+                return 1
+            d1_id = ids[0]
+            write_owned(env, account=renv["CLOUDFLARE_ACCOUNT_ID"], d1_id=d1_id)
     # 2. 写しと wrangler.toml
     if dry_run:
         out(f"[2/7 写しを作る] {d}（wrangler.toml・src/・schema.sql）")
@@ -228,13 +358,15 @@ def deploy(env, host, name="claude-worksheet", dry_run=False, run=subprocess.run
             err(f"claude-worksheet deploy: {e}")
             return 2
         out(f"[4/7 秘密のトークン] {'作った' if made else 'ある'}: {R.conf_dir(env) / 'token'}（600）")
-    # 5. 公開（カスタムドメイン・cron）
+    # 5. 公開（カスタムドメイン・cron）。作る前に印を残す（途中で落ちても、次の deploy が自分のものと分かるように）
+    if not dry_run:
+        write_owned(env, account=renv["CLOUDFLARE_ACCOUNT_ID"], worker=name, host=host)
     rc, _ = call("5/7 Worker を公開する", wr + ["deploy"] + cfg)
     if rc != 0:
         err("claude-worksheet deploy: wrangler deploy が失敗した")
         return 1
     # 6. secret
-    rc, _ = call("6/7 秘密のトークンを Worker に入れる", wr + ["secret", "put", "API_TOKEN"] + cfg, stdin=token or "")  # 改行を付けない（secret に改行が入らないように）
+    rc, _ = call("6/7 秘密のトークンを Worker に入れる", wr + ["secret", "put", "API_TOKEN"] + cfg, stdin=token or "")  # 改行を付けない
     if rc != 0:
         err("claude-worksheet deploy: secret put が失敗した")
         return 1
@@ -246,17 +378,5 @@ def deploy(env, host, name="claude-worksheet", dry_run=False, run=subprocess.run
     relay.mkdir_private(R.conf_dir(env))
     W.write_json(R.conf_dir(env) / "worker.json", {"url": url})
     out(f"[7/7 手元の設定] {R.conf_dir(env) / 'worker.json'}")
-    out(f"済んだ。試すなら: claude-worksheet put <頁.html> --link --expires 30m（カスタムドメインの証明書が出るまで数分かかることがある）")
+    out("済んだ。試すなら: claude-worksheet put <頁.html> --link --expires 30m（カスタムドメインの証明書が出るまで数分かかることがある）")
     return 0
-
-
-def _json(text):
-    try:
-        return json.loads(text)
-    except ValueError:
-        # wrangler が JSON の前に案内の行を出すことがある。最初の [ から読む
-        i = text.find("[")
-        try:
-            return json.loads(text[i:]) if i >= 0 else None
-        except ValueError:
-            return None

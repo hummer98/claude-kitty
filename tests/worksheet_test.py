@@ -562,7 +562,9 @@ class RemoteBase(Base):
     def link_meta(self, streams=("link",), **kw):
         """外に置いたワークシートの meta（置き場には偽物の上で置いたことにする）。"""
         return W.create(self.env, PAGE.encode(), "外の案", "main", 3600,
-                        extra={"via": "link", "remote": True, "streams": list(streams), "links": [], "max_bytes": 16384}, **kw)
+                        extra={"via": "link", "remote": True, "streams": list(streams),
+                               "links": [{"to": None, "url": "https://ws.test/w/x/"}, {"to": "a", "url": "https://ws.test/w/xa/"}],
+                               "max_bytes": 16384}, **kw)
 
     def log_text(self):
         try:
@@ -639,6 +641,27 @@ class Put(RemoteBase):
         self.assertEqual(W.live(self.env), [])
         self.assertFalse((W.state_dir(self.env) / "remote.until").exists())
 
+    def test_put_failure_tries_delete_once(self):
+        # 時間切れなどで置き場に置けていたかもしれない。消すのを 1 回だけ試し、結果をログに残す
+        self.fake.put = lambda payload: (_ for _ in ()).throw(WR.RemoteError("置き場に届かない（timeout）"))
+        out, rc = self.put()
+        self.assertEqual(rc, 1, out)
+        self.assertEqual(len(self.fake.deleted), 1)
+        self.assertIn(f"put failed {self.fake.deleted[0]}: 置き場から消した", self.log_text())
+        # 置き場に無かった（deleted: false）ときは、そう残す
+        self.fake.delete = lambda wid: {"ok": True, "deleted": False}
+        out, rc = self.put()
+        self.assertEqual(rc, 1, out)
+        self.assertIn(": 置き場に無かった", self.log_text())
+        del self.fake.delete
+        # 消すのも失敗したら、それ以上は追わず、ログに残す
+        self.fake.fail = "置き場に届かない"
+        out, rc = self.put()
+        self.assertEqual(rc, 1, out)
+        self.assertEqual(len(self.fake.deleted), 1)
+        self.assertRegex(self.log_text(), r"put failed \S+: 置き場から消せない（RemoteError）")
+        self.assertEqual(W.live(self.env), [])
+
     def test_put_writes_remote_until_and_serves_nothing_locally(self):
         srv = self.start_server()
         port = srv.server_address[1]
@@ -688,6 +711,24 @@ class Precheck(RemoteBase):
         self.assertNotIn("行 1", out)
         # 語の途中の sk- や短いものは当たらない
         out, rc = self.put(page="<p>task-runner disk-usage sk-short Bearer abc</p>")
+        self.assertEqual(rc, 0, out)
+
+    def test_new_id_never_starts_with_dash(self):
+        with unittest.mock.patch.object(W.secrets, "token_urlsafe", side_effect=["-abc" + "x" * 18, "Aabc" + "x" * 18]):
+            self.assertEqual(W.new_id(), "Aabc" + "x" * 18)
+
+    def test_precheck_more_token_kinds(self):
+        pat = "github_pat_" + "11ABCDEFG0" * 4
+        slack = "xoxb-" + "1234567890-abcdef"
+        aws = "AKIA" + "IOSFODNN7EXAMPLE"
+        gl = "glpat-" + "x1Y2z3" * 4
+        page = f"<p>ok</p>\n<p>{pat}</p>\n<p>{slack}</p>\n<p>{aws}</p>\n<p>{gl}</p>\n"
+        out = self.check(page, ["行 2: 秘密の値らしい文字列（github_pat_）", "行 3: 秘密の値らしい文字列（xox?-）",
+                                "行 4: 秘密の値らしい文字列（AKIA）", "行 5: 秘密の値らしい文字列（glpat-）"])
+        for secret in (pat, slack, aws, gl):
+            self.assertNotIn(secret, out)
+        # 短いもの・語の途中は当たらない
+        out, rc = self.put(page="<p>xoxb-1 AKIA1234 glpat-short myAKIAIOSFODNN7EXAMPLE</p>")
         self.assertEqual(rc, 0, out)
 
     def test_precheck_paths(self):
@@ -814,11 +855,10 @@ class Pull(RemoteBase):
         self.assertEqual((res["inserted"], res["blocked"]), (1, ["link"]))
         o1 = self.fake.add(wid, {"ok": "本人"}, via="owner", email="me@example.com")
         res = self.pull()
-        self.assertEqual((res["inserted"], res["blocked"]), (1, ["link"]), res)  # 本人の 1 通は入り、リンクは断られたまま
-        owner = self.inbox()[-1]
-        self.assertEqual(owner["worksheet"], {"id": wid, "title": "外の案", "via": "login", "sender": "確認済み・本人: me@example.com",
-                                              "owner": True})
-        self.assertTrue(R.frame(owner).endswith("扱い: " + R.HANDLING_OWNER))
+        # 本人の流れは、リンクが断られている間も進む（段 3 までは、置き場の言い分だけで本人にしないので、受け取らずに飛ばす）
+        self.assertEqual((res["inserted"], res["skipped"], res["blocked"]), (0, 1, ["link"]), res)
+        self.assertFalse([r for r in self.inbox() if r["worksheet"].get("owner")])
+        self.assertIn(f"pull dropped {wid} 1: 段 3 まで、ログインの流れ（owner・login）は受け取らない", self.log_text())
         cur = WR.read_pull(self.env)["cursors"]
         self.assertEqual(cur["owner"], {"after": o1})
         self.assertEqual(len([r for r in self.inbox() if r["worksheet"]["via"] == "link"]), 1)
@@ -838,15 +878,50 @@ class Pull(RemoteBase):
         self.assertEqual((res["inserted"], res["skipped"]), (1, 3), res)
         self.assertEqual([json.loads(r["body"]) for r in self.inbox()], ["ok"])
         log = self.log_text()
-        self.assertIn(f"pull dropped {other} 1: 期限切れか、止めた", log)
+        self.assertIn(f"pull dropped {other} 1: 止めたか、片付けた", log)
         self.assertIn(f"pull dropped {wid} 1: 本文が厳密な JSON でない", log)
         self.assertEqual(WR.read_pull(self.env)["cursors"]["link"]["after"], 101)
+
+    def test_pull_link_name_must_match_local_links(self):
+        # 置き場から来た名前は、手元の meta の links の to と照らす（名前なしは、名前なしの URL を置いたときだけ）
+        out, _ = self.put(to=["a", "b"])
+        wid = out["id"]
+        self.fake.add(wid, "a から", name="a")
+        self.fake.add(wid, "名前なし", name=None)
+        self.fake.add(wid, "c から", name="c")
+        res = self.pull()
+        self.assertEqual((res["inserted"], res["skipped"]), (1, 2), res)
+        self.assertEqual([json.loads(r["body"]) for r in self.inbox()], ["a から"])
+        self.assertIn(f"pull dropped {wid} 2: 置いたときに無いリンクの名前", self.log_text())
+        # 名前なしの URL だけを置いたときは、名前つきを飛ばす
+        out2, _ = self.put()
+        self.fake.add(out2["id"], "名前なし")
+        self.fake.add(out2["id"], "a を名乗る", name="a")
+        res = self.pull()
+        self.assertEqual((res["inserted"], res["skipped"]), (1, 1), res)
+        self.assertEqual(json.loads(self.inbox()[-1]["body"]), "名前なし")
+
+    def test_pull_login_stream_is_not_taken_before_stage3(self):
+        # 段 3 が入るまで、login の流れも、置き場の言い分だけで「確認済み」にしない
+        meta = self.link_meta(streams=("link", "login"))
+        self.fake.add(meta["id"], "x", via="login", email="someone@example.com")
+        res = self.pull()
+        self.assertEqual((res["inserted"], res["skipped"]), (0, 1), res)
+        self.assertEqual(self.inbox(), [])
+
+    def test_pull_takes_reply_of_expired_unswept_worksheet(self):
+        # 期限の直前に来た返答: 期限が過ぎても、片付ける前なら取る
+        meta = self.link_meta()
+        self.fake.add(meta["id"], "直前")
+        later = time.time() + 7200
+        res = self.pull(now=later)
+        self.assertEqual(res["inserted"], 1, res)
 
     def test_pull_role_refusal_skips_only_that_item(self):
         # 役割を relay.receivers から外したワークシートの返答は飛ばし、ほかのワークシートの返答は止めない
         out, _ = self.put()
         other = W.create(self.env, PAGE.encode(), "別", "dev", 3600,
-                         extra={"via": "link", "remote": True, "streams": ["link"], "links": [], "max_bytes": 16384})
+                         extra={"via": "link", "remote": True, "streams": ["link"], "links": [{"to": None, "url": "https://ws.test/w/y/"}], "max_bytes": 16384})
         self.fake.add(other["id"], "dev あて")
         self.fake.add(out["id"], "main あて")
         res = self.pull()
@@ -961,6 +1036,62 @@ class RemoteServe(RemoteBase):
         t.join(5)
         self.assertFalse(t.is_alive())
         self.assertEqual(res.get("rc"), 0)
+
+    def test_serve_pulls_once_more_before_sweeping_expired(self):
+        # 期限が過ぎた外のワークシートは、片付ける前に 1 回取りに行く（起きたときと、回ごとの両方）
+        for wait_first in (False, True):
+            with self.subTest(wait_first=wait_first):
+                meta = self.link_meta()
+                seen = []
+                stop = threading.Event()
+                self.addCleanup(stop.set)
+
+                def pull(env):
+                    seen.append(W.load_meta(env, meta["id"]) is not None)
+                    return {"error": None}
+                if not wait_first:
+                    self._expire(meta["id"])
+                    rc = W.run_serve(self.env, check_seconds=0.05, stop=stop, pull=pull)
+                    self.assertEqual(rc, 0)
+                    self.assertEqual(seen, [True])  # 片付ける前に 1 回
+                else:
+                    t = threading.Thread(target=lambda: W.run_serve(self.env, check_seconds=0.05, stop=stop, pull=pull), daemon=True)
+                    t.start()
+                    end = time.time() + 5
+                    while time.time() < end and not seen:
+                        time.sleep(0.02)
+                    n = len(seen)
+                    self._expire(meta["id"])
+                    t.join(5)
+                    self.assertFalse(t.is_alive())
+                    self.assertGreater(len(seen), n)
+                    self.assertTrue(seen[-1])  # 最後の 1 回は、片付ける前
+                self.assertIsNone(W.load_meta(self.env, meta["id"]))
+
+    def test_serve_does_not_exit_when_expiry_falls_during_pull(self):
+        # 取りに行っている間に最後の外のものの期限が来ても、取らずに終わらない（次の回に取ってから片付けて終わる）
+        meta = self.link_meta()
+        seen = []
+        stop = threading.Event()
+        self.addCleanup(stop.set)
+
+        def pull(env):
+            alive_now = W.load_meta(env, meta["id"]) is not None
+            seen.append(alive_now)
+            if len(seen) == 2:
+                self._expire(meta["id"], at=time.time())  # この回の途中（取りに行ったあと）で期限が来た
+                time.sleep(0.01)
+            return {"error": None}
+        rc = W.run_serve(self.env, check_seconds=0.05, stop=stop, pull=pull)
+        self.assertEqual(rc, 0)
+        self.assertEqual(seen, [True, True, True])  # 期限の来た回の次にもう 1 回取ってから終わる
+        self.assertIsNone(W.load_meta(self.env, meta["id"]))
+
+    def _expire(self, wid, at=None):
+        with W.state_lock(self.env):
+            m = W.load_meta(self.env, wid)
+            m["expires"] = time.time() - 1 if at is None else at
+            W.write_json(W.ws_dir(self.env, wid) / "meta.json", m)
 
     def test_serve_logs_pull_errors_once(self):
         self.link_meta()
@@ -1189,6 +1320,41 @@ class WorkerEndToEnd(RemoteBase):
         self.assertNotIn("W" * 40, out)
 
 
+class FakeCF:
+    """Cloudflare の API の読むだけの呼び出しの偽物（deploy の api に渡す）。本物の API は呼ばない。"""
+    D1_UUID = "11111111-2222-3333-4444-555555555555"
+
+    def __init__(self, made):
+        self.made = made  # 偽の wrangler が d1 create で作る印
+        self.zones = [{"name": "example.com", "id": "zone1"}]
+        self.d1, self.scripts, self.domains, self.dns = [], [], [], []
+        self.calls, self.fail = [], None
+
+    def __call__(self, path, params=None):
+        params = dict(params or {})
+        self.calls.append((path, params))
+        if self.fail and self.fail in path:
+            raise WD.CheckError(f"{path} が 403（トークンの権限が足りないか、無い）")
+        if path == "/zones":
+            return [z for z in self.zones if z["name"] == params.get("name")]
+        if path.endswith("/d1/database"):
+            rows = list(self.d1) + ([{"name": "claude-worksheet", "uuid": self.D1_UUID}] if self.made.exists() else [])
+            return [r for r in rows if r["name"] == params.get("name")]
+        if path.endswith("/workers/scripts"):
+            return list(self.scripts)
+        if path.endswith("/workers/domains"):
+            return [r for r in self.domains if r["hostname"] == params.get("hostname")]
+        if path.endswith("/dns_records"):
+            return [r for r in self.dns if r["name"] == params.get("name")]
+        raise AssertionError(path)
+
+    def publish(self, host="ws.example.com", name="claude-worksheet"):
+        """wrangler deploy が作るもの（Worker・カスタムドメイン・その DNS の記録）が、置き場にできたことにする。"""
+        self.scripts = [{"id": name}]
+        self.domains = [{"hostname": host, "service": name}]
+        self.dns = [{"name": host, "type": "AAAA"}]
+
+
 class Deploy(RemoteBase):
     FAKE = """#!/usr/bin/env python3
 import json, os, sys
@@ -1198,12 +1364,8 @@ stdin = "" if sys.stdin is None or sys.stdin.isatty() else sys.stdin.read()
 with open(os.path.join(d, "calls.jsonl"), "a") as f:
     f.write(json.dumps({"argv": argv, "cwd": os.getcwd(), "stdin": stdin,
                         "cf": [os.environ.get("CLOUDFLARE_API_TOKEN"), os.environ.get("CLOUDFLARE_ACCOUNT_ID")]}) + "\\n")
-made = os.path.join(d, "made")
-if argv[:2] == ["d1", "list"]:
-    print(json.dumps([{"name": "other", "uuid": "00000000-0000-0000-0000-000000000000"}] +
-                     ([{"name": "claude-worksheet", "uuid": "11111111-2222-3333-4444-555555555555"}] if os.path.exists(made) else [])))
-elif argv[:2] == ["d1", "create"]:
-    open(made, "w").close()
+if argv[:2] == ["d1", "create"]:
+    open(os.path.join(d, "made"), "w").close()
     print("created")
 sys.exit(int(os.environ.get("FAKE_WRANGLER_FAIL_" + argv[0].replace("-", "_"), "0")))
 """
@@ -1216,17 +1378,26 @@ sys.exit(int(os.environ.get("FAKE_WRANGLER_FAIL_" + argv[0].replace("-", "_"), "
         exe.write_text(self.FAKE)
         exe.chmod(0o755)
         self.denv = dict(self.env, CLAUDE_WORKSHEET_WRANGLER=f"{sys.executable} {exe}", FAKE_WRANGLER_DIR=str(self.fw))
-        self.outs = []
+        self.cf = FakeCF(self.fw / "made")
+
+    def creds(self):
+        self.denv.update(CLOUDFLARE_API_TOKEN="cf-fake-token", CLOUDFLARE_ACCOUNT_ID="acc-fake")
 
     def run_deploy(self, *a, **kw):
         lines = []
+        kw.setdefault("api", self.cf)
         rc = WD.deploy(self.denv, *a, out=lines.append, err=lines.append, **kw)
-        self.outs.append("\n".join(lines))
         return rc, "\n".join(lines)
 
     def calls(self):
         p = self.fw / "calls.jsonl"
         return [json.loads(l) for l in p.read_text().splitlines()] if p.exists() else []
+
+    def assert_nothing_written(self):
+        self.assertEqual(self.calls(), [])
+        self.assertFalse(WD.deploy_dir(self.env).exists())
+        self.assertFalse((WR.conf_dir(self.env) / "token").exists())
+        self.assertFalse((WR.conf_dir(self.env) / "worker.json").exists())
 
     def test_deploy_steps_and_secret_handling(self):
         cfd = WR.conf_dir(self.env)
@@ -1235,12 +1406,20 @@ sys.exit(int(os.environ.get("FAKE_WRANGLER_FAIL_" + argv[0].replace("-", "_"), "
         (cfd / "cloudflare.env").chmod(0o600)
         rc, out = self.run_deploy("WS.Example.com")
         self.assertEqual(rc, 0, out)
+        self.assertIn("ぶつかり無し", out)
         calls = self.calls()
         self.assertEqual([c["argv"][:2] for c in calls],
-                         [["d1", "list"], ["d1", "create"], ["d1", "list"], ["d1", "execute"], ["deploy", "--config"], ["secret", "put"]])
+                         [["d1", "create"], ["d1", "execute"], ["deploy", "--config"], ["secret", "put"]])
         for c in calls:
             self.assertEqual(c["cf"], ["cf-fake-token", "acc-fake"])  # cloudflare.env から渡す
             self.assertEqual(c["cwd"], str(WD.deploy_dir(self.env)))
+        # 読むだけの調べ: ゾーン（長い親から）・D1・Worker・カスタムドメイン・DNS の記録
+        paths = [c[0] for c in self.cf.calls]
+        self.assertEqual(paths[:2], ["/zones", "/zones"])
+        self.assertEqual(self.cf.calls[0][1]["name"], "ws.example.com")
+        for part in ("/accounts/acc-fake/d1/database", "/accounts/acc-fake/workers/scripts", "/accounts/acc-fake/workers/domains",
+                     "/zones/zone1/dns_records"):
+            self.assertIn(part, paths)
         token = (cfd / "token").read_text().strip()
         self.assertRegex(token, r"^[A-Za-z0-9_-]{40,}\Z")
         self.assertEqual(calls[-1]["stdin"], token)   # secret は標準入力だけで（改行なし）
@@ -1250,41 +1429,123 @@ sys.exit(int(os.environ.get("FAKE_WRANGLER_FAIL_" + argv[0].replace("-", "_"), "
             self.assertNotIn("cf-fake-token", " ".join(c["argv"]))
         self.assertNotIn(token, out)                   # 出力にも出さない
         self.assertNotIn("cf-fake-token", out)
-        self.assertEqual(calls[3]["argv"][:4], ["d1", "execute", "claude-worksheet", "--remote"])
+        self.assertEqual(calls[1]["argv"][:4], ["d1", "execute", "claude-worksheet", "--remote"])
         # 手元の設定: 700・600、URL は https://<ホスト>
         self.assertEqual(json.loads((cfd / "worker.json").read_text()), {"url": "https://ws.example.com"})
         self.assertEqual(stat.S_IMODE(cfd.stat().st_mode), 0o700)
         for f in ("token", "worker.json"):
             self.assertEqual(stat.S_IMODE((cfd / f).stat().st_mode), 0o600, f)
         self.assertEqual(WR.load_remote(self.env), ("https://ws.example.com", token))
-        # wrangler.toml はリポジトリの外に、ホスト・D1 の uuid・cron つきで
+        # 作ったものの印
+        self.assertEqual(WD.read_owned(self.env), {"account": "acc-fake", "d1_id": FakeCF.D1_UUID, "worker": "claude-worksheet",
+                                                    "host": "ws.example.com"})
+        # wrangler.toml はリポジトリの外に、ホスト・D1 の uuid・cron つきで。カスタムドメインだけで配る
         dd = WD.deploy_dir(self.env)
         toml = (dd / "wrangler.toml").read_text()
-        for part in ('pattern = "ws.example.com"', "custom_domain = true", 'database_id = "11111111-2222-3333-4444-555555555555"',
-                     'crons = ["17 * * * *"]', 'binding = "DB"', 'main = "src/index.mjs"'):
+        for part in ('pattern = "ws.example.com"', "custom_domain = true", f'database_id = "{FakeCF.D1_UUID}"',
+                     'crons = ["17 * * * *"]', 'binding = "DB"', 'main = "src/index.mjs"', "workers_dev = false",
+                     "preview_urls = false"):
             self.assertIn(part, toml)
         self.assertNotIn(token, toml)
         js = (dd / "src" / "worksheet_js.mjs").read_text()
         self.assertEqual(js, "export default " + json.dumps((ROOT / "lib" / "worksheet.js").read_text()) + ";\n")
         self.assertEqual((dd / "src" / "worker.mjs").read_bytes(), (WORKER_DIR / "src" / "worker.mjs").read_bytes())
         self.assertFalse(str(dd).startswith(str(ROOT)))
-        # 2 回目: D1 は作り直さず、秘密のトークンも変えない
+        # 2 回目: 置き場には前に作った Worker・カスタムドメイン・DNS の記録・D1 がある。自分のものなので通り、
+        # D1 は作り直さず、秘密のトークンも変えない
+        self.cf.publish()
         (self.fw / "calls.jsonl").unlink()
         rc, out = self.run_deploy("ws.example.com")
         self.assertEqual(rc, 0, out)
-        self.assertEqual([c["argv"][:2] for c in self.calls()],
-                         [["d1", "list"], ["d1", "execute"], ["deploy", "--config"], ["secret", "put"]])
+        self.assertIn("前に作ったものを使う", out)
+        self.assertEqual([c["argv"][:2] for c in self.calls()], [["d1", "execute"], ["deploy", "--config"], ["secret", "put"]])
         self.assertEqual((cfd / "token").read_text().strip(), token)
 
+    def test_deploy_refuses_existing_things_not_made_by_it(self):
+        # 人のもの（この deploy の印に無いもの）があれば、何も書かずに終了コード 2。--force は無い
+        self.creds()
+        cases = [
+            ("dns", lambda cf: cf.dns.append({"name": "ws.example.com", "type": "CNAME"}), "DNS の記録がもうある（CNAME）"),
+            ("domain", lambda cf: cf.domains.append({"hostname": "ws.example.com", "service": "blog"}), "カスタムドメインがもうある（Worker blog）"),
+            ("script", lambda cf: cf.scripts.append({"id": "claude-worksheet"}), "Worker claude-worksheet がもうある"),
+            ("d1", lambda cf: cf.d1.append({"name": "claude-worksheet", "uuid": "99999999-2222-3333-4444-555555555555"}), "D1 claude-worksheet がもうある"),
+            ("zone", lambda cf: cf.zones.clear(), "ゾーンが、このアカウントに無い"),
+        ]
+        for label, setup, want in cases:
+            with self.subTest(label):
+                self.cf = FakeCF(self.fw / "made")
+                setup(self.cf)
+                rc, out = self.run_deploy("ws.example.com")
+                self.assertEqual(rc, 2, out)
+                self.assertIn(want, out)
+                self.assertIn("何も書かずに止めた", out)
+                self.assert_nothing_written()
+                rc, out = self.run_deploy("ws.example.com", dry_run=True)  # dry-run も、ぶつかりまで出して 2
+                self.assertEqual(rc, 2, out)
+                self.assertIn(want, out)
+        # 自分が前に作った印があっても、別のホスト名・別のもの（違う uuid の D1）はぶつかり
+        self.cf = FakeCF(self.fw / "made")
+        WD.write_owned(self.env, account="acc-fake", worker="claude-worksheet", host="old.example.com", d1_id=FakeCF.D1_UUID)
+        self.cf.publish(host="ws.example.com", name="claude-worksheet")
+        rc, out = self.run_deploy("ws.example.com")
+        self.assertEqual(rc, 2, out)
+        self.assertIn("カスタムドメインがもうある", out)
+        self.assertIn("DNS の記録がもうある", out)
+        self.assertNotIn("Worker claude-worksheet がもうある", out)  # Worker は自分のもの
+        self.assertEqual(self.calls(), [])
+        self.assertFalse((WR.conf_dir(self.env) / "token").exists())
+        # 印が別のアカウントのものなら、同じ名前・同じ uuid でも自分のものとみなさない
+        self.cf = FakeCF(self.fw / "made")
+        WD.write_owned(self.env, account="acc-other", worker="claude-worksheet", host="ws.example.com", d1_id=FakeCF.D1_UUID)
+        self.cf.publish()
+        self.cf.d1.append({"name": "claude-worksheet", "uuid": FakeCF.D1_UUID})
+        rc, out = self.run_deploy("ws.example.com")
+        self.assertEqual(rc, 2, out)
+        for want in ("Worker claude-worksheet がもうある", "D1 claude-worksheet がもうある", "カスタムドメインがもうある", "DNS の記録がもうある"):
+            self.assertIn(want, out)
+        self.assertEqual(self.calls(), [])
+
+    def test_deploy_refuses_when_check_fails(self):
+        # 読むだけの調べが失敗した（権限が無い・届かない）ら進まない
+        self.creds()
+        for part in ("/zones", "/dns_records", "/workers/domains", "/workers/scripts", "/d1/database"):
+            with self.subTest(part):
+                self.cf = FakeCF(self.fw / "made")
+                self.cf.fail = part
+                rc, out = self.run_deploy("ws.example.com")
+                self.assertEqual(rc, 2, out)
+                self.assertIn("読むだけの調べが失敗したので進まない", out)
+                self.assertNotIn("cf-fake-token", out)
+                self.assert_nothing_written()
+
     def test_deploy_dry_run_and_refusals(self):
+        # 認証が無ければ、調べずに打つコマンドだけを出す
         rc, out = self.run_deploy("ws.example.com", dry_run=True)
         self.assertEqual(rc, 0, out)
-        self.assertEqual(self.calls(), [])
+        self.assertIn("調べない", out)
+        self.assertEqual(self.cf.calls, [])
+        self.assert_nothing_written()
         self.assertFalse(WR.conf_dir(self.env).exists())
-        self.assertFalse(WD.deploy_dir(self.env).exists())
         for word in ("d1 create claude-worksheet", "d1 execute", "secret put API_TOKEN", "deploy --config"):
             self.assertIn(word, out)
+        # 認証があれば、読むだけの調べの結果まで出す。前に作った D1 があれば d1 create は出さない
+        self.creds()
+        rc, out = self.run_deploy("ws.example.com", dry_run=True)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("ぶつかり無し", out)
+        self.assertIn("d1 create claude-worksheet", out)
+        self.assert_nothing_written()
+        self.cf.d1.append({"name": "claude-worksheet", "uuid": FakeCF.D1_UUID})
+        WD.write_owned(self.env, account="acc-fake", d1_id=FakeCF.D1_UUID)
+        rc, out = self.run_deploy("ws.example.com", dry_run=True)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("前に作ったものを使う", out)
+        self.assertNotIn("d1 create", out)
+        self.assertEqual(self.calls(), [])
+        WD.owned_path(self.env).unlink()
         # 認証が無ければ打たない（値の名前だけ出す）
+        for k in ("CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID"):
+            self.denv.pop(k)
         rc, out = self.run_deploy("ws.example.com")
         self.assertEqual(rc, 2)
         self.assertIn("CLOUDFLARE_API_TOKEN", out)
@@ -1293,16 +1554,69 @@ sys.exit(int(os.environ.get("FAKE_WRANGLER_FAIL_" + argv[0].replace("-", "_"), "
             self.assertEqual(self.run_deploy(bad, dry_run=True)[0], 2, bad)
         self.assertEqual(self.run_deploy("ws.example.com", name="Bad_Name", dry_run=True)[0], 2)
         # wrangler が失敗したら 1
-        self.denv.update(CLOUDFLARE_API_TOKEN="cf", CLOUDFLARE_ACCOUNT_ID="acc", FAKE_WRANGLER_FAIL_deploy="1")
+        self.creds()
+        self.cf = FakeCF(self.fw / "made")
+        self.denv["FAKE_WRANGLER_FAIL_deploy"] = "1"
         rc, out = self.run_deploy("ws.example.com")
         self.assertEqual(rc, 1, out)
         self.assertFalse((WR.conf_dir(self.env) / "worker.json").exists())
+        # 作る前に印を残してある（打ち直したとき、途中まで作った Worker・ホスト名を自分のものと分かるように）
+        self.assertEqual(WD.read_owned(self.env).get("host"), "ws.example.com")
+
+    def test_cf_api_reads_pages_and_hides_token(self):
+        # 本物の API は呼ばない: 開く口を差し替えて、ページ送り・認証の付け方・失敗の文を見る
+        import io
+        import urllib.error
+        seen = []
+
+        class Resp(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        def fake_open(req, timeout=None):
+            seen.append((req.get_method(), req.full_url, req.get_header("Authorization")))
+            page = int(req.full_url.split("page=")[1].split("&")[0])
+            body = {"success": True, "result": [{"n": page}], "result_info": {"total_pages": 2}}
+            return Resp(json.dumps(body).encode())
+        with unittest.mock.patch.object(WR._OPENER, "open", fake_open):
+            get = WD.cf_api({"CLOUDFLARE_API_TOKEN": "cf-secret-x"})
+            self.assertEqual(get("/zones", {"name": "example.com"}), [{"n": 1}, {"n": 2}])
+        self.assertEqual([m for m, _u, _a in seen], ["GET", "GET"])
+        self.assertTrue(all(a == "Bearer cf-secret-x" and "cf-secret-x" not in u for _m, u, a in seen))
+
+        def denied(req, timeout=None):
+            raise urllib.error.HTTPError(req.full_url, 403, "Forbidden", {}, None)
+        with unittest.mock.patch.object(WR._OPENER, "open", denied):
+            with self.assertRaises(WD.CheckError) as cm:
+                WD.cf_api({"CLOUDFLARE_API_TOKEN": "cf-secret-x"})("/zones")
+        self.assertIn("403", str(cm.exception))
+        with unittest.mock.patch.object(WR._OPENER, "open", denied):
+            with self.assertRaises(WD.CheckError) as cm:
+                WD.cf_api({"CLOUDFLARE_API_TOKEN": "t"})("/accounts/acc-secret-id/d1/database")
+        self.assertIn("/accounts/<account>/d1/database", str(cm.exception))
+        self.assertNotIn("acc-secret-id", str(cm.exception))
+        self.assertNotIn("cf-secret-x", str(cm.exception))
+        with unittest.mock.patch.object(WR._OPENER, "open", lambda req, timeout=None: Resp(b'{"success": false, "result": null}')):
+            with self.assertRaises(WD.CheckError):
+                WD.cf_api({"CLOUDFLARE_API_TOKEN": "t"})("/zones")
+
+    def test_wrangler_version_is_pinned(self):
+        npx = self.d / "bin" / "npx"
+        npx.parent.mkdir()
+        npx.write_text("#!/bin/sh\n")
+        npx.chmod(0o755)
+        self.assertEqual(WD.wrangler_argv({"PATH": str(npx.parent)}), [str(npx), "--yes", "wrangler@4.170.0"])
 
     def test_cli_deploy_dry_run(self):
+        # 認証の無い環境の dry-run（Cloudflare の API を呼ばない）
         r = subprocess.run([sys.executable, str(BIN), "deploy", "--host", "ws.example.com", "--dry-run"], capture_output=True,
                            text=True, env=self.denv, timeout=30)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("dry-run", r.stdout)
+        self.assertIn("調べない", r.stdout)
 
 
 class RepoHasNoValues(unittest.TestCase):
