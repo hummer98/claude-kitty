@@ -52,7 +52,7 @@ def place_strays(rows, strays, balance=False):
     """統括の列に入っていた strays を段に戻す（read_rows）。
 
     balance（equalize --balance）なら読む順の最後（最後の段の右端）に足す。あとの balance_rows が
-    段の数を保ったまま切り直すので、段の人数がそろう。そうでなければ add と同じく人数の少ない段の右端に
+    段の数を保ったまま（view.max_rows を超えていれば上限の段の数で）切り直すので、段の人数がそろう。そうでなければ add と同じく人数の少ない段の右端に
     足す（引数なしの equalize は段の人数を変えない作りなので、増えるのはその段の 1 人ずつだけにする）。
     """
     rows = [list(r) for r in rows]
@@ -75,16 +75,21 @@ def split_two(roles):
     return [r for r in (roles[:k], roles[k:]) if r]
 
 
-def balance_rows(rows):
+def balance_rows(rows, max_rows=None):
     """段の数を保ったまま、段ごとの人数をそろえる（差は 1 まで、余りは上の段から）。読む順は変えない。
 
     ペインを足したり下げたりするうちに 6/4 のように偏るのを、キー 1 つで 5/5 に戻すため（利用者の依頼
     「今上段が6、下段が4なんですが、こういう場合は5-5にしてほしい」）。split_two と違い段の数は変えない。
+    ただし max_rows（view.max_rows）があり、段の数がそれを超えていれば max_rows 段に切り直す。kitty がペインを
+    新しい段として入れると 3 段・4 段のまま等分になるため（利用者「自動レイアウト時に、1列4行になったり、
+    3行になったりするんですが、基本的に2行にしてほしい」）。段を増やすことはしない（1 段は 1 段のまま）。
     """
     flat = [r for row in rows for r in row]
     n = len([row for row in rows if row])
     if not n:
         return []
+    if max_rows is not None and n > max_rows:
+        n = max_rows
     q, extra = divmod(len(flat), n)
     out, i = [], 0
     for k in range(n):

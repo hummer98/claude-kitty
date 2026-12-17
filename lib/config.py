@@ -19,7 +19,7 @@ from pathlib import Path
 from view import parse_rows
 
 # 既定値は kitty/example.session に合わせる
-DEFAULT_VIEW = {"left": "main", "pinned": [], "leads": [], "restore": [["dev-a"], ["dev-b"]], "guard": []}
+DEFAULT_VIEW = {"left": "main", "pinned": [], "leads": [], "restore": [["dev-a"], ["dev-b"]], "guard": [], "max_rows": None}
 
 
 def config_path(env):
@@ -39,7 +39,7 @@ def _rows(value, where):
 
 
 def load_view_config(env, path=None):
-    """claude-view の設定 {"left", "pinned", "leads", "restore", "guard"} を返す。設定ファイルが壊れていれば ValueError。"""
+    """claude-view の設定 {"left", "pinned", "leads", "restore", "guard", "max_rows"} を返す。設定ファイルが壊れていれば ValueError。"""
     path = Path(path) if path else config_path(env)
     out = {k: (list(v) if isinstance(v, list) else v) for k, v in DEFAULT_VIEW.items()}
     try:
@@ -85,6 +85,12 @@ def load_view_config(env, path=None):
             if not isinstance(g, list) or not all(isinstance(x, str) and x for x in g):
                 raise ValueError(f"{path} の view.guard が正しくない: {view['guard']!r}")
             out["guard"] = g
+        if "max_rows" in view:
+            m = view["max_rows"]
+            # bool は int の仲間なので先に外す（true を 1 段と読まない）
+            if m is not None and (isinstance(m, bool) or not isinstance(m, int) or m < 1):
+                raise ValueError(f"{path} の view.max_rows は 1 以上の整数か null: {m!r}")
+            out["max_rows"] = m
     if env.get("CLAUDE_VIEW_LEFT"):
         out["left"] = env["CLAUDE_VIEW_LEFT"]
     if env.get("CLAUDE_VIEW_RESTORE"):

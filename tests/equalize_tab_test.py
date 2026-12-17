@@ -344,6 +344,45 @@ class EqualizeTab(TabHarness):
             "focus-id w-b"])
         self.assertEqual(self.changes(), [])
 
+    def test_max_rows_other_tab(self):
+        # view.max_rows: 統括のいないタブの 2/1/1/2 の 4 段を 2 段に切り直す（利用者「基本的に2行にしてほしい」）
+        self.conf.write_text(json.dumps({"view": {"guard": [], "left": "lead", "max_rows": 2}}))
+        r = self.run_view("--dry-run", "equalize", "--balance", "--window", "14")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.splitlines()[0], "段の人数をそろえた: w-a,w-b,w-c/w-d,w-e,w-f")
+        self.assertEqual(r.stdout.splitlines()[1:], [" ".join(map(str, (
+            {11: "w-a", 12: "w-b", 13: "w-c", 14: "w-d", 15: "w-e", 16: "w-f"}.get(x, x)
+            if isinstance(x, int) and op[0] != "bias" else x for x in op)))
+            for op in tab_plan([[11, 12, 13], [14, 15, 16]], back=14)])
+        self.assertEqual(self.changes(), [])
+        # --balance が無ければ段の数は変えない
+        r = self.run_view("--dry-run", "equalize", "--window", "14")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("段の人数をそろえた", r.stdout)
+        self.assertEqual(r.stdout.splitlines(), [" ".join(map(str, (
+            {11: "w-a", 12: "w-b", 13: "w-c", 14: "w-d", 15: "w-e", 16: "w-f"}.get(x, x)
+            if isinstance(x, int) and op[0] != "bias" else x for x in op)))
+            for op in tab_plan([[11, 12], [13], [14], [15, 16]], back=14)])
+
+    def test_max_rows_main_tab(self):
+        # 統括のタブ: 右が 1 列 3 段（dev-a/dev-b/dev-c）を 2 段に切り直す
+        three = {"bias": 0.33, "one": 1,
+                 "two": {"horizontal": False, "one": 2, "two": {"horizontal": False, "one": 3, "two": 4}}}
+        self.set_state(active_tab=1, main_tree=three)
+        self.conf.write_text(json.dumps({"view": {"guard": [], "left": "lead", "max_rows": 2}}))
+        want = [" ".join(map(str, op)) for op in plan("lead", [["dev-a", "dev-b"], ["dev-c"]],
+                                                        ["lead", "dev-a", "dev-b", "dev-c"])]
+        for extra, tail in (((), []), (("--window", "3"), ["focus-id 3"])):
+            with self.subTest(extra=extra):
+                r = self.run_view("--dry-run", "equalize", "--balance", *extra)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(r.stdout.splitlines(), ["段の人数をそろえた: dev-a,dev-b/dev-c"] + want + tail)
+        # 設定が無ければ 3 段のまま（今までどおり）
+        self.conf.write_text(json.dumps({"view": {"guard": [], "left": "lead"}}))
+        r = self.run_view("--dry-run", "equalize", "--balance")
+        self.assertEqual(r.stdout.splitlines(), [" ".join(map(str, op)) for op in plan(
+            "lead", [["dev-a"], ["dev-b"], ["dev-c"]], ["lead", "dev-a", "dev-b", "dev-c"])])
+
     def test_stash_goes_to_work_tab_not_standby(self):
         # standby タブ自身を並べ直すので、standby へは下げない（下げると移らず、組み直しが崩れる）
         r = self.run_view("equalize", "--balance", "--window", "14")
@@ -668,6 +707,17 @@ class EqualizeLeads(TabHarness):
         self.assertEqual((st["focused"], st["active_tab"]), (23, 2))  # 入力先は押したペインへ戻る
         self.assertEqual(self.changes()[-1], ["focus-window", "--match", "id:23"])
         self.assertEqual(set(st["fronts"]), {2})  # ほかのタブを前に出したままにしない
+
+    def test_lead_tab_max_rows(self):
+        # view.max_rows は leads の役のタブでも効く（3/1 の 2 段を、上限 1 で 1 段に）
+        view = {"guard": [], "left": "lead", "leads": ["proj-main", "dev-main"], "max_rows": 1}
+        self.conf.write_text(json.dumps({"view": view}))
+        r = self.run_view("--dry-run", "equalize", "--balance", "--window", "23")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        want = [" ".join(map(str, ("stash", op[1]) if op[0] == "park" else op))
+                for op in plan("proj-main", [["p-a", "p-b", "p-c", "p-d"]], ["proj-main", "p-a", "p-b", "p-c", "p-d"])]
+        self.assertEqual(r.stdout.splitlines(), ["段の人数をそろえた: p-a,p-b,p-c,p-d"] + want + ["focus-id 23"])
+        self.assertEqual(self.changes(), [])
 
     def test_lead_tab_plain_keeps_rows(self):
         self.set_leads_state(active=25)

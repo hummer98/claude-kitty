@@ -546,6 +546,7 @@ class ConfigExample(unittest.TestCase):
         for k, v in PS.items():
             self.assertEqual(default_of(k, "prompt_suffix"), f"`{json.dumps(v)}`", k)
         self.assertEqual(default_of("left", "view"), f"`{json.dumps(DEFAULT_VIEW['left'])}`")
+        self.assertEqual(default_of("max_rows", "view"), f"`{json.dumps(DEFAULT_VIEW['max_rows'])}`")
 
 
 class BgShells(unittest.TestCase):

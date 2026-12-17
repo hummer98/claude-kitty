@@ -9,7 +9,8 @@
   claude-view remove ROLE            ROLE を standby タブへ下げる
   claude-view swap A B               A と B の位置を入れ替える（片方が standby なら、もう片方と交代）
   claude-view equalize [--balance]   いまの配置のまま等分割にそろえる。--balance は段の数を保ったまま段ごとの
-                                     人数もそろえる（読む順に並べて段の数で切り直す。6/4 → 5/5、余りは上の段から）
+                                     人数もそろえる（読む順に並べて段の数で切り直す。6/4 → 5/5、余りは上の段から）。
+                                     設定の view.max_rows があれば、段の数がそれを超えたときだけ max_rows 段に切り直す
   claude-view equalize [--balance] --window WINDOW_ID
                                      WINDOW_ID のペインのいるタブを並べ直し、最後に入力先をそのペインへ戻す。
                                      kitty.conf の map から `… equalize --balance --window @active-kitty-window-id`
@@ -310,7 +311,8 @@ def main(argv=None):
         sub.add_parser(name)
     p = sub.add_parser("equalize")
     p.add_argument("--balance", action="store_true",
-                   help="段の数を保ったまま、段ごとの人数もそろえる（差は 1 まで、余りは上の段から）")
+                   help="段の数を保ったまま（view.max_rows を超えていればその段の数で）、"
+                        "段ごとの人数もそろえる（差は 1 まで、余りは上の段から）")
     p.add_argument("--window", metavar="WINDOW_ID",
                    help="このペインのいるタブを並べ直し、最後に入力先をこのペインへ戻す"
                         "（キーから @active-kitty-window-id で渡す）")
@@ -443,7 +445,7 @@ def run_main(sock, args, conf, pressed=None, view_left=None, lead_tab_id=None):
     balanced = False
     if args.cmd == "equalize" and args.balance:
         # pinned を先頭へ移したあとで切り直す（先に切ると、移した分だけ 1 段目が増えて偏りが残る）
-        balanced_rows = balance_rows(rows)
+        balanced_rows = balance_rows(rows, conf.get("max_rows"))
         balanced = balanced_rows != rows
         rows = balanced_rows
 
@@ -657,7 +659,7 @@ def run_tab(sock, args, conf, wid):
     （題の「●」の付け直しは送る）。
 
     いまの段組み（上端の高さが同じペインを同じ段）のまま等分割にし、--balance なら段の数を保って人数もそろえる
-    （balance_rows）。左上のペインをタブに残し、ほかを作業用のタブ（WORK_TAB）へ一時的に移して組み直す
+    （balance_rows。view.max_rows を超えていればその段の数に切り直す）。左上のペインをタブに残し、ほかを作業用のタブ（WORK_TAB）へ一時的に移して組み直す
     （tab_plan）。最後に入力先を wid へ戻す。view.pinned はこのタブでは使わない（統括のタブの決まりなので）。
     """
     if not args.dry_run and not args.force and guarded_in_front(conf["guard"]):
@@ -684,7 +686,7 @@ def run_tab(sock, args, conf, wid):
     except (KeyError, ValueError) as e:
         die(f"タブの分割の木が読めない: {e}")
     if args.balance:
-        balanced = balance_rows(rows)
+        balanced = balance_rows(rows, conf.get("max_rows"))
         changed = balanced != rows
         rows = balanced
     else:

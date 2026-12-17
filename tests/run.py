@@ -799,6 +799,26 @@ class ViewOps(unittest.TestCase):
         self.assertEqual(balance_rows([]), [])
         self.assertEqual(six_four, [list("abcdef"), list("ghij")])  # 元は変えない
 
+    def test_balance_rows_max_rows(self):
+        # view.max_rows: 段の数が上限を超えたときだけ、読む順のまま上限の段の数に切り直す（上が多め、差は 1 まで）
+        self.assertEqual(balance_rows([list("ab"), list("cd"), list("ef")], 2), [list("abc"), list("def")])  # 3 段 → 2 段
+        self.assertEqual(balance_rows([["a"], ["b"], ["c"], ["d"]], 2), [list("ab"), list("cd")])        # 1 列 4 段 → 2/2
+        self.assertEqual(balance_rows([["a"], ["b"], ["c"], ["d"], ["e"]], 2), [list("abc"), list("de")])  # 1 列 5 段 → 3/2
+        self.assertEqual(balance_rows([list("abcd")], 2), [list("abcd")])                 # 1 段は増やさない
+        self.assertEqual(balance_rows([list("abcdef"), list("ghij")], 2), [list("abcde"), list("fghij")])  # 2 段は今と同じ
+        self.assertEqual(balance_rows([list("ab"), ["c"], ["d"]], 1), [list("abcd")])     # max_rows=1 は 1 段に
+        self.assertEqual(balance_rows([list("ab"), [], ["c"]], 2), [list("ab"), ["c"]])   # 空の段は数えない
+        self.assertEqual(balance_rows([], 2), [])
+        self.assertEqual(balance_rows([list("ab"), list("cd"), list("ef")], 3), [list("ab"), list("cd"), list("ef")])
+        # max_rows=None は今までどおり（test_balance_rows と同じ例）
+        for rows in ([list("abcdef"), list("ghij")], [list("abcdefg"), list("hi")], [list("abcd")],
+                     [list("abcde"), ["f"], ["g"]], [list("ab"), list("cdef"), list("g")], []):
+            self.assertEqual(balance_rows(rows, None), balance_rows(rows))
+
+    def test_balance_max_rows_after_pin_keeps_pinned_first(self):
+        rows = balance_rows(pin_rows([["a"], ["b"], ["ops", "c"]], ["ops"]), 2)
+        self.assertEqual(rows, [["ops", "a"], ["b", "c"]])
+
     def test_balance_after_pin_keeps_pinned_first(self):
         rows = balance_rows(pin_rows([["a", "b"], ["ops", "c", "d"]], ["ops"]))
         self.assertEqual(rows, [["ops", "a", "b"], ["c", "d"]])
@@ -1152,14 +1172,14 @@ class Config(unittest.TestCase):
 
     def test_no_file_gives_generic_defaults(self):
         c = load_view_config({}, self.path)
-        self.assertEqual(c, {"left": "main", "pinned": [], "leads": [], "restore": [["dev-a"], ["dev-b"]], "guard": []})
+        self.assertEqual(c, {"left": "main", "pinned": [], "leads": [], "restore": [["dev-a"], ["dev-b"]], "guard": [], "max_rows": None})
         c["restore"].append(["x"])  # 返した値を変えても既定値は変わらない
         self.assertEqual(DEFAULT_VIEW["restore"], [["dev-a"], ["dev-b"]])
 
     def test_file_values(self):
         self.write({"view": {"left": "boss", "restore": [["a"], ["b", "c"]], "guard": ["^\\./fullscreen-app"]}})
         self.assertEqual(load_view_config({}, self.path),
-                         {"left": "boss", "pinned": [], "leads": [], "restore": [["a"], ["b", "c"]], "guard": ["^\\./fullscreen-app"]})
+                         {"left": "boss", "pinned": [], "leads": [], "restore": [["a"], ["b", "c"]], "guard": ["^\\./fullscreen-app"], "max_rows": None})
 
     def test_restore_as_spec_string_and_guard_as_string(self):
         self.write({"view": {"restore": "a,b/c", "guard": "x"}})
@@ -1169,14 +1189,14 @@ class Config(unittest.TestCase):
     def test_env_beats_file(self):
         self.write({"view": {"left": "boss", "restore": [["a"]], "guard": ["g"]}})
         env = {"CLAUDE_VIEW_LEFT": "env-left", "CLAUDE_VIEW_RESTORE": "p/q", "CLAUDE_VIEW_GUARD": "none"}
-        self.assertEqual(load_view_config(env, self.path), {"left": "env-left", "pinned": [], "leads": [], "restore": [["p"], ["q"]], "guard": []})
+        self.assertEqual(load_view_config(env, self.path), {"left": "env-left", "pinned": [], "leads": [], "restore": [["p"], ["q"]], "guard": [], "max_rows": None})
         self.assertEqual(load_view_config({"CLAUDE_VIEW_GUARD": "^x"}, self.path)["guard"], ["^x"])
 
     def test_empty_env_does_not_drop_file_values(self):
         # 空のまま export された環境変数で、設定ファイルの guard（保護する窓の指定）が外れない
         self.write({"view": {"left": "boss", "restore": [["a"]], "guard": ["g"]}})
         env = {"CLAUDE_VIEW_LEFT": "", "CLAUDE_VIEW_RESTORE": "", "CLAUDE_VIEW_GUARD": ""}
-        self.assertEqual(load_view_config(env, self.path), {"left": "boss", "pinned": [], "leads": [], "restore": [["a"]], "guard": ["g"]})
+        self.assertEqual(load_view_config(env, self.path), {"left": "boss", "pinned": [], "leads": [], "restore": [["a"]], "guard": ["g"], "max_rows": None})
 
     def test_empty_file_view_keeps_defaults(self):
         self.write({})
@@ -1192,6 +1212,21 @@ class Config(unittest.TestCase):
                     {"view": {"leads": [""]}}, {"view": {"leads": 3}}, {"view": {"leads": ["a,b"]}},
                     {"view": {"leads": [None]}}, {"view": {"leads": {"a": 1}}}, {"view": {"leads": ["a b"]}}):
             self.write(bad)
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                load_view_config({}, self.path)
+
+    def test_max_rows(self):
+        self.write({"view": {"max_rows": 2}})
+        self.assertEqual(load_view_config({}, self.path)["max_rows"], 2)
+        self.write({"view": {"max_rows": 1}})
+        self.assertEqual(load_view_config({}, self.path)["max_rows"], 1)
+        self.write({"view": {"max_rows": None}})
+        self.assertIsNone(load_view_config({}, self.path)["max_rows"])
+        self.write({"view": {"left": "boss"}})
+        self.assertIsNone(load_view_config({}, self.path)["max_rows"])  # 無いときは null
+        self.assertIsNone(load_view_config({}, Path(self.tmp.name) / "none.json")["max_rows"])  # ファイルが無いときも
+        for bad in (0, -1, "2", 2.0, True, False):
+            self.write({"view": {"max_rows": bad}})
             with self.assertRaises(ValueError, msg=repr(bad)):
                 load_view_config({}, self.path)
 
