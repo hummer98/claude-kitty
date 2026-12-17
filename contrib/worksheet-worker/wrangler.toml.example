@@ -1,0 +1,20 @@
+# claude-worksheet の Worker の設定のひな形（値は無い）。`claude-worksheet deploy` がこれと同じ形の wrangler.toml を
+# リポジトリの外（$XDG_STATE_HOME/claude-kitty/worksheet/deploy/）に作って使う。手で公開するときの参考。
+name = "claude-worksheet"
+main = "src/index.mjs"
+compatibility_date = "2025-06-01"
+workers_dev = false
+
+[[d1_databases]]
+binding = "DB"
+database_name = "claude-worksheet"
+database_id = "<wrangler d1 create の出す uuid>"
+
+[[routes]]
+pattern = "<置き場のホスト名>"
+custom_domain = true
+
+[triggers]
+crons = ["17 * * * *"]
+
+# 秘密のトークンは secret（`wrangler secret put API_TOKEN`）。ここには書かない

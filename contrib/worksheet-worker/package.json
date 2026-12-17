@@ -1,0 +1,12 @@
+{
+  "name": "claude-worksheet-worker",
+  "private": true,
+  "type": "module",
+  "description": "claude-worksheet の外の置き場（Cloudflare Worker + D1）。docs/worksheet.md",
+  "scripts": {
+    "test": "node --test test/worker.test.mjs"
+  },
+  "devDependencies": {
+    "miniflare": "^4.20251210.0"
+  }
+}
