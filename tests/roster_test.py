@@ -8,6 +8,7 @@ kitten は偽のスクリプト（ls の JSON を返し、ほかの呼び出し�
 """
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -72,6 +73,156 @@ def fake_sessions():
 
 def built(**kw):
     return R.build_roster(fake_ls(), fake_sessions(), "lead", tab_pane_fraction, now=100.0, **kw)
+
+
+def plain_roster(tabs):
+    """段組みの試験用の名簿（ID の無い役だけ。開くとシェル）。"""
+    roles = [r for t in tabs for r in t["roles"]]
+    return {"version": 1, "saved_at": 1.0, "left": "lead", "tabs": tabs,
+            "sessions": {r: {"session_id": None, "cwd": "/" + r} for r in roles}}
+
+
+def launch_shape(lines):
+    """セッションファイルの行を (役割, --location, --bias) と focus の行の並びにする。"""
+    out = []
+    for x in lines:
+        if x.startswith("launch "):
+            a = shlex.split(x)
+            out.append((a[a.index("--var") + 1].split("=", 1)[1],
+                        next((y for y in a if y.startswith("--location")), None),
+                        next((y for y in a if y.startswith("--bias")), None)))
+        elif x.startswith("focus_matching_window"):
+            out.append(x)
+    return out
+
+
+def tab_lines(text, title):
+    lines = text.splitlines()
+    i = lines.index("new_tab " + title) + 2
+    j = next((k for k in range(i, len(lines)) if lines[k].startswith("new_tab ") or not lines[k]), len(lines))
+    return lines[i:j]
+
+
+class RestoreRows(unittest.TestCase):
+    """名簿の段組みから開く段組みを作る（view.max_rows で段の数の上限。利用者「復元のときも2段にそろえてください」）。"""
+
+    def test_cut_to_max_rows(self):
+        self.assertEqual(R.restore_rows([["a"], ["b"], ["c"]], {"a", "b", "c"}, [], 2), [["a", "b"], ["c"]])
+        self.assertEqual(R.restore_rows([["a"], ["b"], ["c"], ["d"], ["e"]], set("abcde"), [], 2),
+                         [["a", "b", "c"], ["d", "e"]])
+        # 開かない役を抜いてから数える（抜いた結果が上限以下なら名簿のまま）
+        self.assertEqual(R.restore_rows([["a"], ["b"], ["c"]], {"a", "c"}, [], 2), [["a"], ["c"]])
+
+    def test_within_limit_keeps_roster_shape(self):
+        rows = [list("abcdef"), list("ghij")]
+        self.assertEqual(R.restore_rows(rows, set("abcdefghij"), [], 2), rows)  # 6/4 は 5/5 にしない
+        self.assertEqual(R.restore_rows([["a", "b", "c"]], set("abc"), [], 2), [["a", "b", "c"]])  # 段を増やさない
+
+    def test_without_max_rows_is_filter_then_pin(self):
+        rows = [["a"], ["b"], ["c"], ["d"]]
+        for keep, pins in ((set("abcd"), []), ({"a", "c", "d"}, ["d"]), (set("abcd"), ["c", "x"])):
+            self.assertEqual(R.restore_rows(rows, keep, pins), R.pin_rows(R.filter_rows(rows, keep), pins))
+            self.assertEqual(R.restore_rows(rows, keep, pins, None), R.pin_rows(R.filter_rows(rows, keep), pins))
+
+    def test_pinned_stay_first(self):
+        self.assertEqual(R.restore_rows([["a"], ["b"], ["c"]], set("abcp"), ["p"], 2), [["p", "a"], ["b", "c"]])
+        self.assertEqual(R.restore_rows([["a"], ["b"], ["p"]], set("abp"), ["p"], 2), [["p", "a"], ["b"]])
+
+    def test_many_pinned_is_stable_under_claude_view_pin(self):
+        # pinned が切り直した 1 段目に収まらない端（3 人のうち 2 人）。claude-view rows は渡された段にもう一度
+        # pin_rows をかけるので、それで変わらない形を渡す
+        rows = R.restore_rows([["a"], ["p"], ["q"]], {"a", "p", "q"}, ["p", "q"], 1)
+        self.assertEqual(rows, [["p", "q", "a"]])
+        rows = R.restore_rows([["x"], ["y"], ["a"]], {"x", "y", "a", "p", "q"}, ["p", "q"], 2)
+        self.assertEqual(rows[0][:2], ["p", "q"])
+        self.assertEqual(R.pin_rows(rows, ["p", "q"]), rows)
+        self.assertLessEqual(len(rows), 2)
+        rows = R.restore_rows([["p"], ["q"], ["a"]], {"a", "p", "q"}, ["p", "q"], 2)
+        self.assertEqual(rows, [["p", "q"], ["a"]])
+        self.assertEqual(R.pin_rows(rows, ["p", "q"]), rows)
+        # 切り直すと pinned が 2 段に分かれる端: もう一度 pin_rows をかけて 1 段目に集める（claude-view と同じ形）
+        pins = ["p1", "p2", "p3", "p4", "p5"]
+        rows = R.restore_rows([["a"], ["b"], ["c"]], set(pins) | {"a", "b", "c"}, pins, 2)
+        self.assertEqual(rows, [pins, ["a", "b", "c"]])  # 切り直しだけなら p5 が 2 段目に落ちていた
+        self.assertEqual(R.pin_rows(rows, pins), rows)
+
+
+class SessionFileMaxRows(unittest.TestCase):
+    def roster(self, main_rows, standby):
+        roles = ["lead"] + [r for row in main_rows for r in row]
+        return plain_roster([{"title": "main", "roles": roles, "rows": main_rows},
+                             {"title": "standby", "roles": standby}])
+
+    def test_main_tab_cut_to_two_rows(self):
+        r = self.roster([["a"], ["b"], ["c"]], [])
+        text = R.session_file(r, ["lead", "a", "b", "c"], "w", max_rows=2)
+        self.assertEqual(launch_shape(tab_lines(text, "main")), launch_shape(
+            R.main_tab_lines("lead", [["a", "b"], ["c"]], r["sessions"], "w") + ["focus_matching_window var:role=^lead$"]))
+        # 上限なしなら名簿の 3 段のまま
+        text = R.session_file(r, ["lead", "a", "b", "c"], "w")
+        self.assertEqual(launch_shape(tab_lines(text, "main")), launch_shape(
+            R.main_tab_lines("lead", [["a"], ["b"], ["c"]], r["sessions"], "w") + ["focus_matching_window var:role=^lead$"]))
+
+    def test_main_tab_within_limit_unchanged(self):
+        r = self.roster([list("abcdef"), list("ghij")], [])
+        launch = ["lead"] + list("abcdefghij")
+        self.assertEqual(R.session_file(r, launch, "w", max_rows=2), R.session_file(r, launch, "w"))
+
+    def test_standby_five_is_three_over_two(self):
+        r = self.roster([["a"]], ["s1", "s2", "s3", "s4", "s5"])
+        text = R.session_file(r, ["lead", "a", "s1", "s2", "s3", "s4", "s5"], "w", max_rows=2)
+        self.assertEqual(launch_shape(tab_lines(text, "standby")), [
+            ("s1", None, None),
+            "focus_matching_window var:role=^s1$", ("s4", "--location=hsplit", "--bias=50"),
+            "focus_matching_window var:role=^s1$", ("s2", "--location=vsplit", "--bias=67"),
+            "focus_matching_window var:role=^s2$", ("s3", "--location=vsplit", "--bias=50"),
+            "focus_matching_window var:role=^s4$", ("s5", "--location=vsplit", "--bias=50")])
+
+    def test_standby_two_and_one(self):
+        r = self.roster([["a"]], ["s1", "s2"])
+        text = R.session_file(r, ["lead", "a", "s1", "s2"], "w", max_rows=2)
+        self.assertEqual(launch_shape(tab_lines(text, "standby")), [
+            ("s1", None, None), "focus_matching_window var:role=^s1$", ("s2", "--location=hsplit", "--bias=50")])
+        text = R.session_file(r, ["lead", "a", "s1"], "w", max_rows=2)
+        self.assertEqual(launch_shape(tab_lines(text, "standby")), [("s1", None, None)])
+        # 統括を開かないとき（統括のタブの役も standby へ）も同じ組み方
+        text = R.session_file(r, ["a", "s1", "s2"], "w", max_rows=2)
+        self.assertEqual(launch_shape(tab_lines(text, "standby")), [
+            ("a", None, None), "focus_matching_window var:role=^a$", ("s2", "--location=hsplit", "--bias=50"),
+            "focus_matching_window var:role=^a$", ("s1", "--location=vsplit", "--bias=50")])
+
+    def test_main_tab_focus_matches_whole_role_name(self):
+        # 統括のタブも同じ（統括 main と役 main-2、a と a-b のように、前方が同じ名前を取り違えない）
+        r = plain_roster([{"title": "main", "roles": ["main", "a", "a-b", "main-2"], "rows": [["a"], ["a-b"], ["main-2"]]}])
+        r["left"] = "main"
+        text = R.session_file(r, ["main", "a", "a-b", "main-2"], "w")
+        focus = [x for x in text.splitlines() if x.startswith("focus_matching_window")]
+        self.assertIn("focus_matching_window var:role=^main$", focus)
+        for line in focus:
+            pat = line.split("=", 1)[1]
+            self.assertEqual(len([n for n in ("main", "a", "a-b", "main-2") if re.search(pat, n)]), 1, line)
+
+    def test_standby_focus_matches_whole_role_name(self):
+        # kitty の var: は部分一致の正規表現なので、似た名前（dev と dev-2、a.b と axb）を取り違えないよう全体に当てる
+        r = self.roster([["a"]], ["dev-2", "dev", "a.b", "axb"])
+        text = R.session_file(r, ["lead", "a", "dev-2", "dev", "a.b", "axb"], "w", max_rows=2)
+        focus = [x for x in tab_lines(text, "standby") if x.startswith("focus_matching_window")]
+        self.assertIn("focus_matching_window var:role=^dev\\-2$", focus)
+        for line in focus:
+            key, _, pat = line.split(" ", 1)[1].partition(":")[2].partition("=")
+            self.assertEqual(key, "role")
+            hits = [n for n in ("dev-2", "dev", "a.b", "axb", "lead", "a") if re.search(pat, n)]  # kitty と同じ search
+            self.assertEqual(len(hits), 1, (line, hits))
+
+    def test_without_max_rows_standby_is_one_column(self):
+        r = self.roster([["a"], ["b"], ["c"]], ["s1", "s2", "s3"])
+        launch = ["lead", "a", "b", "c", "s1", "s2", "s3"]
+        text = R.session_file(r, launch, "w")
+        self.assertEqual(launch_shape(tab_lines(text, "standby")), [
+            ("s1", None, None), ("s2", "--location=hsplit", None), ("s3", "--location=hsplit", None)])
+        self.assertEqual(R.session_file(r, launch, "w", max_rows=None), text)
+        # 上限が段の数より大きければ、統括のタブは名簿のまま
+        self.assertEqual(tab_lines(R.session_file(r, launch, "w", max_rows=5), "main"), tab_lines(text, "main"))
 
 
 class ParseArgv(unittest.TestCase):
@@ -441,8 +592,8 @@ class SessionFile(unittest.TestCase):
         self.assertEqual(loc, [
             ("lead", None, None),
             ("a", "--location=vsplit", "--bias=67"),  # 右側 2 列 + 統括 1 列の等分 → 統括 33%
-            "focus_matching_window var:role=a", ("c", "--location=hsplit", "--bias=50"),
-            "focus_matching_window var:role=a", ("b", "--location=vsplit", "--bias=50")])
+            "focus_matching_window var:role=^a$", ("c", "--location=hsplit", "--bias=50"),
+            "focus_matching_window var:role=^a$", ("b", "--location=vsplit", "--bias=50")])
 
     def test_main_tab_pinned_first(self):
         sess = self.roster()["sessions"]
@@ -1630,6 +1781,72 @@ json.dump({{"waiter_pid": pid, "wait_id": {SID_A!r}, "session_id": {SID_A!r}, "c
         self.assertIn("kitty が無いので", out)
         self.assertIn(f"claude-wait lead {SID_L}", out)
         self.assertIn("--var role=a", out)
+
+    # -- view.max_rows（利用者「復元のときも2段にそろえてください」） --
+
+    def max_rows_config(self, n=2):
+        cfg = json.loads((self.d / "config.json").read_text())
+        cfg["view"]["max_rows"] = n
+        (self.d / "config.json").write_text(json.dumps(cfg))
+
+    def write_stacked_ls(self, roles):
+        """統括 + 右に縦 1 列（1 人 1 段）の偽の kitty。"""
+        ws = [win(i + 1, r, []) for i, r in enumerate(["lead"] + roles)]
+        ids = [w["id"] for w in ws]
+        right = ids[-1]
+        for i in reversed(ids[1:-1]):
+            right = {"horizontal": False, "one": i, "two": right}
+        tabs = [{"id": 1, "title": "main", "windows": ws, "groups": [{"id": i, "windows": [i]} for i in ids],
+                 "layout_state": {"class": "Splits", "pairs": {"bias": 0.25, "one": ids[0], "two": right}}}]
+        (self.d / "ls.json").write_text(json.dumps([{"id": 1, "wm_class": "kitty-claude", "tabs": tabs}]))
+
+    def three_row_roster(self, extra_sessions=None):
+        roster = plain_roster([{"title": "main", "roles": ["lead", "a", "b", "c"], "rows": [["a"], ["b"], ["c"]]}])
+        roster["sessions"].update(extra_sessions or {})
+        (self.d / "data/roster.json").write_text(json.dumps(roster))
+        return roster
+
+    def test_restore_partial_cuts_to_max_rows(self):
+        self.three_row_roster()
+        self.write_ls([win(1, "lead", []), win(2, "a", [])])
+        self.max_rows_config()
+        out = self.roster("restore", "--dry-run").stdout
+        self.assertIn("並べ直す: claude-view rows 'a,b/c'", out)
+        self.max_rows_config(5)  # 上限より少ない段は名簿のまま
+        self.assertIn("並べ直す: claude-view rows 'a/b/c'", self.roster("restore", "--dry-run").stdout)
+
+    def test_restore_partial_without_max_rows_keeps_three_rows(self):
+        self.three_row_roster()
+        self.write_ls([win(1, "lead", []), win(2, "a", [])])
+        self.assertIn("並べ直す: claude-view rows 'a/b/c'", self.roster("restore", "--dry-run").stdout)
+
+    def test_wake_cuts_to_max_rows(self):
+        roster = plain_roster([{"title": "main", "roles": ["lead", "a", "b"], "rows": [["a"], ["b"]]},
+                               {"title": "standby", "roles": ["c"]}])
+        roster["sessions"]["c"].update(sleeping=True, slept_at=1.0,
+                                       sleep_place={"tab": "main", "row": 2, "col": 0, "alone": True})
+        (self.d / "data/roster.json").write_text(json.dumps(roster))
+        self.write_stacked_ls(["a", "b"])
+        self.assertIn("並べ直す: claude-view rows 'a/b/c'", self.roster("wake", "c", "--dry-run").stdout)
+        self.max_rows_config()
+        self.assertIn("並べ直す: claude-view rows 'a,b/c'", self.roster("wake", "c", "--dry-run").stdout)
+
+    def test_restore_new_kitty_cuts_to_max_rows(self):
+        self.max_rows_config()
+        out, text = self.launch_restore([{"title": "main", "roles": ["lead", "a", "b", "x"], "rows": [["a"], ["b"], ["x"]]},
+                                         {"title": "standby", "roles": ["c", "s1", "s2", "s3"]}])
+        self.assertIn("並べ直す: claude-view rows 'c,a/b,x'", out)  # pinned の c を先頭に 4 人を 2 段
+        self.assertEqual(launch_shape(tab_lines(text, "main"))[:2],
+                         [("lead", None, None), ("c", "--location=vsplit", "--bias=67")])  # セッションファイルも同じ 2 段
+        st = launch_shape(tab_lines(text, "standby"))
+        self.assertEqual([x[0] for x in st if isinstance(x, tuple)], ["s1", "s3", "s2"])  # 2/1 の 2 段で開く
+        self.assertIn(("s3", "--location=hsplit", "--bias=50"), st)
+
+    def test_save_keeps_three_rows_with_max_rows(self):
+        self.max_rows_config()
+        self.write_stacked_ls(["a", "b", "c"])
+        self.roster("save")
+        self.assertEqual(self.saved()["tabs"][0]["rows"], [["a"], ["b"], ["c"]])  # 保存では切り直さない
 
     def start_pane(self, role, sid, model):
         """claude-wait で偽の claude を開いたペインを作り、ls にそのプロセスを載せる。"""

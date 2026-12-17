@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import types
 import unittest
 from pathlib import Path
 
@@ -235,6 +236,106 @@ def load_roster_bin(modname):
     mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
     loader.exec_module(mod)
     return mod
+
+
+class CheckMaxRows(unittest.TestCase):
+    """reboot のあとの照らし合わせ: view.max_rows で切り直した段組みと比べる（偽の kitty の読み取りを差し替える）。"""
+
+    def setUp(self):
+        self.b = load_roster_bin("claude_roster_check_max_rows")
+        self.rost = {"left": "lead", "tabs": [{"title": "main", "roles": ["lead", "a", "b", "c"], "rows": [["a"], ["b"], ["c"]]}],
+                     "sessions": {r: {"session_id": None} for r in ("lead", "a", "b", "c")}}
+
+    def check(self, appeared, rows_now, max_rows, arranged=None):
+        b = self.b
+        b.kitties = lambda: [("sock", [])]
+        b.roles_in = lambda data: set(appeared)
+        b.reboot_panes = lambda data: ([{"role": r, "ps": {}} for r in appeared], None)
+        b._current_roster = lambda data, left, conf: {"tabs": [{"title": "main", "rows": rows_now}]}
+        b.conf_for_check = lambda: {}
+        view = {"pinned": [], "max_rows": max_rows}
+        expect, _, _ = b.reboot_expect(self.rost, {}, [], max_rows)
+        return b.RebootWorker.check(None, self.rost, expect, self.rost["tabs"][0], view, set(), arranged)
+
+    def test_cut_rows_match(self):
+        ok, bad, layout = self.check(["lead", "a", "b", "c"], [["a", "b"], ["c"]], 2)
+        self.assertEqual((sorted(ok), bad, layout), (["a", "b", "c", "lead"], [], None))
+        # 名簿の 3 段のままなら違う（claude-view rows が 2 段にするはず）
+        self.assertIn("段組みが違う", self.check(["lead", "a", "b", "c"], [["a"], ["b"], ["c"]], 2)[2])
+        # 上限なしなら名簿の 3 段と比べる（前と同じ）
+        self.assertIsNone(self.check(["lead", "a", "b", "c"], [["a"], ["b"], ["c"]], None)[2])
+
+    def test_missing_role_is_not_a_layout_difference(self):
+        # b がペインごと現れなかった: 開いた集合で切り直した a,b/c から b を抜いた a/c と比べる（切り直さない）
+        ok, bad, layout = self.check(["lead", "a", "c"], [["a"], ["c"]], 2)
+        self.assertEqual([r for r, _ in bad], ["b"])
+        self.assertIsNone(layout)
+        self.assertEqual(self.b.reboot_expect(self.rost, {}, [], 2)[2], [["a", "b"], ["c"]])
+        # 4 段の名簿: 開いた a,b/c,d から b を抜くと a/c,d。現れた役割で切り直す（a,c/d）と、名簿どおりなのに違うと出る
+        self.rost["tabs"][0].update(roles=["lead", "a", "b", "c", "d"], rows=[["a"], ["b"], ["c"], ["d"]])
+        self.rost["sessions"]["d"] = {"session_id": None}
+        ok, bad, layout = self.check(["lead", "a", "c", "d"], [["a"], ["c", "d"]], 2)
+        self.assertEqual(([r for r, _ in bad], layout), (["b"], None))
+        self.assertIn("段組みが違う", self.check(["lead", "a", "c", "d"], [["a", "c"], ["d"]], 2)[2])
+        # b を restore が開かなかった（動いていて二重に開かない）: 並べた a,c,d で切り直した a,c/d と比べる
+        ok, bad, layout = self.check(["lead", "a", "c", "d"], [["a", "c"], ["d"]], 2, arranged={"lead", "a", "c", "d"})
+        self.assertEqual(([r for r, _ in bad], layout), (["b"], None))
+
+    def worker(self, attempts, appeared, rows_now, max_rows=2):
+        """restore_and_check の試し直しのループを、restore と kitty の読み取りを差し替えて通す。
+
+        attempts: 回ごとに (arranged か None, launch, skipped, 止まるか)。"""
+        b = self.b
+        b.kitties = lambda: [("sock", [])]
+        b.roles_in = lambda data: set(appeared)
+        b.reboot_panes = lambda data: ([{"role": r, "ps": {}} for r in appeared], None)
+        b._current_roster = lambda data, left, conf: {"tabs": [{"title": "main", "rows": rows_now}]}
+        b.conf_for_check = lambda: {}
+        b.envf = lambda name, default: 0
+        # 待ちを飛ばす（time モジュールそのものは変えず、この写しの名前だけを差し替える）
+        b.time = types.SimpleNamespace(**{k: getattr(time, k) for k in dir(time) if not k.startswith("_")})
+        b.time.sleep = lambda s: None
+        calls = []
+
+        def fake_restore(ns, view, conf, rost):
+            arranged, launch, skipped, fail = attempts[len(calls)]
+            calls.append(ns.roles)
+            ns.launched = ns.launched or len(calls) == 1
+            if arranged is not None:
+                ns.arranged = set(arranged)
+            if fail:
+                raise SystemExit(1)
+            return 0, launch, skipped
+        b.restore = fake_restore
+        w = b.RebootWorker.__new__(b.RebootWorker)
+        out = {}
+        for name in ("release_roster_lock", "phase", "test_point", "say", "relay", "desktop"):
+            setattr(w, name, lambda *a, **k: None)
+        w.finish = lambda res: out.update(res)
+        w.wait_new_kitty = lambda exclude, left, expect: "sock"
+        w.before_socks, w.log_path = set(), "/log"
+        rc = w.restore_and_check({"pinned": [], "max_rows": max_rows}, {}, self.rost)
+        return rc, out, calls
+
+    def test_retry_after_launch_keeps_first_arrangement(self):
+        # 1 回目が kitty を起動したあとで止まり、2 回目は足すものが無かった: 1 回目のセッションファイルの並び
+        # （a,b/c）と比べる。前は開いた集合が空になり「段組みが違う（名簿 無し…）」と誤って出していた
+        everyone = ["lead", "a", "b", "c"]
+        rc, out, calls = self.worker([(everyone, [], [], True), (None, [], [], False)],
+                                     everyone, [["a", "b"], ["c"]])
+        self.assertEqual(len(calls), 2)
+        self.assertEqual((rc, out["bad"], out["layout"]), (0, [], None))
+
+    def test_retry_uses_last_arrangement(self):
+        # 2 回目の restore が、ペインの消えた d を抜いて並べ直した（a,b/c,e）。照らし合わせも同じ集合で切り直す
+        self.rost["tabs"][0].update(roles=["lead", "a", "b", "c", "d", "e"], rows=[["a"], ["b"], ["c"], ["d"], ["e"]])
+        self.rost["sessions"].update(d={"session_id": None}, e={"session_id": None})
+        busy = [("e", "いま動いている")]
+        rc, out, calls = self.worker([(["lead", "a", "b", "c", "d"], ["lead", "a", "b", "c", "d"], busy, False),
+                                      (["lead", "a", "b", "c", "e"], ["e"], [], False)],
+                                     ["lead", "a", "b", "c", "e"], [["a", "b"], ["c", "e"]])
+        self.assertEqual(calls, [None, ["e"]])
+        self.assertEqual(([r for r, _ in out["bad"]], out["layout"]), (["d"], None))
 
 
 class MacNotify(unittest.TestCase):
@@ -476,6 +577,22 @@ class Live(unittest.TestCase):
         self.assertNotIn("term", self.log.read_text())
         self.assertEqual(json.loads((self.d / "data/roster.json").read_text())["saved_at"], 1.0)  # 保存もしない
         self.assertFalse(list(self.d.glob("rt/claude-roster/*.json")))
+
+    def test_dry_run_plan_cuts_rows_to_max_rows(self):
+        # 統括のタブが 3 段（a / x / y）で、view.max_rows が 2: 計画の段組みは restore が開く 2 段で出す
+        self.setup_panes()
+        data = json.loads((self.d / "ls.json").read_text())
+        main = data[0]["tabs"][0]
+        main["windows"] += [win(5, "x", [proc(4100005, "bash")], cwd="/x"), win(6, "y", [proc(4100006, "bash")], cwd="/y")]
+        main["groups"] += [{"id": 5, "windows": [5]}, {"id": 6, "windows": [6]}]
+        main["layout_state"]["pairs"] = {"bias": 0.33, "one": 1, "two": {"horizontal": False, "one": 2,
+                                                                         "two": {"horizontal": False, "one": 5, "two": 6}}}
+        (self.d / "ls.json").write_text(json.dumps(data))
+        self.assertIn("段組み a / x / y", self.reboot("--dry-run").stdout)
+        self.config({"max_rows": 2})
+        out = self.reboot("--dry-run").stdout
+        self.assertIn("段組み a,x / y", out)
+        self.assertIsNone(self.kitty.poll())
 
     def test_refuses_when_someone_is_busy(self):
         self.setup_panes(status_a="busy")
