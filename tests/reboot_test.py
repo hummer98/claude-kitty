@@ -164,7 +164,8 @@ class Pure(unittest.TestCase):
         self.assertIn("status=busy", RB.busy_reason("a", run, {"status": "busy"}, ""))
         self.assertIn("claude-roster status", RB.busy_reason("a", run, {"status": "shell"}, ""))
         self.assertIn("claude-state=running", RB.busy_reason("a", run, {"status": "idle"}, "running"))
-        # 待受中（waiting）は、本体もサブエージェントも動いていないときだけ止めてよい（restart の判定は変えない）
+        # 待受中（waiting）は、本体もサブエージェントも動いていないときだけ止めてよい（restart・fork と同じ規則。
+        # lib/roster.py の wait_refusal）
         idle_wait = {"state": "waiting", "waits": {"manual": {"kind": "manual"}}, "main": False, "agents": {}}
         with_agent = dict(idle_wait, agents={"ag1": {"end": None}})
         self.assertIsNone(RB.busy_reason("a", run, {"status": "idle"}, "waiting", idle_wait))
@@ -174,6 +175,18 @@ class Pure(unittest.TestCase):
         self.assertTrue(RB.stop_ok("waiting", dict(with_agent, agents={"ag1": {"end": 5}})))  # 終わったサブエージェント
         self.assertFalse(RB.stop_ok("working", None))
         self.assertIn("claude-state=working", RB.busy_reason("a", run, {"status": "idle"}, "working"))
+        # 判断待ちだけの待受中は止めてよい（resume で戻る）。tag login・許可の確認・問いの途中は断る
+        pend = dict(idle_wait, waits={}, pending={"items": ["A か B か"], "at": 1, "stale": False})
+        self.assertIsNone(RB.busy_reason("a", run, {"status": "idle"}, "waiting", pend))
+        login = dict(idle_wait, waits={"manual:login": {"kind": "manual", "at": 1, "hold": True, "expires": 9e9}})
+        self.assertIn("名前つきの待ち（login）", RB.busy_reason("a", run, {"status": "idle"}, "waiting", login))
+        self.assertFalse(RB.stop_ok("waiting", login))
+        perm = dict(idle_wait, waits={"perm:main:x": {"kind": "permission", "at": 1}})
+        self.assertIn("許可の確認", RB.busy_reason("a", run, {"status": "idle"}, "waiting", perm))
+        ask = dict(idle_wait, waits={"ask:t": {"kind": "ask", "at": 1}})
+        self.assertIn("AskUserQuestion", RB.busy_reason("a", run, {"status": "idle"}, "waiting", ask))
+        # status が idle でなければ、待受中でも断る
+        self.assertIn("status=busy", RB.busy_reason("a", run, {"status": "busy"}, "waiting", idle_wait))
 
     def test_notify_is_silent_and_says_how_to_restore(self):
         which = lambda n: "/bin/" + n  # noqa: E731
@@ -228,7 +241,7 @@ class Pure(unittest.TestCase):
         self.assertIn(f"claude --resume {SID_C}", text)
         self.assertIn("スクロールバック", text)
         self.assertIn("切り離し: systemd-run", text)
-        self.assertIn("待受中（claude-state の waiting）の印は戻らない（会話は戻る）: a", text)
+        self.assertIn("待受中（claude-state の waiting）の手の印は戻らない（会話と判断待ちの一覧は戻る）: a", text)
 
 
 def load_roster_bin(modname):
@@ -878,13 +891,24 @@ class Live(unittest.TestCase):
         base = {"state": "waiting", "waits": {"manual": {"kind": "manual", "agent": None, "at": 1}}, "main": False}
         self.write_state(SID_A, dict(base, agents={"ag1": {"start": 1, "end": None}}))
         r = self.reboot(ok=(3,))
-        self.assertIn("a: 待受中だが、本体か背景のサブエージェントが動いている", r.stderr)
+        self.assertIn("a: idle でない（claude-state=waiting。待受中だが、本体か背景のサブエージェントが動いている）", r.stderr)
         self.assert_untouched()
         # 待受中だけ（サブエージェントも本体も動いていない）なら止めてよい
         self.write_state(SID_A, dict(base, agents={}))
         out = self.reboot("--dry-run").stdout
         self.assertNotIn("実行すると断る", out)
-        self.assertIn("待受中（claude-state の waiting）の印は戻らない（会話は戻る）: a", out)
+        self.assertIn("待受中（claude-state の waiting）の手の印は戻らない（会話と判断待ちの一覧は戻る）: a", out)
+        # 判断待ちの一覧もあれば、待受中の色は resume で戻るので、印の注意には出さない
+        self.write_state(SID_A, dict(base, agents={}, pending={"items": ["A か B か"], "at": 1, "stale": False}))
+        out = self.reboot("--dry-run").stdout
+        self.assertNotIn("実行すると断る", out)
+        self.assertNotIn("手の印は戻らない（会話と判断待ちの一覧は戻る）: a", out)
+        # claude-browser のログイン待ち（tag login）は断る
+        self.write_state(SID_A, dict(base, agents={}, waits={"manual:login": {"kind": "manual", "at": 1, "hold": True,
+                                                                             "expires": 9e9}}))
+        r = self.reboot(ok=(3,))
+        self.assertIn("a: idle でない（claude-state=waiting。名前つきの待ち（login）", r.stderr)
+        self.assert_untouched()
 
     def test_failure_before_config_is_reported(self):
         self.hook("before-config", 11)

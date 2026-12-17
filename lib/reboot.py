@@ -25,23 +25,17 @@ FALLBACK_NAMES = {"PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LANGUAGE"
                   "KITTY_CONFIG_DIRECTORY"}
 FALLBACK_PREFIXES = ("LC_", "XDG_")
 
-IDLE_WORDS = ("", "idle", "done")
-
 
 def stop_ok(word, rec):
-    """reboot で止めてよい claude-state か。空・idle・done はよい。waiting（待受中）は、記録で本体が動いておらず
-    （main が偽）、動いているサブエージェントも無いときだけ（待ちが 1 つでもあると、背景のサブエージェントが
-    動いていても waiting になるため。lib/state.py の derive）。restart は今までどおり IDLE_WORDS だけ。"""
-    if word in IDLE_WORDS:
-        return True
-    if word != "waiting" or not isinstance(rec, dict):
-        return False
-    from state import normalize, running_agents
-    r = normalize(rec)
-    return not r.get("main") and not running_agents(r)
+    """reboot で止めてよい claude-state か。restart と同じ規則（lib/roster.py の wait_refusal）: 空・idle・done はよい。
+    waiting（待受中）は、記録で本体もサブエージェントも動いておらず、待ちが手の待ち（tag なし）と判断待ちだけのとき。"""
+    from roster import wait_refusal
+    return wait_refusal(word, rec) is None
+
 
 NOT_RESTORED = ("ペインの背景のシェルとそのジョブ（claude の背景のタスクを含む）", "ペインのスクロールバック",
-                "claude-browser・claude-show の重ね表示", "claude-state の待受中の印", "claude と claude-wait 以外でペインの前面にいたプロセス",
+                "claude-browser・claude-show の重ね表示", "claude-state の手で付けた待受中の印（判断待ちの一覧は戻る）",
+                "claude と claude-wait 以外でペインの前面にいたプロセス",
                 "kitty のペインの大きさの細かい違い（等分割に戻す）")
 
 
@@ -124,10 +118,10 @@ def busy_reason(role, pane, session_json, state_word, state_rec=None):
     if status != "idle":
         hint = "。背景のシェルが残っているかもしれない（claude-roster status で見る）" if status == "shell" else ""
         return f"{role}: idle でない（status={status}）{hint}"
-    if not stop_ok(state_word, state_rec):
-        if state_word == "waiting":
-            return f"{role}: 待受中だが、本体か背景のサブエージェントが動いている（claude-state の記録）"
-        return f"{role}: idle でない（claude-state={state_word}）"
+    from roster import wait_refusal
+    why = wait_refusal(state_word, state_rec)
+    if why:
+        return f"{role}: idle でない（{why}）"
     return None
 
 
@@ -178,7 +172,7 @@ def plan_lines(sock, kitty_pid, stops, rost, launch, skipped, expected_rows, unr
         out.append(f"名簿に載らない claude（止めるが戻さない。claude --resume {sid or '<ID>'} で手で戻す）: "
                    f"window {wid}{f'（role {role}）' if role else ''} pid {pid}")
     if waiting:
-        out.append("待受中（claude-state の waiting）の印は戻らない（会話は戻る）: " + ", ".join(waiting))
+        out.append("待受中（claude-state の waiting）の手の印は戻らない（会話と判断待ちの一覧は戻る）: " + ", ".join(waiting))
     out.append("戻らないもの: " + "、".join(NOT_RESTORED))
     if method:
         out.append(f"切り離し: {method}")

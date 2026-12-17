@@ -804,6 +804,65 @@ class Carry(unittest.TestCase):
         self.assertNotEqual(R.signature(a), R.signature(b))
 
 
+# 待受中の記録の形（lib/state.py）。手の待ち（claude-state waiting、tag なし）で、本体もサブエージェントも止まっている
+ASKED = {"state": "waiting", "waits": {"manual": {"kind": "manual", "agent": None, "at": 1}}, "main": False, "agents": {}}
+PENDING = {"items": ["色は A・B のどちらにしますか"], "at": 1, "stale": False}
+
+
+def asked(**kw):
+    return json.loads(json.dumps(dict(ASKED, **kw)))
+
+
+class WaitRefusal(unittest.TestCase):
+    """待受中（claude-state の waiting）のうち、同じ会話を開き直してよいもの（restart・fork・reboot で共通）。"""
+
+    def test_idle_words_and_working(self):
+        for w in ("", "idle", "done"):
+            self.assertIsNone(R.wait_refusal(w, None), w)
+        self.assertIn("claude-state=working", R.wait_refusal("working", asked()))
+
+    def test_plain_question_and_pending_pass(self):
+        self.assertIsNone(R.wait_refusal("waiting", asked()))
+        self.assertIsNone(R.wait_refusal("waiting", asked(waits={}, pending=PENDING)))  # 判断待ちだけ
+        self.assertIsNone(R.wait_refusal("waiting", asked(pending=PENDING)))
+        self.assertIsNone(R.wait_refusal("waiting", asked(agents={"ag1": {"end": 5}})))  # 終わったサブエージェント
+        # 前の版の記録（state と reason だけ）は、本体が動いていないか分からないので断る（normalize が main を真にする）
+        self.assertIn("本体か", R.wait_refusal("waiting", {"state": "waiting", "reason": "manual"}))
+
+    def test_running_or_unknown_refused(self):
+        self.assertIn("本体か背景のサブエージェントが動いている", R.wait_refusal("waiting", asked(main=True)))
+        self.assertIn("本体か背景のサブエージェントが動いている",
+                      R.wait_refusal("waiting", asked(agents={"ag1": {"start": 1, "end": None}})))
+        self.assertIn("記録が読めず", R.wait_refusal("waiting", None))
+
+    def test_kinds_that_stay_refused(self):
+        login = {"kind": "manual", "agent": None, "at": 1, "hold": True, "expires": 9e9}
+        self.assertIn("名前つきの待ち（login）", R.wait_refusal("waiting", asked(waits={"manual:login": login})))
+        self.assertIn("名前つきの待ち（deploy）",
+                      R.wait_refusal("waiting", asked(waits={"manual:deploy": {"kind": "manual", "at": 1}})))
+        # ふつうの手の待ちと一緒でも、ほかの種類が 1 つあれば断る
+        both = asked(waits={"manual": ASKED["waits"]["manual"], "manual:login": login})
+        self.assertIn("login", R.wait_refusal("waiting", both))
+        self.assertIn("AskUserQuestion", R.wait_refusal("waiting", asked(waits={"ask:t1": {"kind": "ask", "at": 1}})))
+        perm = {"perm:main:abc": {"kind": "permission", "agent": None, "at": 1, "tool": "Bash"}}
+        self.assertIn("許可の確認", R.wait_refusal("waiting", asked(waits=perm)))
+        note = {"note:elicitation_dialog:main": {"kind": "notify", "agent": None, "at": 1}}
+        self.assertIn("許可の確認か入力の求め", R.wait_refusal("waiting", asked(waits=note)))
+        self.assertIn("分からない待ち（zzz）", R.wait_refusal("waiting", asked(waits={"x": {"kind": "zzz"}})))
+        self.assertIn("claude-relay", R.wait_refusal("waiting", asked(waits={}, relay={"at": 1})))
+        # 手の待ちの鍵でも、印（hold）なら断る（期限つきでツールが外す印）
+        self.assertIn("名前つきの待ち",
+                      R.wait_refusal("waiting", asked(waits={"manual": dict(ASKED["waits"]["manual"], hold=True)})))
+
+    def test_wait_mark_lost(self):
+        self.assertTrue(R.wait_mark_lost(asked()))
+        self.assertFalse(R.wait_mark_lost(asked(pending=PENDING)))  # 判断待ちが戻るので、待受中の色も戻る
+        self.assertTrue(R.wait_mark_lost(asked(pending=dict(PENDING, stale=True))))  # 決め直し待ちは待受中に数えない
+        self.assertFalse(R.wait_mark_lost(asked(waits={}, pending=PENDING)))
+        self.assertFalse(R.wait_mark_lost(None))
+        self.assertFalse(R.wait_mark_lost({"state": "idle"}))
+
+
 class Restart(unittest.TestCase):
     def pane(self, **kw):
         p = {"state": "running", "session_id": SID_A, "front_pid": 12, "waiter_pid": 101}
@@ -824,7 +883,22 @@ class Restart(unittest.TestCase):
         self.assertIn("claude-roster status", R.restart_refusal("a", self.pane(), dict(sj, status="shell"), "idle", False, w))
         self.assertNotIn("claude-roster status", R.restart_refusal("a", self.pane(), dict(sj, status="busy"), "idle", False, w))
         self.assertIn("claude-state=working", R.restart_refusal("a", self.pane(), sj, "working", False, w))
-        self.assertIn("claude-state=waiting", R.restart_refusal("a", self.pane(), sj, "waiting", False, w))
+        self.assertIn("claude-state=waiting", R.restart_refusal("a", self.pane(), sj, "waiting", False, w))  # 記録が無い
+        # 待受中（ふつうの問いの待ち・判断待ち）は、本体が idle なら通す。working・status が idle でないときは断る
+        self.assertIsNone(R.restart_refusal("a", self.pane(), sj, "waiting", False, w, state_rec=asked()))
+        self.assertIsNone(R.restart_refusal("a", self.pane(), sj, "waiting", False, w, state_rec=asked(waits={}, pending=PENDING)))
+        self.assertIn("status=busy", R.restart_refusal("a", self.pane(), dict(sj, status="busy"), "waiting", False, w,
+                                                       state_rec=asked()))
+        self.assertIn("status=waiting", R.restart_refusal("a", self.pane(), dict(sj, status="waiting"), "waiting", False, w,
+                                                          state_rec=asked()))
+        self.assertIn("claude-state=working", R.restart_refusal("a", self.pane(), sj, "working", False, w, state_rec=asked()))
+        self.assertIn("サブエージェント", R.restart_refusal("a", self.pane(), sj, "waiting", False, w, state_rec=asked(main=True)))
+        login = {"manual:login": {"kind": "manual", "at": 1, "hold": True, "expires": 9e9}}
+        self.assertIn("login", R.restart_refusal("a", self.pane(), sj, "waiting", False, w, state_rec=asked(waits=login)))
+        perm = {"perm:main:abc": {"kind": "permission", "at": 1}}
+        self.assertIn("許可の確認", R.restart_refusal("a", self.pane(), sj, "waiting", False, w, state_rec=asked(waits=perm)))
+        # 待受中でも、claude-wait から開かれていなければ断る（ほかの確認は変わらない）
+        self.assertIn("claude-wait", R.restart_refusal("a", self.pane(), sj, "waiting", False, None, state_rec=asked()))
         self.assertIn("claude-wait", R.restart_refusal("a", self.pane(), sj, "idle", False, None))
         self.assertIn("claude-wait", R.restart_refusal("a", self.pane(), sj, "idle", False, {"pid": 5}))
         self.assertIn("claude-wait", R.restart_refusal("a", self.pane(waiter_pid=None), sj, "idle", False, w))
@@ -876,6 +950,9 @@ class Restart(unittest.TestCase):
         self.assertIn("status=busy", R.parked_front_refusal("a", dict(front, status="busy"), ""))
         self.assertIn("status=None", R.parked_front_refusal("a", None, ""))
         self.assertIn("claude-state=waiting", R.parked_front_refusal("a", front, "waiting"))
+        self.assertIsNone(R.parked_front_refusal("a", front, "waiting", asked()))
+        self.assertIn("サブエージェント", R.parked_front_refusal("a", front, "waiting", asked(main=True)))
+        self.assertIn("status=busy", R.parked_front_refusal("a", dict(front, status="busy"), "waiting", asked()))
         self.assertTrue(R.parked_front_same(front, dict(front, status="busy")))
         self.assertFalse(R.parked_front_same(front, dict(front, sessionId=SID_N)))
         self.assertFalse(R.parked_front_same(front, dict(front, parkedJobId=None)))
@@ -1034,6 +1111,9 @@ class Sleep(unittest.TestCase):
         self.assertIn("常時表示", R.sleep_refusal("a", "lead", ["a"], e, pane, sj, "idle", force=True))
         self.assertIn("idle でない", R.sleep_refusal("a", "lead", [], e, pane, dict(sj, status="busy"), "idle"))
         self.assertIn("claude-state=working", R.sleep_refusal("a", "lead", [], e, pane, sj, "working"))
+        # 待受中は断ったまま（ペインを閉じるので、ユーザーへの問いが画面から消える）。--force で省く
+        self.assertIn("claude-state=waiting", R.sleep_refusal("a", "lead", [], e, pane, sj, "waiting"))
+        self.assertIsNone(R.sleep_refusal("a", "lead", [], e, pane, sj, "waiting", force=True))
         self.assertIsNone(R.sleep_refusal("a", "lead", [], e, pane, dict(sj, status="busy"), "working", force=True))
         self.assertIn("動いていない", R.sleep_refusal("a", "lead", [], e, dict(pane, state="shell"), sj, "", force=True))
         self.assertIn("見つからない", R.sleep_refusal("a", "lead", [], e, pane, None, "", force=True))
@@ -1145,6 +1225,15 @@ class Fork(unittest.TestCase):
         self.assertIn("idle でない", ok(session_json=dict(sj, status="busy")))
         self.assertIn("claude-roster status", ok(session_json=dict(sj, status="shell")))
         self.assertIn("claude-state=working", ok(state_word="working"))
+        # 待受中の元: 本体が idle で、ふつうの問いの待ち・判断待ちなら分けられる（元は止めない）
+        self.assertIsNone(ok(state_word="waiting", state_rec=asked()))
+        self.assertIsNone(ok(state_word="waiting", state_rec=asked(waits={}, pending=PENDING)))
+        self.assertIn("claude-state=waiting", ok(state_word="waiting"))  # 記録が無い
+        self.assertIn("サブエージェント", ok(state_word="waiting", state_rec=asked(main=True)))
+        self.assertIn("status=busy", ok(session_json=dict(sj, status="busy"), state_word="waiting", state_rec=asked()))
+        self.assertIn("AskUserQuestion", ok(state_word="waiting", state_rec=asked(waits={"ask:t": {"kind": "ask", "at": 1}})))
+        self.assertIn("login", ok(state_word="waiting",
+                                  state_rec=asked(waits={"manual:login": {"kind": "manual", "at": 1, "hold": True}})))
         self.assertIn("見つからない", ok(session_json=None))
         self.assertIn("もう使われている", ok(new="lead"))
         self.assertIn("もう使われている", ok(new="zz", taken={"zz"}))  # 寝ている・名簿だけの役割も taken に入る
@@ -1944,6 +2033,71 @@ json.dump({{"waiter_pid": pid, "wait_id": {SID_A!r}, "session_id": {SID_A!r}, "c
         self.assertIn("claude-wait から開かれていない", r.stderr)
         self.assertEqual(self.lines(), [f"start {SID_A} model=opus cwd={self.d / 'work'}"])  # 一度も止めていない
         self.assertFalse((self.d / "rt/claude-wait" / f"{SID_A}.next").exists())
+
+    def write_state(self, sid, rec):
+        d = self.d / "rt/claude-state"
+        d.mkdir(exist_ok=True)
+        (d / f"{sid}.json").write_text(json.dumps(dict(rec, session_id=sid)))
+
+    def test_restart_waiting_for_answer_is_reopened(self):
+        # 問いを残して手を止めた（claude-state waiting）セッション: 何も実行していないので開き直す
+        p, front = self.start_pane("a", SID_A, "opus")
+        self.pane_ls(p, front)
+        self.write_state(SID_A, asked())
+        out = self.roster("restart", "a", "--model", "haiku").stdout
+        self.assertIn("待受中の手の印（claude-state waiting）は、開き直すと外れる", out)
+        self.assertIn("開き直した", out)
+        self.assertEqual(self.lines(), [f"start {SID_A} model=opus cwd={self.d / 'work'}", f"term {SID_A}",
+                                        f"start {SID_A} model=haiku cwd={self.d / 'work'}"])
+
+    def test_restart_waiting_with_pending_has_no_mark_note(self):
+        p, front = self.start_pane("a", SID_A, "opus")
+        self.pane_ls(p, front)
+        self.write_state(SID_A, asked(pending=PENDING))  # 判断待ちは resume で戻るので、待受中の色も戻る
+        out = self.roster("restart", "a", "--dry-run").stdout
+        self.assertNotIn("開き直すと外れる", out)
+        self.assertIn("を止めて", out)
+
+    def test_restart_refuses_waiting_kinds_that_stay(self):
+        p, front = self.start_pane("a", SID_A, "opus")
+        self.pane_ls(p, front)
+        cases = [(asked(waits={"manual:login": {"kind": "manual", "at": 1, "hold": True, "expires": 9e9}}),
+                  "名前つきの待ち（login）"),
+                 (asked(waits={"perm:main:x": {"kind": "permission", "at": 1}}), "許可の確認"),
+                 (asked(main=True), "本体か背景のサブエージェントが動いている"),
+                 ({"state": "working", "main": True}, "claude-state=working")]
+        for rec, why in cases:
+            self.write_state(SID_A, rec)
+            r = self.roster("restart", "a", ok=(3,))
+            self.assertIn(why, r.stderr)
+        # sessions の status が idle でなければ、ふつうの問いの待ちでも断る
+        self.write_state(SID_A, asked())
+        f = self.d / "sessions" / f"{front}.json"
+        f.write_text(json.dumps(dict(json.loads(f.read_text()), status="busy")))
+        r = self.roster("restart", "a", ok=(3,))
+        self.assertIn("idle でない（status=busy）", r.stderr)
+        self.assertEqual(self.lines(), [f"start {SID_A} model=opus cwd={self.d / 'work'}"])  # 一度も止めていない
+        self.assertFalse((self.d / "rt/claude-wait" / f"{SID_A}.next").exists())
+
+    def test_restart_recheck_uses_the_same_waiting_rule(self):
+        # 1 回目の確認は待受中（ふつうの問い）で通り、止める直前に許可の確認が出た: やめる
+        p, front = self.start_pane("a", SID_A, "opus")
+        self.pane_ls(p, front)
+        self.write_state(SID_A, asked())
+        sf = self.d / "rt/claude-state" / f"{SID_A}.json"
+        perm = dict(asked(waits={"perm:main:x": {"kind": "permission", "at": 1}}), session_id=SID_A)
+        self.recheck_hook(f"json.dump({perm!r}, open({str(sf)!r}, 'w'))\n")
+        r = self.roster("restart", "a", ok=(3,))
+        self.assertIn("止める直前に状態が変わった", r.stderr)
+        self.assertEqual(self.lines(), [f"start {SID_A} model=opus cwd={self.d / 'work'}"])
+        self.assertFalse((self.d / "rt/claude-wait" / f"{SID_A}.next").exists())
+        # 1 回目は idle、止める直前に待受中（ふつうの問い）になった: 同じ規則なので止めて開き直す
+        sf.write_text(json.dumps({"state": "idle", "session_id": SID_A}))
+        waiting = dict(asked(), session_id=SID_A)
+        self.recheck_hook(f"json.dump({waiting!r}, open({str(sf)!r}, 'w'))\n")
+        out = self.roster("restart", "a").stdout
+        self.assertIn("開き直した", out)
+        self.assertEqual(self.lines()[1:], [f"term {SID_A}", f"start {SID_A} model=opus cwd={self.d / 'work'}"])
 
     # -- 背景に移った会話（← や /bg）の restart --
 

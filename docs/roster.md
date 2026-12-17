@@ -9,11 +9,11 @@ claude-roster save                 # いまの名簿を保存して表示する�
 claude-roster status               # 名簿といまの差（いない役割・ID が変わった役割・別のフォルダにいる役割）と、2 時間を超えて続く背景のシェル
 claude-roster restore              # 名簿の役割のうち、いないものを開いて並べ直す（kitty が無ければ kitty ごと）
 claude-roster restore dev-a        # その役割だけ開く
-claude-roster restart dev-a --model sonnet   # 1 人を、同じペインで開き直す（idle のときだけ）
+claude-roster restart dev-a --model sonnet   # 1 人を、同じペインで開き直す（idle か、何も実行せず人の返事を待っているときだけ）
 claude-roster sleep dev-a          # 1 人を寝かせる（claude を止めてペインを閉じ、名簿に残す。idle のときだけ）
 claude-roster wake dev-a           # 寝かせた役割を開き直し、同じ会話を resume する
 claude-roster fork dev-a dev-b     # dev-a の会話を分けて、新しい役割 dev-b のペインで開く（dev-a はそのまま）
-claude-roster reboot [--dry-run]   # kitty ごと起動し直して元に戻す（kitty の中の claude が自分で呼べる。全員が idle のときだけ）
+claude-roster reboot [--dry-run]   # kitty ごと起動し直して元に戻す（kitty の中の claude が自分で呼べる。全員が idle か、人の返事を待っているときだけ）
 claude-roster show [--from FILE]   # 名簿の中身
 ```
 
@@ -112,17 +112,37 @@ systemctl --user daemon-reload && systemctl --user enable --now claude-roster-sa
 1 人を同じペインで開き直す。send-text と send-key は使わず、SIGTERM と claude-wait の「続きの指示」で行う。
 
 1. 設定の `view.guard` のプロセス（全画面のアプリなど）が動いていれば、前面かどうかにかかわらず止めない（exit 2。`--dry-run` は注意を出して計画を見せる）。
-2. そのペインの claude が idle であること: `~/.claude/sessions` の `status` が `idle`、かつ `claude-state get` が空・idle・done（exit 3）。
+2. そのペインの claude が idle であること: `~/.claude/sessions` の `status` が `idle`、かつ `claude-state get` が空・idle・done、
+   または下の「開き直してよい待受中」（exit 3）。
    背景のシェル（終わらない待ちのループなど）が残っていると `status` は `shell` のままになる。そのときは断りの文に
    「claude-roster status で見る」を添える（`status` は 2 時間を超えて続く背景のシェルを pid・経過時間・コマンドの先頭で出す。
    [waitfor.md](waitfor.md#長く続く背景のシェルを見る)）。
 3. その claude が、続きの指示に対応した claude-wait（`$XDG_RUNTIME_DIR/claude-wait/<ID>.waiter` の pid と、claude の親の pid が一致）から
    開かれていること。そうでなければ止めない（止めてもシェルに戻るだけなので）。
-4. `$XDG_RUNTIME_DIR/claude-wait/<ID>.next` に cwd・モデル・claude-wait の pid・時刻を書き、止める直前にもう一度 idle と保護するプロセスを確認してから
+4. `$XDG_RUNTIME_DIR/claude-wait/<ID>.next` に cwd・モデル・claude-wait の pid・時刻を書き、止める直前にもう一度 idle（2 と同じ規則）と保護するプロセスを確認してから
    SIGTERM を送る。モデルは `--model` > 名簿、フォルダは `--cwd` > 名簿。
 5. claude-wait は claude が終わったあと、自分宛て（pid が一致）で 5 分以内の `.next` があれば消して読み、シェルに戻らずに、
    その cwd とモデルで、指示の中の ID（いまの会話。/clear のあとは claude-wait の引数の ID と違う）を resume し直す
    （前のプロセスが確実に終わるのを待ってから）。`.waiter` と `.next` の名前は claude-wait の引数の ID。
+
+開き直してよい待受中（restart・fork の SRC・reboot で同じ。`lib/roster.py` の `wait_refusal`）: claude-state が waiting でも、
+何も実行しておらず人の返事を待っているだけなら、同じ会話を resume するので通す。claude-state の記録で、本体が動いておらず
+（`main` が偽）、動いているサブエージェントも無く（待ちが 1 つでもあると、背景のサブエージェントが動いていても waiting になる）、
+待ちが次のものだけのとき:
+
+| 待ち | 開き直すか | 理由 |
+|---|---|---|
+| 手で付けた「問いを残した」（`claude-state waiting`、tag なし） | 通す | 問いは会話の中にあり、resume で戻る。待受中の印は resume で外れる（下） |
+| 判断待ちの一覧（pending） | 通す | resume の SessionStart で一覧が戻り、待受中の色とタブの「●」も戻る（SessionEnd で記録が消えても残しておいた一覧を戻す） |
+| tag つきの手の待ち（`claude-browser login wait` の `login` など） | 断る | 背景で動くツールが付け外しする印。開き直すと、ツールの待ちと食い違いうる |
+| 許可の確認・AskUserQuestion・入力の求め（elicitation） | 断る | その場の画面の上の問い。開き直すと消える（その間はたいてい本体も動いている扱いで、そちらでも断る） |
+| 別の端末から届いて渡していない知らせ（claude-relay） | 断る | 開き直すと印が外れる |
+| 記録が読めない・前の版の記録（本体が動いていないか分からない） | 断る | |
+
+`~/.claude/sessions` の `status` が `idle` でなければ、待受中でも断る（許可の確認が出ている最中などを通さないため）。
+resume の SessionStart は待ち（waits）を空にし、判断待ちの一覧だけを戻すので、判断待ちが無い（か決め直し待ちの）ときは、
+手で付けた待受中の印（色・「●」）は開き直すと外れる。restart はその前に「注意: … 開き直すと外れる」を出し、reboot は計画に役割を出す。
+`sleep` はペインを閉じてユーザーへの問いが画面から消えるので、待受中はいままでどおり断る（`--force` で省く）。
 6. 止まらなければ（既定 30 秒）、続きの指示を消す（あとで人が /exit したときに勝手に開き直さない）。
 
 フォルダとモデルの既定: `--cwd` > 名簿（名簿の ID がいまの ID と同じときだけ）> いまのフォルダ。`--model` > 名簿（同じ条件）>
@@ -217,7 +237,7 @@ kitty そのものを終わらせて起動し直し、元の配置・会話に�
 | 切り離して動かす手段が無い | 3 |
 | 統括（`view.left`）のペインが kitty に無い（段組みを名簿に残せないので） | 3 |
 | 背景セッション（kind=bg）の claude がいる（`--allow-bg` で、restart と同じく JSON の pid を止める） | 3 |
-| 呼んだ claude 以外に idle でない claude がいる（判定は restart と同じだが、claude-state の waiting（待受中）は、claude-state の記録で本体が動いておらず（`main` が偽）、動いているサブエージェントも無いときだけ止めてよいに数える。待ちが 1 つでもあると、背景のサブエージェントが動いていても waiting になるため。理由を 1 人 1 行で出す）。`--wait 秒` はその秒数まで全員の idle を待つ。`--force` は進める | 3 |
+| 呼んだ claude 以外に idle でない claude がいる（判定は restart と同じ。claude-state の waiting（待受中）は、restart の「開き直してよい待受中」なら止めてよいに数える。理由を 1 人 1 行で出す）。`--wait 秒` はその秒数まで全員の idle を待つ。`--force` は進める | 3 |
 | 対象の kitty が無い（kitty ごと開くのは `restore`）・kitty が複数あって決められない（`--to` で指定） | 1 |
 
 呼んだ claude は、自分の祖先のプロセスのうち `~/.claude/sessions` にある pid（見つからなければ `$CLAUDE_PID`）。
@@ -246,7 +266,7 @@ kitty の外から呼んだときは呼んだ claude がいないので、作業
    作業プロセスが始まった印を確認してから戻る。印が来ないまま「起こせなかった」と戻るときは、取り消しの印
    （`reboot-*.cancel`）を置いてからロックを放すので、遅れて始まった作業プロセスは何もせずに終わる。
 4. 作業プロセス:
-   1. 呼んだ claude がターンを終えるのを待つ（`status` が idle で、claude-state が空・idle・done、または上の条件の waiting。最大 600 秒。
+   1. 呼んだ claude がターンを終えるのを待つ（`status` が idle で、claude-state が空・idle・done、または restart の「開き直してよい待受中」。最大 600 秒。
       `$CLAUDE_ROSTER_REBOOT_CALLER_WAIT`）。終えなければやめる（`--force` なら進む）。
    2. 保護するプロセスと、全員（呼んだ claude も）の idle をもう一度確認する（`--wait` の秒数まで待つ）。だめならやめる。
    3. 名簿のロックを持ち（自動の保存が途中の名簿を書かないように）、名簿をもう一度保存する。
@@ -286,7 +306,7 @@ kitty の外から呼んだときは呼んだ claude がいないので、作業
 
 | 戻る | 戻らない |
 |---|---|
-| 名簿の役割のペイン（タブ・統括のタブの段組み・等分割・`view.pinned`）、フォルダ、モデル、会話（同じ ID を resume）、`config_dir`、寝ている役割は寝たまま。会話に付いているもの（タスクリスト・会話の中で登録した cron）は resume で戻る（cron は Linux で 1 回確認: 一覧に残り、次の時刻に発火した） | ペインの背景のシェルとそのジョブ（claude の背景のタスクを含む）、スクロールバック、`claude-browser`・`claude-show` の重ね表示、claude-state の待受中（waiting）の印（計画に役割を出す。会話は戻る）、claude と claude-wait 以外でペインの前面にいたプロセス、名簿に載らない claude（止めるだけ）、保存の前からペインが無かった役割 |
+| 名簿の役割のペイン（タブ・統括のタブの段組み・等分割・`view.pinned`）、フォルダ、モデル、会話（同じ ID を resume）、`config_dir`、寝ている役割は寝たまま。会話に付いているもの（タスクリスト・会話の中で登録した cron・claude-state の判断待ちの一覧と、それによる待受中の印）は resume で戻る（cron は Linux で 1 回確認: 一覧に残り、次の時刻に発火した） | ペインの背景のシェルとそのジョブ（claude の背景のタスクを含む）、スクロールバック、`claude-browser`・`claude-show` の重ね表示、claude-state の手で付けた待受中（waiting）の印（判断待ちの一覧が無い役割を計画に出す。会話と判断待ちの一覧は戻る）、claude と claude-wait 以外でペインの前面にいたプロセス、名簿に載らない claude（止めるだけ）、保存の前からペインが無かった役割 |
 
 ### 失敗したときに手で戻す
 
@@ -311,7 +331,7 @@ kitty は動いていて一部だけ欠けているときも同じ `claude-roste
 1. 断る（exit 3）: NEW の名前が英数字とハイフン以外（先頭は英数字。フォルダの名前と `-n` になるので、名簿の名前の決まりより狭い）・
    SRC と同じ・すでに使われている（kitty のペインか名簿にいる。寝ている・ペインの無い役割も）。SRC が名簿にも kitty にもいない。
    SRC の claude が動いていれば idle のときだけ（restart と同じ判定: `~/.claude/sessions` の `status` が `idle`、`claude-state get` が
-   空・idle・done）。ターンの途中で分けると、NEW がやりかけのターンを持って始まるため。SRC が動いていない（寝ている・ペインが無い・
+   空・idle・done、または restart の「開き直してよい待受中」。SRC は止めないので、問いの画面も消えない）。ターンの途中で分けると、NEW がやりかけのターンを持って始まるため。SRC が動いていない（寝ている・ペインが無い・
    シェルに戻った）なら名簿の ID で分ける。その ID がどこかで開かれていれば断る。claude-wait が待っているだけのペインも断る。
    NEW のフォルダが、名簿か kitty にいるほかの役割（SRC を含む）のフォルダと同じときも断る（2 人が同じメモリと同じ会話記録の
    置き場に書くため。パスは realpath でそろえる）。フォルダが分からない・名前に制御文字があるときも exit 3。

@@ -4,15 +4,18 @@
   claude-roster save [--auto]                       いまの名簿を保存する（世代を残す。--auto はタイマー用）
   claude-roster restore [ROLE...] [--from FILE] [--dry-run] [--include-absent] [--include-sleeping] [--force]
                                                     名簿の役割のうち、kitty にいないものを開いて並べ直す
-  claude-roster restart ROLE [--model M] [--cwd DIR] 1 人を起動し直す（idle のときだけ。保護するプロセスが動いている間はしない）
+  claude-roster restart ROLE [--model M] [--cwd DIR] 1 人を起動し直す（idle か、何も実行せず人の返事を待っている待受中のときだけ。
+                                                    保護するプロセスが動いている間はしない）
   claude-roster sleep ROLE [--force] [--dry-run]    1 人を寝かせる（claude を止めてペインを閉じ、名簿に残す。idle のときだけ）
   claude-roster wake ROLE [--dry-run]               寝かせた役割を開き直し、同じ会話を resume する
   claude-roster fork SRC NEW [--cwd DIR] [--model M] [--prompt TEXT | --prompt-file FILE] [--dry-run] [--force]
-                                                    SRC の会話を分けて（--fork-session）、NEW のペインで開く（SRC は idle のときだけ。SRC には触らない）
+                                                    SRC の会話を分けて（--fork-session）、NEW のペインで開く（SRC は idle か、restart と同じ待受中の
+                                                    ときだけ。SRC には触らない）
   claude-roster reboot [--wait 秒] [--force] [--dry-run] [--allow-bg]
                                                     kitty ごと起動し直す（保存 → 全員を止める → kitty を終わらせる → restore →
                                                     戻ったかを確認して知らせる。続きは切り離した作業プロセスが、呼んだ claude の
-                                                    ターンが終わってから行う。idle でない claude がいれば断る）
+                                                    ターンが終わってから行う。idle でない claude がいれば断る。人の返事を待っているだけの
+                                                    待受中は restart と同じく通す）
   claude-roster status                              名簿といまの差
   claude-roster show                                名簿の中身（1 行 1 人）
   共通: --to SOCKET（kitty を指定）
@@ -657,10 +660,14 @@ def cmd_restart(args, view, conf):
     if pane and pane.get("front_pid") and waiter and ppid_of(pane["front_pid"]) != waiter["pid"]:
         waiter = None
     # 背景の会話には claude-state の記録が作られない（KITTY_WINDOW_ID が無い）ので、そちらは空になり status で見る。
-    # 前面（古い ID）も idle であること（記録の status と claude-state の両方）
-    why = R.restart_refusal(args.role, pane, sj, state_word(sid) if sid else "", False, waiter)
+    # 前面（古い ID）も idle であること（記録の status と claude-state の両方）。待受中は、何も実行しておらず
+    # 人の返事を待っているだけなら通す（R.wait_refusal。開き直しても同じ会話を resume する）
+    word, rec = state_info(sid) if sid else ("", None)
+    why = R.restart_refusal(args.role, pane, sj, word, False, waiter, state_rec=rec)
+    front_rec = None
     if not why and bg:
-        why = R.parked_front_refusal(args.role, front_sj, state_word(old_sid))
+        front_word, front_rec = state_info(old_sid)
+        why = R.parked_front_refusal(args.role, front_sj, front_word, front_rec)
     if why:
         die(why, 3)
     target = R.stop_target(pane, sj, sessions, allow_bg=args.allow_bg or bool(bg))
@@ -696,6 +703,9 @@ def cmd_restart(args, view, conf):
     else:
         print(f"{args.role}: {sid[:8]} を止めて、{cwd} / モデル {model or '既定'} で開き直す（pid {target}"
               f"{'、背景セッションの host' if sj.get('kind') == 'bg' else ''}）")
+    if R.wait_mark_lost(rec) or R.wait_mark_lost(front_rec):
+        # resume の SessionStart は待ち（waits）を空にし、判断待ちの一覧だけを戻す（lib/state.py）
+        print(f"注意: {args.role} の待受中の手の印（claude-state waiting）は、開き直すと外れる（会話の問いはそのまま）")
     if args.dry_run:
         return 0
     nxt = RT / "claude-wait" / f"{wait_id}.next"
@@ -720,15 +730,14 @@ def cmd_restart(args, view, conf):
     front_st = start_time(front) if bg and front else None  # 前面を、host のあとで同じプロセスか比べる
     now = live_sessions()
     again = next((s for s in now if s.get("sessionId") == sid), None)
-    word = state_word(sid)
-    changed = (st is None or not again or again.get("status") != "idle" or (word and word not in ("idle", "done"))
+    changed = (st is None or not again or again.get("status") != "idle" or R.wait_refusal(*state_info(sid)) is not None
                or guard_running(view["guard"]))
     if bg and not changed:
         # 背景に移った会話: host が同じ pid のまま、前面も同じプロセス・同じ会話・claude-wait の子で idle のまま
         front_now = next((s for s in now if s.get("pid") == front), None)
         changed = (again.get("pid") != target or front_st is None or ppid_of(front) != waiter["pid"]
                    or not R.parked_front_same(front_sj, front_now)
-                   or R.parked_front_refusal(args.role, front_now, state_word(old_sid)) is not None)
+                   or R.parked_front_refusal(args.role, front_now, *state_info(old_sid)) is not None)
     if changed:
         nxt.unlink(missing_ok=True)
         die("止める直前に状態が変わったのでやめた", 3)
@@ -1047,8 +1056,8 @@ def cmd_fork(args, view, conf):
     sid = (pane or {}).get("session_id")
     taken = roles_in(data) | set((rost or {}).get("sessions", {}))
     busy = busy_sessions(sessions)
-    word = state_word(sid) if sid and (pane or {}).get("state") == "running" else ""
-    why = R.fork_refusal(src, new, entry, pane, sj, word, taken, busy)
+    word, rec = state_info(sid) if sid and (pane or {}).get("state") == "running" else ("", None)
+    why = R.fork_refusal(src, new, entry, pane, sj, word, taken, busy, rec)
     if why:
         die(why, 3)
     src_sid = R.fork_source_sid(pane, entry)
@@ -1229,7 +1238,7 @@ def reboot_panes(data):
 
 
 def state_info(sid):
-    """(claude-state get の 1 語, claude-state の記録か None)。記録は waiting のときだけ読む（RB.stop_ok）。"""
+    """(claude-state get の 1 語, claude-state の記録か None)。記録は waiting のときだけ読む（R.wait_refusal）。"""
     word = state_word(sid) if sid else ""
     rec = None
     if word == "waiting":
@@ -1447,8 +1456,9 @@ def cmd_reboot(args, view, conf):
     elsewhere = {sid: w for sid, w in busy_sessions(sessions).items() if sid not in pane_ids(panes)}
     launch, skipped, rows = reboot_expect(new, elsewhere, view["pinned"], view.get("max_rows"))
     order = sorted(stops, key=lambda s: (s["pid"] == caller, s["role"] == left))
+    # 開き直すと待受中の手の印が外れる役割（判断待ちの一覧は resume で戻るので、それだけの待受中は出さない）
     waiting = [p["role"] or f"window {p['wid']}" for p in panes if p["ps"].get("state") == "running"
-               and p["ps"].get("session_id") and state_word(p["ps"]["session_id"]) == "waiting"]
+               and p["ps"].get("session_id") and R.wait_mark_lost(state_info(p["ps"]["session_id"])[1])]
     for line in RB.plan_lines(sock, kpid, [(s["role"], s["sid"], s["pid"]) for s in order], new, launch, skipped,
                               rows, unrostered, caller_role, methods[0][0], waiting):
         print(line)
@@ -1983,7 +1993,8 @@ def main(argv=None):
     p.add_argument("--force", action="store_true", help="保護する窓が前面でも開く（restore と同じ）")
     p.add_argument("--dry-run", action="store_true")
     p = sub.add_parser("reboot", parents=[common])
-    p.add_argument("--wait", type=float, default=0.0, help="idle でない claude がいるとき、全員の idle を待つ秒数")
+    p.add_argument("--wait", type=float, default=0.0,
+                   help="idle でない claude がいるとき、全員の idle を待つ秒数（人の返事を待っているだけの待受中は idle に数える）")
     p.add_argument("--force", action="store_true", help="idle でない claude がいても進める")
     p.add_argument("--allow-bg", action="store_true", help="背景セッション（kind=bg）も止める（実物では確認していない）")
     p.add_argument("--dry-run", action="store_true")

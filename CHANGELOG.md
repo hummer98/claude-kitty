@@ -16,6 +16,10 @@
 - 設定 `view.max_rows`（1 以上の整数か `null`。既定 `null`）: `claude-view equalize --balance`（キー `ctrl+shift+l` の `--window` つきも、統括のタブ・統括のいないタブ・`view.leads` のタブのどれでも）は、段の数がこの値を超えていれば、読む順のまま max_rows 段に切り直す（上が多め、差は 1 まで）。段の数を保ったまま切り直す作りのため、kitty がペインを新しい段として入れたときや縦に積んだタブで、3 段・4 段のまま等分になっていた（利用者「自動レイアウト時に、1列4行になったり、3行になったりするんですが、基本的に2行にしてほしいんですよね」）。段を増やすことはしない。`null`・無いときは今までどおり。`rows`・`restore`・`pair`・`add`・`--balance` の無い `equalize` には効かない。誤った値（0・負・文字列・小数・真偽値）は設定の誤りとして断る。
 - `claude-roster` の `restore`・`wake`・`reboot` も `view.max_rows` に従う: 名簿の統括のタブの段組みが上限を超えていれば、読む順のまま上限の段に切り直して開く・並べ直す（上限以下の段組みは名簿のまま。6/4 を 5/5 にしない）。kitty ごと開くとき、統括のいないタブ（standby・`view.leads` のタブ）も縦 1 列でなく上限の段までに組む（`2` なら 5 人 → 3/2）。名簿に 3 段で残っていると、開き直すたびに 3 段に戻っていたため（利用者「復元のときも2段にそろえてください」）。`reboot` のあとの照らし合わせも切り直した段組みと比べる。名簿に保存する段組みは切り直さない。`view.max_rows` が無いときは今までどおり（[docs/roster.md](docs/roster.md)）。
 
+### 変更
+
+- `claude-roster restart`・`fork`（SRC の確認）・`reboot`: claude-state が待受中（waiting）でも、何も実行しておらず人の返事を待っているだけなら通す（`~/.claude/sessions` の `status` が `idle` で、claude-state の記録で本体もサブエージェントも動いておらず、待ちが手で付けた「問いを残した」（`claude-state waiting`、tag なし）と判断待ちの一覧（pending）だけのとき）。問いを 1 つ残して手を止めたセッションのモデルを替えようとすると「idle でない（claude-state=waiting）」で断られ、restart には確認を省く指定も無かったため（利用者「何も実行してないんですから」）。同じ会話を resume するので、問いと判断待ちの一覧は戻る（判断待ちがあれば待受中の色とタブの「●」も戻る）。手で付けた待受中の印は resume で外れるので、restart は「注意: … 開き直すと外れる」を出す。止める直前の確認も同じ規則。tag つきの手の待ち（`claude-browser login wait` の `login` など）・許可の確認・AskUserQuestion・入力の求め・渡していない claude-relay の知らせ・読めない記録は、今までどおり断る。`reboot` は今まで、待受中なら待ちの種類を見ずに止めていたが、これらの種類を断るようになった。`sleep` は今までどおり待受中を断る（[docs/roster.md](docs/roster.md#restart)）。
+
 ### 修正
 
 - `claude-roster restore`（kitty ごと開くとき）のセッションファイルで、入力先を移す `focus_matching_window var:role=<役割>` が、名前の一部が同じほかの役割（`dev` に対する `dev-2`、統括 `main` に対する `main-2` など）にも当たりえた。kitty の `var:` の照合は正規表現の部分一致のため。`var:role=^<役割>$`（名前の中の記号はエスケープ）にして、役割の名前全体にだけ当てる。取り違えると、統括のタブを割る位置がずれていた（最後の `claude-view rows` でそろうが、統括のいないタブはそのまま残る）。
