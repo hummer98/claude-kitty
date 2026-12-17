@@ -123,7 +123,9 @@
     "account_labels": {},
     "tabbar_window": "seven_day",
     "tabbar_accounts": "all",
-    "tabbar_current": true
+    "tabbar_current": true,
+    "tabbar_separator": " ┃ ",
+    "tabbar_separator_color": 250
   },
   "waits": {
     "enabled": true,

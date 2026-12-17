@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+### 変更
+
+- タブバーの使用量: アカウントの間に区切りの記号を出す（既定は太い縦線を空白で挟んだ ` ┃ `、色はライトグレー = 256 色の 250。古い値の灰 244 とは別の色）。空白 2 つだけでは、アカウントの切れ目が分かりにくかったため。記号は `statusline.tabbar_separator`、色は `statusline.tabbar_separator_color` で変えられる（`"tabbar_separator": "  "` で前の見た目に戻る）。アカウントが 1 つなら出さない。区切りの幅も数えるので、前はぎりぎり入っていた幅では短い形（`A 41% ┃ B 12%`）になる。誤った値は、タブバーは既定で出し、`claude-kitty doctor` の「設定: statusline」が NG（[docs/config.md](docs/config.md#statuslineclaude-statusline-ステータス行)）。
+
 ### 修正
 
 - タブバーの使用量: `CLAUDE_SECURESTORAGE_CONFIG_DIR` でログインを替えたとき、値を前のアカウントの欄に書いていた。その置き場の `.claude.json` に accountUuid があれば先に読む（無ければ今までどおり）。読むのは毎回新しいプロセスの claude-statusline だけなので、上げればすぐ効く（kitty の起動し直しは要らない）。

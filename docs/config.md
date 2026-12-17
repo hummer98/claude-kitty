@@ -263,6 +263,8 @@ hook は `tools/install.sh --hooks=lang` と明示したときだけ入ります
 | `tabbar_window` | `"seven_day"` | タブバーに出す窓（`"seven_day"` か `"five_hour"`）。% の色は `weekly_thresholds` / `weekly_colors` を使う（文字の色そのものは変えられない） |
 | `tabbar_accounts` | `"all"` | タブバーに出すアカウント。`"all"` は記録にある全部、`"labeled"` は `account_labels` に名前を書いたアカウントだけ（いまログインしているアカウントでも、名前が無ければ出さない。名前が 1 つも当たらなければ右に何も出さない）。記録（`usage_accounts_file`）には、どちらでも全部を残す。`"all"` / `"labeled"` 以外は誤り |
 | `tabbar_current` | `true` | `false` で、いまログインしているアカウントを明るい色と太字で見分ける表示をやめ、全部を同じ明るい色・太字なしで出す（灰色も使わない。% の色は `weekly_thresholds` / `weekly_colors` のまま）。`true` / `false` 以外（`null` も）は誤り |
+| `tabbar_separator` | `" \u2503 "` | タブバーのアカウントの間の区切り（既定は太い縦線 `┃` を空白で挟んだもの）。そのまま出す（`"  "` で前の空白 2 つに戻る）。アカウントが 1 つなら出さない。幅は短い形に切り替える判断に入る。1〜8 文字の文字列で、空文字列・制御文字（タブ・改行など）・文字列以外は誤り |
+| `tabbar_separator_color` | `250` | `tabbar_separator` の色（256 色の番号 0〜255。既定はライトグレーで、ほかのアカウントの古い値の灰 `244` と見分ける）。整数以外（`null`・`true` も）は誤り |
 
 - 設定が壊れていれば、既定で出したうえで、行の末尾に「設定の誤り（claude-kitty doctor）」と出す（`claude-kitty doctor` の「設定: statusline」が NG）。`state` が壊れていても同じ（`name: true` のときの名前の色は既定に戻す）。
 - `name: true` のときの名前の色は `state.colors.<状態>.name`、`sub: N` の色は `state.subagent_colors.running`（claude-state と同じ設定）。

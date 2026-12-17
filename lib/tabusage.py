@@ -2,7 +2,7 @@
 
 1 台で 2 つのアカウントに交互にログインして使うとき、どちらに何 % 残っていて、いつ戻るかを、タブバーの右でいつでも見るため。
 
-  A 2d4h 41.2%  B 6d1h 88%
+  A 2d4h 41.2% ┃ B 6d1h 88%
 
 記録（write_accounts。設定 statusline.usage_accounts_file、既定 $XDG_STATE_HOME/claude-kitty/usage-accounts.json）:
 
@@ -43,7 +43,10 @@
   - 設定 statusline.tabbar_accounts が "labeled" なら、account_labels に名前のあるアカウントだけを出す（記録は全部残す）。
   - 戻る時刻を過ぎた窓は、古い % を出さずに「reset」。値がまだ無いアカウントは「-」。
   - % の色は週の使用量と同じ（statusline.usage_color = weekly_thresholds / weekly_colors。ほかの側も同じ色）。
+  - アカウントの間（先頭・末尾には出さない）に区切り（設定 statusline.tabbar_separator、既定「 ┃ 」）を
+    statusline.tabbar_separator_color（既定 250）で出す。
   - 幅が足りなければ、残り時間を省いた短い形（「A 41%」）、それでも入らなければ何も出さない（タブを優先）。
+    幅は区切りも含めて数える。
 """
 import json
 import math
@@ -59,7 +62,6 @@ from statusline import (SAME_WINDOW_SEC, USAGE_KEEP_SEC, USAGE_WINDOWS, _epoch, 
 VERSION = 4
 ACCOUNTS_NAME = "usage-accounts.json"
 SAME_PCT = 0.05       # (a) で「% が同じ」とみる差（写しなら同じ値。小数 1 桁の表示で別の値は別とみる）
-SEP = "  "
 RESET_MARK = "reset"   # 戻る時刻を過ぎた（正確な値は次の応答まで分からないので、0% とは書かない）
 NONE_MARK = "-"        # まだ値を見ていない
 STALE_COLOR = 244      # ほかの側（最後に見た値）の灰。SGR 2（薄く）は描き方しだいで見えないので、色で指す
@@ -427,12 +429,14 @@ def items(doc, conf, now):
 
 
 def pieces(doc, conf, now, short=False):
-    """[(文字, (太字か, 色))] の並び。色は FG（kitty の foreground）か 256 色の番号か None（区切りの空白）。"""
+    """[(文字, (太字か, 色))] の並び。色は FG（kitty の foreground）か 256 色の番号。"""
     out = []
+    sep = conf.get("tabbar_separator", DEFAULT_STATUSLINE["tabbar_separator"])
+    sep_style = (False, conf.get("tabbar_separator_color", DEFAULT_STATUSLINE["tabbar_separator_color"]))
     mark = conf.get("tabbar_current", True)  # false: いまの側を見分けない（全部 FG・太字なし。灰は使わない）
     for n, it in enumerate(items(doc, conf, now)):
         if n:
-            out.append((SEP, (False, None)))
+            out.append((sep, sep_style))
         cur = it["current"] if mark else False
         base = FG if cur or not mark else STALE_COLOR
         out.append((it["label"], (cur, base)))

@@ -114,16 +114,17 @@ claude-waits add usage-5h-back --role main --repeat --expires never --every 2m \
 1 台で 2 つの Claude のアカウントに交互にログインして使う（同じ `~/.claude`。片方の週の枠が尽きそうになったら、もう片方に切り替える）ときに、どちらに何 % 残っていて、いつ戻るかを、kitty のタブバーの右の余白に右寄せで出します。
 
 ```
- dev-a   dev-b                                   A 2d4h 41.2%  B 6d1h 88%
+ dev-a   dev-b                                   A 2d4h 41.2% ┃ B 6d1h 88%
 ```
 
 - アカウントごとに「名前 残り時間 %」。残り時間と % の形は、ステータス行の週の使用量と同じです。窓は設定 `statusline.tabbar_window`（既定は 7 日）。
 - 並びは名前の順で固定（切り替えても左右は入れ替わりません）。
+- アカウントの間に区切り（既定は太い縦線 `┃` を空白で挟んだもの、ライトグレー = 256 色の 250）を出します。記号は `statusline.tabbar_separator`、色は `statusline.tabbar_separator_color` で変えられます（前の空白 2 つに戻すなら `"tabbar_separator": "  "`）。アカウントが 1 つなら出しません。
 - 設定 `statusline.tabbar_current` が `true`（既定）のとき、いまログインしているアカウント（`.claude.json` の側）は明るい色（kitty の `foreground`）で、名前が太字。ほかのアカウントは「最後に見た値」なので灰色（256 色の 244）です。`false` にすると見分けず、全部を明るい色・太字なしで出します（灰色も使いません）。
 - 出すアカウントは設定 `statusline.tabbar_accounts` で選びます。`"all"`（既定）は記録にある全部、`"labeled"` は `account_labels` に名前を書いたアカウントだけです（下の「名前」）。
 - 戻る時刻を過ぎた窓は、古い % を出さずに `reset`（正確な値は、そのアカウントで次の応答を受けるまで分かりません）。まだ値を見ていないアカウントは `-`。
 - % の色はステータス行の週の使用量と同じ（`weekly_thresholds` / `weekly_colors`。既定は 86 % から橙、96 % から赤）。ほかの側でも同じ色にします（見落とさないことを先に）。
-- タブが多くて右に入らないときは、残り時間を省いた短い形（`A 41%  B 88%`）、それでも入らなければ何も出しません（タブを優先）。
+- タブが多くて右に入らないときは、残り時間を省いた短い形（`A 41% ┃ B 88%`。区切りの幅も含めて数えます）、それでも入らなければ何も出しません（タブを優先）。
 - `tabbar_accounts`・`tabbar_current` が誤った値のとき（ほかの statusline の項目の誤りも同じ）は、タブバーは statusline の設定を全部既定にして出します（全部のアカウントを出し、いまの側を見分け、名前も `A`・`B`…）。誤りは `claude-kitty doctor` の「設定: statusline」の行で分かります。
 
 ### 記録（usage-accounts.json）

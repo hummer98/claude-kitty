@@ -497,12 +497,15 @@ DEFAULT_STATUSLINE = {"name": False, "context": True, "context_thresholds": [200
                       "weekly_roles": ["left"], "weekly_thresholds": [85, 95], "weekly_colors": [208, 196],
                       "waits": True, "usage_file": True, "usage_warn_percent": 96,
                       "usage_accounts_file": True, "account_labels": {}, "tabbar_window": "seven_day",
-                      "tabbar_accounts": "all", "tabbar_current": True}
+                      "tabbar_accounts": "all", "tabbar_current": True,
+                      "tabbar_separator": " \u2503 ", "tabbar_separator_color": 250}
 USAGE_WINDOWS = ("seven_day", "five_hour")
 # タブバーに出すアカウント: all = 記録の全部、labeled = account_labels に名前のあるものだけ
 # （置き場を分けて同時に何個ものアカウントを使う端末で、見たいものだけに絞るため）
 TABBAR_ACCOUNTS = ("all", "labeled")
 ACCOUNT_LABEL_MAX = 16  # タブバーの右の余白は狭いので、名前は短く（2 アカウントで 40 桁ほどに収めたい）
+# アカウントの間の区切り。既定は太い縦線（細い │ は読みにくい）を、古い値の灰（244）と別のライトグレーで出す
+TABBAR_SEPARATOR_MAX = 8
 
 
 def _color_steps(sl, key, lo, hi, path):
@@ -521,7 +524,7 @@ def _color_steps(sl, key, lo, hi, path):
 def load_statusline_config(env, path=None):
     """claude-statusline の設定 {"name", "context", "context_thresholds", "context_colors", "weekly_roles",
     "weekly_thresholds", "weekly_colors", "waits", "usage_file", "usage_warn_percent", "usage_accounts_file", "account_labels",
-    "tabbar_window", "tabbar_accounts", "tabbar_current"} を返す（weekly_roles の "left" は view.left に置き換える。account_labels の鍵は小文字にそろえる）。
+    "tabbar_window", "tabbar_accounts", "tabbar_current", "tabbar_separator", "tabbar_separator_color"} を返す（weekly_roles の "left" は view.left に置き換える。account_labels の鍵は小文字にそろえる）。
 
       {"statusline": {"weekly_roles": ["left", "ops"], "context_thresholds": [150000, 300000]}}
 
@@ -592,6 +595,14 @@ def load_statusline_config(env, path=None):
     tc = sl.get("tabbar_current", DEFAULT_STATUSLINE["tabbar_current"])
     if not isinstance(tc, bool):  # null も誤り（name と同じ）
         raise ValueError(f"{path} の statusline.tabbar_current は true / false: {tc!r}")
+    ts = sl.get("tabbar_separator", DEFAULT_STATUSLINE["tabbar_separator"])
+    # 空文字列はアカウントが詰まって切れ目が消えるので誤り（前の見た目は "  "）。制御文字はタブバーの描き方を崩す
+    if not (isinstance(ts, str) and 0 < len(ts) <= TABBAR_SEPARATOR_MAX and ts.isprintable()):
+        raise ValueError(f"{path} の statusline.tabbar_separator は 1〜{TABBAR_SEPARATOR_MAX} 文字の文字列"
+                         f"（制御文字を除く。前の空白 2 つは \"  \"）: {ts!r}")
+    tsc = sl.get("tabbar_separator_color", DEFAULT_STATUSLINE["tabbar_separator_color"])
+    if not (isinstance(tsc, int) and not isinstance(tsc, bool) and 0 <= tsc <= 255):
+        raise ValueError(f"{path} の statusline.tabbar_separator_color は 0〜255 の数（256 色の番号）: {tsc!r}")
     wp = sl.get("usage_warn_percent", DEFAULT_STATUSLINE["usage_warn_percent"])
 
     def pct_ok(x):
@@ -601,7 +612,7 @@ def load_statusline_config(env, path=None):
         raise ValueError(f"{path} の statusline.usage_warn_percent は 0〜100 の数か、"
                          f"{{\"seven_day\": 96, \"five_hour\": 90}} の形: {wp!r}")
     out.update(usage_accounts_file=af, account_labels={k.lower(): v.strip() for k, v in labels.items()}, tabbar_window=tw,
-               tabbar_accounts=ta, tabbar_current=tc)
+               tabbar_accounts=ta, tabbar_current=tc, tabbar_separator=ts, tabbar_separator_color=tsc)
     out.update(usage_warn_percent=dict(wp) if isinstance(wp, dict) else wp, usage_file=uf, name=nm, context=c, context_thresholds=ct, context_colors=cc, weekly_thresholds=wt, weekly_colors=wc, waits=wa,
                weekly_roles=list(dict.fromkeys(left if x == "left" else x for x in roles)))
     return out

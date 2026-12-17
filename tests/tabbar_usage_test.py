@@ -635,14 +635,14 @@ class Render(unittest.TestCase):
     def test_current_and_stale(self):
         d = doc(UB, (UA, 41.23, NOW + LEFT), (UB, 12, NOW + 6 * 86400 + 3600))
         ps = self.r(d)
-        self.assertEqual(TU.plain(ps), "A 2d4h 41.2%  B 6d1h 12%")
+        self.assertEqual(TU.plain(ps), "A 2d4h 41.2% ┃ B 6d1h 12%")
         # A は最後に見た値: 灰（244）。B はいまのアカウント: kitty の foreground でラベルが太字。SGR 2（薄く）には頼らない
         G, FG = TU.STALE_COLOR, TU.FG
         self.assertEqual(G, 244)
-        self.assertEqual(ps, [("A", (False, G)), (" 2d4h 41.2%", (False, G)), ("  ", (False, None)),
+        self.assertEqual(ps, [("A", (False, G)), (" 2d4h 41.2%", (False, G)), (" ┃ ", (False, 250)),
                               ("B", (True, FG)), (" 6d1h 12%", (False, FG))])
         self.assertEqual([TU.sgr(st, "38;2;1;2;3") for _, st in ps],
-                         ["0;38;5;244", "0;38;5;244", "0", "0;1;38;2;1;2;3", "0;38;2;1;2;3"])
+                         ["0;38;5;244", "0;38;5;244", "0;38;5;250", "0;1;38;2;1;2;3", "0;38;2;1;2;3"])
         self.assertNotIn(";2m", TU.as_ansi(ps))
         self.assertTrue(TU.as_ansi(ps).endswith("\033[0m"))
 
@@ -654,7 +654,7 @@ class Render(unittest.TestCase):
 
     def test_reset_passed_and_no_value(self):
         d = doc(UA, (UA, None, None), (UB, 99, NOW - 1))
-        self.assertEqual(TU.plain(self.r(d)), "A -  B reset")
+        self.assertEqual(TU.plain(self.r(d)), "A - ┃ B reset")
         self.assertNotIn("99", TU.plain(self.r(d)))
         self.assertEqual([st for _, st in self.r(d)][-1], (False, TU.STALE_COLOR))  # 戻った窓の古い % で色を付けない
 
@@ -670,11 +670,11 @@ class Render(unittest.TestCase):
 
     def test_labels_from_config_and_fixed_order(self):
         d = doc(UA, (UA, 10, NOW + LEFT), (UB, 20, NOW + LEFT))
-        self.assertEqual(TU.plain(self.r(d, account_labels={"0b0b": "1st", "0a0a": "2nd"})), "1st 2d4h 20%  2nd 2d4h 10%")
+        self.assertEqual(TU.plain(self.r(d, account_labels={"0b0b": "1st", "0a0a": "2nd"})), "1st 2d4h 20% ┃ 2nd 2d4h 10%")
         # 切り替えても左右は入れ替わらない
         d["current"] = UB
-        self.assertEqual(TU.plain(self.r(d, account_labels={"0b0b": "1st", "0a0a": "2nd"})), "1st 2d4h 20%  2nd 2d4h 10%")
-        self.assertEqual(TU.plain(self.r(d)), "A 2d4h 10%  B 2d4h 20%")
+        self.assertEqual(TU.plain(self.r(d, account_labels={"0b0b": "1st", "0a0a": "2nd"})), "1st 2d4h 20% ┃ 2nd 2d4h 10%")
+        self.assertEqual(TU.plain(self.r(d)), "A 2d4h 10% ┃ B 2d4h 20%")
         # 長く合う鍵が勝つ。設定の無いアカウントは初めて見た順の文字のまま（ほかに名前を付けても詰めない）
         self.assertEqual(TU.labels(d, {"0b0b": "x", "0b0b0b0b-2222": "y"}), {UA: "A", UB: "y"})
         self.assertEqual(TU.labels(d, {"0a0a": "main"}), {UA: "main", UB: "B"})
@@ -686,10 +686,10 @@ class Render(unittest.TestCase):
 
     def test_narrow_width(self):
         d = doc(UB, (UA, 41.23, NOW + LEFT), (UB, 12, NOW + 6 * 86400 + 3600))
-        full = "A 2d4h 41.2%  B 6d1h 12%"
+        full = "A 2d4h 41.2% ┃ B 6d1h 12%"
         self.assertEqual(TU.plain(self.r(d, avail=len(full))), full)
-        self.assertEqual(TU.plain(self.r(d, avail=len(full) - 1)), "A 41%  B 12%")
-        self.assertEqual(self.r(d, avail=len("A 41%  B 12%") - 1), [])
+        self.assertEqual(TU.plain(self.r(d, avail=len(full) - 1)), "A 41% ┃ B 12%")
+        self.assertEqual(self.r(d, avail=len("A 41% ┃ B 12%") - 1), [])
         self.assertEqual(self.r(d, avail=0), [])
         self.assertLessEqual(len(full), 40)
 
@@ -739,7 +739,7 @@ class TabbarSettings(unittest.TestCase):
         d = self.four()
         explicit = TU.render(d, self.c(tabbar_accounts="all", tabbar_current=True), NOW, 200)
         self.assertEqual(TU.render(d, self.c(), NOW, 200), explicit)
-        self.assertEqual(TU.plain(explicit), "A 2d4h 10%  D -  home 2d4h 30%  work 2d4h 20%")
+        self.assertEqual(TU.plain(explicit), "A 2d4h 10% ┃ D - ┃ home 2d4h 30% ┃ work 2d4h 20%")
 
     def test_labeled_shows_only_named_accounts(self):
         d = self.four()
@@ -747,7 +747,7 @@ class TabbarSettings(unittest.TestCase):
         c = self.c(tabbar_accounts="labeled")
         self.assertEqual([(it["label"], it["current"]) for it in TU.items(d, c, NOW)], [("home", False), ("work", True)])
         ps = TU.render(d, c, NOW, 200)
-        self.assertEqual(TU.plain(ps), "home 2d4h 30%  work 2d4h 20%")
+        self.assertEqual(TU.plain(ps), "home 2d4h 30% ┃ work 2d4h 20%")
         self.assertEqual(ps[3][1], (True, TU.FG))  # いまの側の見分けは今までどおり
         self.assertEqual(d, before)  # 記録は書き換えない
         # 長く合う鍵が勝つ（labels と同じ規則）
@@ -765,7 +765,7 @@ class TabbarSettings(unittest.TestCase):
     def test_labeled_hides_current_without_name(self):
         d = self.four(current=UA)
         c = self.c(tabbar_accounts="labeled")
-        self.assertEqual(TU.plain(TU.render(d, c, NOW, 200)), "home 2d4h 30%  work 2d4h 20%")
+        self.assertEqual(TU.plain(TU.render(d, c, NOW, 200)), "home 2d4h 30% ┃ work 2d4h 20%")
         self.assertFalse(any(it["current"] for it in TU.items(d, c, NOW)))
 
     def test_current_false_draws_all_alike(self):
@@ -778,8 +778,8 @@ class TabbarSettings(unittest.TestCase):
         warn = {196, 208}
         for (t, (_, c_on)), (_, (_, c_off)) in zip(on, off):
             with self.subTest(t=t):
-                if c_on is None:
-                    self.assertIsNone(c_off)  # 区切り
+                if t == DEFAULT_STATUSLINE["tabbar_separator"]:
+                    self.assertEqual(c_off, c_on)  # 区切りの色は見分けの設定によらない
                 elif c_on in warn:
                     self.assertEqual(c_off, c_on)  # しきい値の色は同じ
                 else:
@@ -792,8 +792,68 @@ class TabbarSettings(unittest.TestCase):
     def test_both_settings_together(self):
         d = self.four(current=UB)
         ps = TU.render(d, self.c(tabbar_accounts="labeled", tabbar_current=False), NOW, 200)
-        self.assertEqual(ps, [("home", (False, TU.FG)), (" 2d4h 30%", (False, TU.FG)), ("  ", (False, None)),
+        self.assertEqual(ps, [("home", (False, TU.FG)), (" 2d4h 30%", (False, TU.FG)), (" ┃ ", (False, 250)),
                               ("work", (False, TU.FG)), (" 2d4h 20%", (False, TU.FG))])
+
+
+class Separator(unittest.TestCase):
+    """アカウントの間の区切り（statusline.tabbar_separator / tabbar_separator_color）。"""
+
+    def two(self):
+        return doc(UB, (UA, 41.23, NOW + LEFT), (UB, 12, NOW + 6 * 86400 + 3600))
+
+    def seps(self, ps, sep=" ┃ "):
+        return [st for t, st in ps if t == sep]
+
+    def test_default_is_heavy_bar_in_light_grey(self):
+        self.assertEqual((DEFAULT_STATUSLINE["tabbar_separator"], DEFAULT_STATUSLINE["tabbar_separator_color"]), (" \u2503 ", 250))
+        self.assertNotEqual(DEFAULT_STATUSLINE["tabbar_separator_color"], TU.STALE_COLOR)  # 古い値の灰とは別の色
+        ps = TU.render(self.two(), conf(), NOW, 200)
+        self.assertEqual(TU.plain(ps), "A 2d4h 41.2% ┃ B 6d1h 12%")
+        self.assertEqual(self.seps(ps), [(False, 250)])
+        self.assertIn("\033[0;38;5;250m ┃ ", TU.as_ansi(ps))
+
+    def test_three_accounts_two_separators_none_at_ends(self):
+        d = doc(UB, (UA, 10, NOW + LEFT), (UB, 20, NOW + LEFT), (UC2, 30, NOW + LEFT))
+        for short in (False, True):
+            with self.subTest(short=short):
+                ps = TU.pieces(d, conf(), NOW, short)
+                self.assertEqual(len(self.seps(ps)), 2)
+                self.assertNotEqual(ps[0][0], " ┃ ")
+                self.assertNotEqual(ps[-1][0], " ┃ ")
+        self.assertEqual(TU.plain(TU.render(d, conf(), NOW, 200)), "A 2d4h 10% ┃ B 2d4h 20% ┃ C 2d4h 30%")
+
+    def test_one_account_has_no_separator(self):
+        for short in (False, True):
+            ps = TU.pieces(doc(UA, (UA, 10, NOW + LEFT)), conf(), NOW, short)
+            self.assertNotIn("┃", TU.plain(ps))
+            self.assertEqual(len(ps), 2)
+        # labeled で 1 つに絞られたときも出さない
+        c = conf(tabbar_accounts="labeled", account_labels={"0b0b": "work"})
+        self.assertEqual(TU.plain(TU.render(self.two(), c, NOW, 200)), "work 6d1h 12%")
+
+    def test_custom_separator_and_color(self):
+        ps = TU.render(self.two(), conf(tabbar_separator=" / ", tabbar_separator_color=33), NOW, 200)
+        self.assertEqual(TU.plain(ps), "A 2d4h 41.2% / B 6d1h 12%")
+        self.assertEqual(self.seps(ps, " / "), [(False, 33)])
+        # "  " で前と同じ空白 2 つに戻せる
+        ps = TU.render(self.two(), conf(tabbar_separator="  "), NOW, 200)
+        self.assertEqual(TU.plain(ps), "A 2d4h 41.2%  B 6d1h 12%")
+
+    def test_separator_width_counts_toward_short_form(self):
+        d = self.two()
+        old_full = "A 2d4h 41.2%  B 6d1h 12%"  # 前の区切り（空白 2 つ）ならぎりぎり収まった幅
+        self.assertEqual(TU.plain(TU.render(d, conf(tabbar_separator="  "), NOW, len(old_full))), old_full)
+        # 既定の区切りは 1 桁広いので、同じ幅では短い形に切り替わる
+        self.assertEqual(TU.plain(TU.render(d, conf(), NOW, len(old_full))), "A 41% ┃ B 12%")
+        # 全角の区切りは 2 桁と数える
+        wide = conf(tabbar_separator="｜")
+        self.assertEqual(TU.plain(TU.render(d, wide, NOW, len("A 41%｜B 12%") + 1)), "A 41%｜B 12%")
+        self.assertEqual(TU.render(d, wide, NOW, len("A 41%｜B 12%")), [])
+
+    def test_heavy_bar_is_one_column(self):
+        # ┃ は East Asian Width が Ambiguous。kitty の wcswidth は 1 桁と数えるので、外の数え方も 1 桁にそろえる
+        self.assertEqual(TU.text_width(" ┃ "), 3)
 
 
 class Config(Env):
@@ -816,7 +876,11 @@ class Config(Env):
                {"account_labels": {"0a0a": "x", "0A0A": "y"}},
                {"tabbar_window": "week"}, {"usage_accounts_file": "rel.json"}, {"usage_accounts_file": 1},
                {"tabbar_accounts": "some"}, {"tabbar_accounts": 1}, {"tabbar_accounts": None}, {"tabbar_accounts": ["all"]},
-               {"tabbar_accounts": "Labeled"}, {"tabbar_current": "no"}, {"tabbar_current": 0}, {"tabbar_current": None}]
+               {"tabbar_accounts": "Labeled"}, {"tabbar_current": "no"}, {"tabbar_current": 0}, {"tabbar_current": None},
+               {"tabbar_separator": 1}, {"tabbar_separator": None}, {"tabbar_separator": True}, {"tabbar_separator": ["|"]},
+               {"tabbar_separator": ""}, {"tabbar_separator": " \t "}, {"tabbar_separator": "x" * 9},
+               {"tabbar_separator_color": 256}, {"tabbar_separator_color": -1}, {"tabbar_separator_color": True},
+               {"tabbar_separator_color": None}, {"tabbar_separator_color": "250"}, {"tabbar_separator_color": 250.0}]
         for sl in bad:
             with self.subTest(sl=sl):
                 self.cfg.write_text(json.dumps({"statusline": sl}))
@@ -836,6 +900,24 @@ class Config(Env):
                 self.cfg.write_text(json.dumps({"statusline": {key: v}}))
                 with self.assertRaisesRegex(ValueError, f"statusline\\.{key} は"):
                     load_statusline_config(self.env)
+
+    def test_tabbar_separator_values(self):
+        self.cfg.write_text(json.dumps({"statusline": {"tabbar_separator": "  ", "tabbar_separator_color": 0}}))
+        for c in (load_statusline_config(self.env), TU.load_conf(self.env)):
+            self.assertEqual((c["tabbar_separator"], c["tabbar_separator_color"]), ("  ", 0))
+        self.cfg.write_text(json.dumps({"statusline": {"tabbar_separator": " | ", "tabbar_separator_color": 255}}, ensure_ascii=False))
+        c = load_statusline_config(self.env)
+        self.assertEqual((c["tabbar_separator"], c["tabbar_separator_color"]), (" | ", 255))
+        self.cfg.write_text("{}")
+        c = load_statusline_config(self.env)
+        self.assertEqual((c["tabbar_separator"], c["tabbar_separator_color"]), (" ┃ ", 250))
+        for key, v in (("tabbar_separator", ""), ("tabbar_separator", 1), ("tabbar_separator_color", 256),
+                       ("tabbar_separator_color", False)):
+            with self.subTest(key=key, v=v):
+                self.cfg.write_text(json.dumps({"statusline": {key: v}}))
+                with self.assertRaisesRegex(ValueError, f"statusline\\.{key} は"):
+                    load_statusline_config(self.env)
+                self.assertEqual(TU.load_conf(self.env)[key], DEFAULT_STATUSLINE[key])  # タブバーは既定で出す
 
     def test_broken_config_falls_back_to_defaults_for_display(self):
         self.cfg.write_text("{broken")
@@ -947,7 +1029,7 @@ class TabBarSkin(Env):
         s, ends = self.draw()
         line = s.line()
         self.assertTrue(line.startswith(" t1   t2  "))
-        self.assertRegex(line, r"A \d+d\d+h 41\.2%  B \d+d\d+h 12% $")  # 最後の桁は空ける
+        self.assertRegex(line, r"A \d+d\d+h 41\.2% ┃ B \d+d\d+h 12% $")  # 最後の桁は空ける
         self.assertEqual(s.cursor.x, 59)  # kitty はカーソルの桁から右を消す: 空けた最後の桁だけ
         self.assertEqual(ends, [4, 9])    # タブの範囲（クリックの当たり）は右の文字を含めない
         self.assertEqual(s.sgr[-1], "0")
@@ -971,7 +1053,7 @@ class TabBarSkin(Env):
 
     def test_short_form_then_nothing_when_narrow(self):
         s, _ = self.draw(columns=27)
-        self.assertEqual(s.line(), " t1   t2" + " " * 6 + "A 41%  B 12% ")  # 空き 14 桁（27 - 最後の 1 - タブ 10 - 間 2）
+        self.assertEqual(s.line(), " t1   t2" + " " * 5 + "A 41% ┃ B 12% ")  # 空き 14 桁（27 - 最後の 1 - タブ 10 - 間 2）
         s, _ = self.draw(columns=20)
         self.assertEqual(s.line().rstrip(), " t1   t2")
 
