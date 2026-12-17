@@ -237,6 +237,50 @@ def load_roster_bin(modname):
     return mod
 
 
+class CheckMaxRows(unittest.TestCase):
+    """reboot のあとの照らし合わせ: view.max_rows で切り直した段組みと比べる（偽の kitty の読み取りを差し替える）。"""
+
+    def setUp(self):
+        self.b = load_roster_bin("claude_roster_check_max_rows")
+        self.rost = {"left": "lead", "tabs": [{"title": "main", "roles": ["lead", "a", "b", "c"], "rows": [["a"], ["b"], ["c"]]}],
+                     "sessions": {r: {"session_id": None} for r in ("lead", "a", "b", "c")}}
+
+    def check(self, appeared, rows_now, max_rows, opened=None):
+        b = self.b
+        b.kitties = lambda: [("sock", [])]
+        b.roles_in = lambda data: set(appeared)
+        b.reboot_panes = lambda data: ([{"role": r, "ps": {}} for r in appeared], None)
+        b._current_roster = lambda data, left, conf: {"tabs": [{"title": "main", "rows": rows_now}]}
+        b.conf_for_check = lambda: {}
+        view = {"pinned": [], "max_rows": max_rows}
+        expect, _, _ = b.reboot_expect(self.rost, {}, [], max_rows)
+        return b.RebootWorker.check(None, self.rost, expect, self.rost["tabs"][0], view, set(), opened)
+
+    def test_cut_rows_match(self):
+        ok, bad, layout = self.check(["lead", "a", "b", "c"], [["a", "b"], ["c"]], 2)
+        self.assertEqual((sorted(ok), bad, layout), (["a", "b", "c", "lead"], [], None))
+        # 名簿の 3 段のままなら違う（claude-view rows が 2 段にするはず）
+        self.assertIn("段組みが違う", self.check(["lead", "a", "b", "c"], [["a"], ["b"], ["c"]], 2)[2])
+        # 上限なしなら名簿の 3 段と比べる（前と同じ）
+        self.assertIsNone(self.check(["lead", "a", "b", "c"], [["a"], ["b"], ["c"]], None)[2])
+
+    def test_missing_role_is_not_a_layout_difference(self):
+        # b がペインごと現れなかった: 開いた集合で切り直した a,b/c から b を抜いた a/c と比べる（切り直さない）
+        ok, bad, layout = self.check(["lead", "a", "c"], [["a"], ["c"]], 2)
+        self.assertEqual([r for r, _ in bad], ["b"])
+        self.assertIsNone(layout)
+        self.assertEqual(self.b.reboot_expect(self.rost, {}, [], 2)[2], [["a", "b"], ["c"]])
+        # 4 段の名簿: 開いた a,b/c,d から b を抜くと a/c,d。現れた役割で切り直す（a,c/d）と、名簿どおりなのに違うと出る
+        self.rost["tabs"][0].update(roles=["lead", "a", "b", "c", "d"], rows=[["a"], ["b"], ["c"], ["d"]])
+        self.rost["sessions"]["d"] = {"session_id": None}
+        ok, bad, layout = self.check(["lead", "a", "c", "d"], [["a"], ["c", "d"]], 2)
+        self.assertEqual(([r for r, _ in bad], layout), (["b"], None))
+        self.assertIn("段組みが違う", self.check(["lead", "a", "c", "d"], [["a", "c"], ["d"]], 2)[2])
+        # b を restore が開かなかった（動いていて二重に開かない）: 開いた a,c,d で切り直した a,c/d と比べる
+        ok, bad, layout = self.check(["lead", "a", "c", "d"], [["a", "c"], ["d"]], 2, opened={"lead", "a", "c", "d"})
+        self.assertEqual(([r for r, _ in bad], layout), (["b"], None))
+
+
 class MacNotify(unittest.TestCase):
     """作業プロセスのデスクトップの通知: macOS は osascript、Linux は notify-send、1 回の reboot に 1 つだけ。"""
 

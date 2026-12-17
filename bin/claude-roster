@@ -486,7 +486,7 @@ def restore(args, view, conf, rost):
         if left not in launch:
             print(f"注意: 統括 {left} を開かないので、並べ直しはしない")
         text = R.session_file(rost, launch, wait_cmd, header=f"claude-roster restore（名簿 {time.strftime('%F %T', time.localtime(rost['saved_at']))}）",
-                              pinned=view["pinned"])
+                              pinned=view["pinned"], max_rows=view.get("max_rows"))
         if text is None:
             print("開くものが無い")
             return 0, launch, skipped
@@ -508,11 +508,13 @@ def restore(args, view, conf, rost):
             die(f"起動した kitty が見つからない（{kwait:.0f} 秒待った）")
         print(f"起動した: {sock}")
         args.started = sock
-        rows = R.filter_rows(main.get("rows") if main else [], set(launch))
         # 常時表示（view.pinned）は名簿の段組みに無くても前に出す（claude-view rows が 1 段目の先頭に置く）
-        # 統括のタブ（段組み）が名簿に無ければ、セッションファイルも pinned を前に置いていないので並べ直さない
+        # 統括のタブ（段組み）が名簿に無ければ、セッションファイルも pinned を前に置いていないので並べ直さない。
+        # 段の数は view.max_rows まで（セッションファイルと同じ restore_rows で作る）
+        rows = []
         if main:
-            rows = pin_rows(rows, [p for p in view["pinned"] if p in launch and p != left])
+            rows = R.restore_rows(main.get("rows"), set(launch),
+                                  [p for p in view["pinned"] if p in launch and p != left], view.get("max_rows"))
         if left in launch and main and rows:
             time.sleep(1.0)
             run_view(sock, left, rows, False)
@@ -538,7 +540,8 @@ def restore(args, view, conf, rost):
         kitten(sock, *a)
         tabs.add(title)
     if rearrange and any(r in launch for row in main.get("rows", []) for r in row):
-        rows = pin_rows(R.filter_rows(main["rows"], present | set(launch)), [p for p in pins if p in present | set(launch)])
+        keep = present | set(launch)
+        rows = R.restore_rows(main["rows"], keep, [p for p in pins if p in keep], view.get("max_rows"))
         if not args.dry_run:
             time.sleep(0.5)
         run_view(sock, left, rows, args.dry_run)
@@ -1277,14 +1280,14 @@ def pane_ids(panes):
     return {x for p in panes for x in (p["ps"].get("session_id"), p["ps"].get("wait_id")) if x}
 
 
-def reboot_expect(rost, busy, pinned):
+def reboot_expect(rost, busy, pinned, max_rows=None):
     """kitty が無い前提で restore が開く役割と段組み: (launch, skipped, expected_rows か None)。"""
     launch, skipped = R.plan_restore(rost, set(), busy)
     main = next((t for t in rost["tabs"] if "rows" in t), None)
     rows = None
     if main and rost["left"] in launch:
-        rows = pin_rows(R.filter_rows(main.get("rows"), set(launch)),
-                        [p for p in pinned if p in launch and p != rost["left"]])
+        rows = R.restore_rows(main.get("rows"), set(launch),
+                              [p for p in pinned if p in launch and p != rost["left"]], max_rows)
     return launch, skipped, rows
 
 
@@ -1438,7 +1441,7 @@ def cmd_reboot(args, view, conf):
                                        lambda w: R.pane_session(w, by_pid, {s.get("sessionId"): s for s in sessions}),
                                        overlay_ids)
     elsewhere = {sid: w for sid, w in busy_sessions(sessions).items() if sid not in pane_ids(panes)}
-    launch, skipped, rows = reboot_expect(new, elsewhere, view["pinned"])
+    launch, skipped, rows = reboot_expect(new, elsewhere, view["pinned"], view.get("max_rows"))
     order = sorted(stops, key=lambda s: (s["pid"] == caller, s["role"] == left))
     waiting = [p["role"] or f"window {p['wid']}" for p in panes if p["ps"].get("state") == "running"
                and p["ps"].get("session_id") and state_word(p["ps"]["session_id"]) == "waiting"]
@@ -1817,9 +1820,10 @@ class RebootWorker:
         self.release_roster_lock()
         self.phase("restoring")
         rost = json.loads(json.dumps(rost))
-        expect, _, _ = reboot_expect(rost, {}, view["pinned"])
+        expect, _, _ = reboot_expect(rost, {}, view["pinned"], view.get("max_rows"))
         exclude = set(self.before_socks or ())
         skipped_all = {}
+        opened = set()  # restore が開いた役割（試し直しの分も。照らし合わせの段組みはこの集合で切り直す）
         roles, to = None, None
         launched = False
         delay = envf("CLAUDE_ROSTER_REBOOT_RETRY_DELAY", 5)
@@ -1852,6 +1856,7 @@ class RebootWorker:
                 skipped_all[r] = why
             for r in launch:
                 skipped_all.pop(r, None)
+            opened |= set(launch)
             # 落ちた直後は claude の後片付けが終わらず「いま動いている」と見えることがある（docs の「もう一度」）
             again = [r for r, why in skipped if r in expect and ("動いている" in why or "開いている" in why or "待っている" in why)]
             if not again:
@@ -1863,7 +1868,7 @@ class RebootWorker:
         deadline = time.monotonic() + envf("CLAUDE_ROSTER_REBOOT_VERIFY_WAIT", 30)
         main = next((t for t in rost["tabs"] if "rows" in t), None)
         while True:
-            ok, bad, layout = self.check(rost, expect, main, view, exclude)
+            ok, bad, layout = self.check(rost, expect, main, view, exclude, opened)
             if not bad and not layout or time.monotonic() >= deadline:
                 break
             time.sleep(1.0)
@@ -1892,7 +1897,7 @@ class RebootWorker:
                 return None
             time.sleep(0.5)
 
-    def check(self, rost, expect, main, view, exclude):
+    def check(self, rost, expect, main, view, exclude, opened=None):
         left = rost["left"]
         hits = [(s, d) for s, d in kitties() if s not in exclude and (left in roles_in(d) or set(expect) & roles_in(d))]
         if len(hits) != 1:
@@ -1908,7 +1913,13 @@ class RebootWorker:
                 rows_now = next((t["rows"] for t in cur["tabs"] if "rows" in t), [])
             except (KeyError, ValueError):
                 rows_now = None
-            rows_exp = pin_rows(R.filter_rows(main.get("rows"), set(by_role)),
+            # view.max_rows があれば、restore が開いた集合（opened。無ければ expect）で切り直した段組みから、現れた
+            # 役割だけを残す（ここでは切り直さない。1 人が現れなかっただけで、段組みが違うと余計に言わないため）
+            base = main.get("rows")
+            if view.get("max_rows") is not None:
+                keep = set(expect if opened is None else opened)
+                base = R.restore_rows(base, keep, [p for p in view["pinned"] if p in keep and p != left], view["max_rows"])
+            rows_exp = pin_rows(R.filter_rows(base, set(by_role)),
                                 [p for p in view["pinned"] if p in by_role and p != left])
         return RB.check_restored(rost, expect, by_role, rows_now, rows_exp)
 

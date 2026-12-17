@@ -22,7 +22,7 @@ import time
 
 from geometry import left_column_edge
 from parked import parked_bg_record
-from view import WORK_TAB, left_percent, overlay_ids, pin_rows, place_strays, read_rows, split_two
+from view import WORK_TAB, balance_rows, left_percent, overlay_ids, pin_rows, place_strays, read_rows, split_two
 
 MARK = "● "  # claude-state が待受中のペインのいるタブの題に付ける印（lib/state.py の MARK と同じ）
 
@@ -539,6 +539,20 @@ def filter_rows(rows, keep):
     return [r2 for r2 in ([x for x in r if x in keep] for r in rows or []) if r2]
 
 
+def restore_rows(rows, keep, pins, max_rows=None):
+    """名簿の段組みから、開く・並べ直す段組みを作る（keep の役だけ、pins を 1 段目の先頭に）。
+
+    max_rows（設定の view.max_rows）があり、段の数がそれを超えていれば、読む順のまま max_rows 段に切り直す
+    （利用者「復元のときも2段にそろえてください」）。上限以下の段組みは名簿のまま（6/4 を 5/5 にしない）。
+    切り直したあとにもう一度 pin_rows をかけるのは、claude-view rows が渡された段に最後に pin_rows をかける
+    ため（pins が 1 段目に収まらないときも、ここで作る期待値と実際の配置をそろえる）。
+    """
+    rows = pin_rows(filter_rows(rows, keep), pins)
+    if max_rows is not None and len(rows) > max_rows:
+        rows = pin_rows(balance_rows(rows, max_rows), pins)
+    return rows
+
+
 def pane_command(role, entry, wait_cmd):
     """ペインで動かすコマンド（argv）。セッション ID があれば claude-wait で resume、無ければシェル。"""
     sid = entry.get("session_id")
@@ -648,10 +662,37 @@ def plan_restore(roster, present_roles, busy, only=None, include_absent=False, i
     return launch, skipped
 
 
-def session_file(roster, launch, wait_cmd, header="", pinned=()):
+def _stack_lines(roles, sess, wait_cmd, max_rows):
+    """統括のいないタブのペイン。max_rows が無ければ縦 1 列、あれば max_rows 段までに組む。
+
+    段に組むときは main_tab_lines と同じく、先に各段の先頭を縦に積み、そのあと段の中を左から埋める
+    （最初のペインはタブを開いたときのものなので位置を付けない）。
+    """
+    if max_rows is None:
+        return [_launch_line(role, sess[role], wait_cmd, [] if i == 0 else ["--location=hsplit"])
+                for i, role in enumerate(roles)]
+    rows = balance_rows([[r] for r in roles], max_rows)
+    out = [_launch_line(rows[0][0], sess[rows[0][0]], wait_cmd)]
+    n = len(rows)
+    for i in range(1, n):
+        out.append(f"focus_matching_window var:role={rows[i - 1][0]}")
+        out.append(_launch_line(rows[i][0], sess[rows[i][0]], wait_cmd,
+                                ["--location=hsplit", f"--bias={round(100 * (n - i) / (n - i + 1))}"]))
+    for row in rows:
+        k = len(row)
+        for j in range(1, k):
+            out.append(f"focus_matching_window var:role={row[j - 1]}")
+            out.append(_launch_line(row[j], sess[row[j]], wait_cmd,
+                                    ["--location=vsplit", f"--bias={round(100 * (k - j) / (k - j + 1))}"]))
+    return out
+
+
+def session_file(roster, launch, wait_cmd, header="", pinned=(), max_rows=None):
     """kitty のセッションファイルの本文。launch の role だけを開く（統括は必ず先頭のタブの左）。
 
     統括のタブ以外は、名簿のタブの題のまま作り、縦に積む（claude-view は standby を題で探す）。
+    max_rows（設定の view.max_rows）があれば、統括のタブの段も、統括のいないタブも、その段の数までにする
+    （restore_rows・_stack_lines）。
     pinned（設定の view.pinned）は、名簿で別のタブや段にいても統括のタブの 1 段目の先頭に開く
     （保存したあとで設定に足した役割も、開き直したときから常時表示にするため）。
     """
@@ -663,7 +704,7 @@ def session_file(roster, launch, wait_cmd, header="", pinned=()):
     placed = set()
     if main and left in keep:
         lines += ["new_tab " + shlex.quote(main["title"] or "main"), "layout splits"]
-        rows = pin_rows(filter_rows(main.get("rows"), keep), [p for p in pinned if p in keep and p != left])
+        rows = restore_rows(main.get("rows"), keep, [p for p in pinned if p in keep and p != left], max_rows)
         lines += main_tab_lines(left, rows, sess, wait_cmd)
         placed = {left} | {r for row in rows for r in row}
         # 段組みに無かったが統括のタブにいた role（段の計算から漏れたもの）は standby に回す
@@ -686,9 +727,7 @@ def session_file(roster, launch, wait_cmd, header="", pinned=()):
         others.append((STANDBY, rest_main))
     for title, roles in others:
         lines += ["", "new_tab " + shlex.quote(title), "layout splits"]
-        for i, role in enumerate(roles):
-            extra = [] if i == 0 else ["--location=hsplit"]
-            lines.append(_launch_line(role, sess[role], wait_cmd, extra))
+        lines += _stack_lines(roles, sess, wait_cmd, max_rows)
         first = False
     if first:
         return None  # 開くものが無い
