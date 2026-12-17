@@ -156,5 +156,8 @@
     "files": {"active": null, "sleep": null},
     "colors": {"sleep": "#2a2438"},
     "log": null
+  },
+  "agent_context": {
+    "rules": []
   }
 }

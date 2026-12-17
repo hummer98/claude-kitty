@@ -506,6 +506,12 @@ def check_config(ctx, rep):
     strict("statusline", lambda: load_statusline_config(ctx.env, path))
     from config import load_waits_config
     strict("waits", lambda: load_waits_config(ctx.env, path))
+    from agentcontext import load_config as load_agent_context_config
+    try:
+        load_agent_context_config(ctx.env, path)
+        rep.ok("設定: agent_context", "読める")
+    except ValueError as e:  # hook はどの規則の文も入れない（docs/agent-context.md）
+        rep.ng("設定: agent_context", f"設定が正しくない（サブエージェントに文を入れない）: {e}", fix)
 
 
 # ---- デスクトップ・Chrome ------------------------------------------------------

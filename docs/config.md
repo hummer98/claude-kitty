@@ -1,11 +1,11 @@
 # 設定ファイル（config.json）
 
-claude-kitty のツールは、1 つの設定ファイルの節（`view`・`kitty`・`browser`・`state`・`lang`・`guard_hook`・`session_stats`・`roster`・`relay`・`model_policy`・`disk_watch`・`statusline`・`waits`・`prompt_suffix`・`mode`）から読みます。
+claude-kitty のツールは、1 つの設定ファイルの節（`view`・`kitty`・`browser`・`state`・`lang`・`guard_hook`・`session_stats`・`roster`・`relay`・`model_policy`・`disk_watch`・`statusline`・`waits`・`prompt_suffix`・`mode`・`agent_context`）から読みます。
 **どの節も、どの項目も省けます。** ファイルが無ければ、すべて下の表の既定値で動きます。
 
 - 場所: `$CLAUDE_KITTY_CONFIG` > `$XDG_CONFIG_HOME/claude-kitty/config.json` > `~/.config/claude-kitty/config.json`。リポジトリの外に置きます（手元の役割名やパスが入るため）。
 - 全項目の例: リポジトリの [config.example.json](../config.example.json)。JSON はコメントを書けないので、意味はこのファイルに書きます。
-  - 使う節だけを写して、値を自分のものに変えてください。例をまるごと写しても動きますが、例のガード（`guard_hook.guards.presenting`）は `enabled: false` にしてあるので何も止めません。例の `lang.language` は `null`（何もしない）なので、使うなら `"ja"` などに変えます。
+  - 使う節だけを写して、値を自分のものに変えてください。例をまるごと写しても動きますが、例のガード（`guard_hook.guards.presenting`）は `enabled: false` にしてあるので何も止めません。例の `lang.language` は `null`（何もしない）なので、使うなら `"ja"` などに変えます。例の `agent_context.rules` は空（何も入れない）なので、使うなら規則を書きます。
 - 書いたあとは `claude-kitty doctor` で、各ツールがその設定を読めるかを確認できます（「設定: <節>」の行）。
 - 読み直すのはツールを呼ぶたび（hook は毎回）。常駐の `claude-state watch` だけは起動時に読むので、`state` を変えたら `systemctl --user restart claude-state-watch`（macOS は `launchctl kickstart -k gui/$(id -u)/claude-kitty.state-watch`）。
 
@@ -321,6 +321,31 @@ hook は `tools/install.sh --hooks=lang` と明示したときだけ入ります
 | `log` | `null` | 切り替えのたびに `MODE: sleep 2026-11-30 05:10 JST 「合図の原文」` を 1 行足すファイル（`~` を使える。フォルダは作らない）。`null` なら書かない |
 
 - 正しくない項目はその項目だけ既定に戻し、`<runtime_dir>/claude-mode/errors.log` に残す（`claude-kitty doctor` の「設定: mode」が NG）。
+
+## agent_context（claude-state: サブエージェントの会話の先頭に入れる文）
+
+サブエージェントが起動するたびに、決めた文をその会話の先頭（最初の依頼文の前）に入れる。依頼文に毎回手で書いている決まり文句（「報告にこの欄を付ける」など）を、書き忘れないようにするため。
+入れるのは `claude-state hook SubagentStart`（状態の色のために入っている hook。`settings.json` は変えない）が返す `hookSpecificOutput.additionalContext`。節が無い・`rules` が空なら、hook は今までどおり何も出力しない。仕組みと限界は [agent-context.md](agent-context.md)。
+
+```json
+"agent_context": {
+  "rules": [
+    {"roles": ["env"], "except_types": ["web-fetch", "claude-code-guide", "statusline-setup"],
+     "text": "報告の頭に『引いた資料』の欄を付ける。関係のない仕事なら『引いた資料: 関係なし』と 1 行だけ書く。"}
+  ]
+}
+```
+
+| 項目 | 既定 | 意味 |
+|---|---|---|
+| `rules` | `[]` | 規則の並び。上から順に見て、当たったもの全部の `text` を空行でつなげて入れる。1 つも当たらなければ何も出さない |
+| `rules[].roles` | `["*"]` | 文を入れるセッションの役割の名前の並び（空にはできない）。`"*"` は役割の付いたセッション全部。役割は、サブエージェントを起こした親のセッションの claude-state の記録から読む（kitty には聞かず、作業フォルダからは推さない）。役割の無いセッション（kitty の外など）には入れない |
+| `rules[].except_types` | `[]` | 文を入れないサブエージェントの種類（hook の入力の `agent_type`）の並び。入力に `agent_type` が無いときは除かない |
+| `rules[].text` | （必須） | 入れる文（空白だけでない 1〜4,000 字） |
+
+- 入れる文の合計（つなぎの空行を含む）が 9,000 字を超えるときは、超える規則の分を入れず（後ろの規則は続けて見る）、claude-state の errors.log に 1 行残す（`additionalContext` は 10,000 字を超えるとファイルに回され、読まれないため）。
+- 設定の形が正しくないとき（`rules` が並びでない・`text` が空や 4,000 字超え・知らない項目がある、など）は、どの規則の文も入れず、errors.log に理由を 1 行残す。`claude-kitty doctor` の「設定: agent_context」が「設定が正しくない」と NG。状態の記録は今までどおり行う。`"agent_context": null` は書いていないのと同じ。
+- 入れたかどうかは記録しない。読み直すのは hook のたび（変えたらすぐ効く）。
 
 ## 設定ファイルの外のもの
 

@@ -50,6 +50,7 @@ claude-kitty doctor                       # 足りないものと直し方を 1 
 | `bin/claude-wait` | 別の場所で動いている同じセッションの終了を待ってから resume する | プロセスの情報（`lib/proc.py`。Linux は `/proc`、macOS は `sysctl`） |
 | `bin/claude-browser` | ペインごとの Chrome を、そのペインに重ねる | 窓の配置は KWin（macOS は試験的に CoreGraphics と CDP）。Chrome はネイティブでも Flatpak でもよい |
 | `bin/claude-state` | セッションの状態（作業中・待受中・完了（未読）・idle）をペインの背景色で見せる（Claude Code の hook から呼ぶ。`claude-statusline` を `statusline.name: true` で使うときは、ステータス行の名前の色でも）。`claude-state watch` は kitty の外の常駐で、見た完了のペインを idle に戻し、消えた色を塗り直す（[下の節](#claude-state状態の色)）。状態の移り・届いたメッセージ・タスクリストの札を後から数える記録に残す（[docs/records.md](docs/records.md)） | 入れ子の claude の判定にプロセスの情報（`lib/proc.py`） |
+| 設定 `agent_context`（`bin/claude-state` の SubagentStart hook） | 任意。サブエージェントが起動するたびに、設定に書いた決まった文（「報告にこの欄を付ける」など）を、その会話の先頭に入れる。親のセッションの役割とサブエージェントの種類で絞る。設定が無ければ何もしない（[docs/agent-context.md](docs/agent-context.md)、[docs/config.md](docs/config.md#agent_contextclaude-state-サブエージェントの会話の先頭に入れる文)） | なし |
 | `bin/claude-show` | 見てほしい HTML（自分のいない側の画面半分に縦 100%）・画像（自分のペインの上）を開く（[下の節](#claude-show見てほしいものを開く)） | 保護する窓の確認だけ KWin（macOS は `lsappinfo`）。kitty の外では `xdg-open`（macOS は `open`） |
 | `bin/claude-guard` | PreToolUse hook。名前の付いたガードが働いている間、決めたパスへの書き込みと決めたコマンドを止める。until / while のループの中の `pgrep -f`（待つシェル自身に一致して終わらない）は常に止めて `claude-waitfor` を案内する。止めたものは記録に残す（[docs/guard-hook.md](docs/guard-hook.md)、[docs/records.md](docs/records.md)） | 働く条件の `pgrep` |
 | `bin/claude-lang-check` | Stop hook で最後の返答の言語を調べ、設定の `lang.language` で決めた言語でなければ書き直させる（決めていなければ何もしない。[docs/lang-check.md](docs/lang-check.md)） | なし |

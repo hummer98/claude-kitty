@@ -430,7 +430,7 @@ class ConfigExample(unittest.TestCase):
     def test_every_section_present(self):
         self.assertEqual(set(self.data), {"view", "kitty", "browser", "state", "lang", "guard_hook", "session_stats", "roster",
                                           "relay", "model_policy", "disk_watch", "statusline", "waits", "prompt_suffix",
-                                          "mode", "permission_watch"})
+                                          "mode", "permission_watch", "agent_context"})
 
     def test_loaders_read_example(self):
         from config import load_roster_config, load_state_config, load_view_config
@@ -489,6 +489,9 @@ class ConfigExample(unittest.TestCase):
         self.assertEqual(problems, [])
         self.assertFalse(m["on"])                                        # 写しただけでは働かない（enabled: false）
         self.assertEqual({k: m[k] for k in self.data["mode"]}, self.data["mode"])
+        from agentcontext import DEFAULT_AGENT_CONTEXT, load_config as load_agent_context
+        self.assertEqual(load_agent_context(self.env, self.PATH), self.data["agent_context"])
+        self.assertEqual(self.data["agent_context"], DEFAULT_AGENT_CONTEXT)  # 写しただけでは何も入れない（既定と同じ）
 
     def test_example_guard_blocks_nothing_when_copied(self):
         import guardhook as gh

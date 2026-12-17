@@ -274,7 +274,8 @@ def pane_bg(env, role, state, c):
 
 
 def cmd_hook(event, env):
-    """hook 本体。何が起きても exit 0、stdout には何も出さない（UserPromptSubmit では文脈に入るため）。"""
+    """hook 本体。何が起きても exit 0。stdout には、SubagentStart で agent_context の文があるときだけ JSON を 1 つ出し、
+    ほかは何も出さない（UserPromptSubmit では文脈に入るため。lib/agentcontext.py）。"""
     payload, result = {}, None
     try:
         text = "" if sys.stdin is None or sys.stdin.isatty() else sys.stdin.read()  # 大きな tool_response でも切らない
@@ -296,7 +297,23 @@ def cmd_hook(event, env):
         note_records(event, payload, env, result)
     except BaseException as e:  # noqa: BLE001
         log_error(env, event, f"records: {type(e).__name__}: {e}")
+    if event == "SubagentStart":
+        # 状態の記録（サブエージェントの数と色）を済ませてから。文を作るところの失敗では何も出さない
+        try:
+            out = agent_context_output(payload, env)
+            if out:
+                sys.stdout.write(out)
+                sys.stdout.flush()
+        except BaseException as e:  # noqa: BLE001
+            log_error(env, event, f"agent_context: {type(e).__name__}: {e}")
     return 0
+
+
+def agent_context_output(payload, env):
+    """サブエージェントの会話の先頭に入れる JSON の文字列（無ければ None）。役割は親のセッションの記録から。"""
+    import agentcontext
+    return agentcontext.build_output(payload, env, lambda sid: record_role(env, sid) if valid_session_id(sid) else None,
+                                     lambda msg: log_error(env, "SubagentStart", msg))
 
 
 def start_judge(payload, env, result, now=None, spawn=None):
