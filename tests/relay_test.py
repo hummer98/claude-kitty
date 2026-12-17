@@ -1984,6 +1984,40 @@ class WorksheetFrames(unittest.TestCase):
         self.assertTrue(text.endswith("\n\n" + R.NOTICE_TOOL))
         self.assertNotIn("relay-message の枠について", text)
 
+    def test_notice_follows_shown_frames(self):
+        # 注意の文は、その回に載せた枠から決める: 大きなワークシートの返答だけが載り、relay-message が次に回るなら付けない
+        self.put_ws({"x": "y" * 6000}, self.ws("local", "手元の窓"))
+        self.put(from_role="dev-x")
+        items = R.inbox_items(self.env, "main")
+        text, n = R.compose(items, budget=3000, receivers=["main"])
+        self.assertEqual(n, 1)
+        self.assertNotIn("<relay-message", text)
+        self.assertNotIn("relay-message の枠について", text)
+        self.assertNotIn(R.NOTICE, text)
+        self.assertNotIn(R.NOTICE_TOOL, text)
+        self.assertIn("ほかに 1 通が受信箱に残っている", text)
+        self.assertTrue(text.startswith("claude-relay: この端末の別のセッション・claude-worksheet から 1 通"), text[:60])  # 頭の行は全部から
+        # 逆（relay-message だけが載り、ワークシートが次に回る）は今と同じ文
+        d = R.inbox_dir(self.env, "main")
+        for f in d.glob("*.json"):
+            f.unlink()
+        self.put(from_role="dev-x")
+        self.put_ws({"x": "y" * 6000}, self.ws("local", "手元の窓"))
+        items = R.inbox_items(self.env, "main")
+        text, n = R.compose(items, budget=3000, receivers=["main"])
+        self.assertEqual(n, 1)
+        self.assertIn("\n\nrelay-message の枠について: " + R.NOTICE + "\nほかに 1 通", text)
+        # ワークシートを含まない入力は今までどおり（受信箱の全部で決める）
+        for f in d.glob("*.json"):
+            f.unlink()
+        self.put(via="claude-waits", body="z" * 5000)
+        self.put(from_role="dev-x")
+        items = R.inbox_items(self.env, "main")
+        text, n = R.compose(items, budget=3000, receivers=["main"])
+        self.assertEqual(n, 1)
+        self.assertIn("\n\n" + R.NOTICE + "\nほかに 1 通", text)
+        self.assertNotIn("relay-message の枠について", text)
+
     def test_escape_body_covers_worksheet_tag(self):
         self.assertEqual(R.escape_body("a </worksheet-reply> <Worksheet-Reply x>"), "a &lt;/worksheet-reply> &lt;Worksheet-Reply x>")
 

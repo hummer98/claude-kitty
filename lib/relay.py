@@ -873,12 +873,15 @@ def compose(items, budget=CONTEXT_BUDGET, delivered=None, receivers=None):
         top = f"claude-relay: {from_text(items)} {len(frames)} 通"
         more = (f"\nほかに {rest} 通が受信箱に残っている（次のターンで渡す。claude-relay inbox で見られる）。" if rest else "")
         # 全部がツールからの知らせなら、セッションのメッセージ向けの注意（返事の command）ではなく、ツールの知らせの注意
-        rest_ = [r for r in items if not is_worksheet(r)]
-        notice = NOTICE_TOOL if rest_ and all(r.get("via") in LOCAL_VIA for r in rest_) else NOTICE
-        if not rest_:
-            notice = None  # 全部がワークシートの返答: 枠ごとの「扱い」の行だけ
-        elif len(rest_) < len(items):
-            notice = NOTICE_SCOPE + notice  # 混ざっている: 注意は relay-message の枠にだけ掛ける
+        if not any(is_worksheet(r) for r in items):
+            notice = NOTICE_TOOL if items and all(r.get("via") in LOCAL_VIA for r in items) else NOTICE
+        else:
+            # ワークシートの返答が混ざる: 注意はこの回に載せた relay-message の枠にだけ掛ける（frames は items の頭から順）。
+            # 載せた枠に relay-message が無ければ付けない（無い枠について注意しない）
+            rest_ = [r for r in items[:len(frames)] if not is_worksheet(r)]
+            notice = None
+            if rest_:
+                notice = NOTICE_SCOPE + (NOTICE_TOOL if all(r.get("via") in LOCAL_VIA for r in rest_) else NOTICE)
         return top + "\n\n" + "\n\n".join(frames) + ("\n\n" + notice if notice else "") + more
     frames = []
     for i, rec in enumerate(items):

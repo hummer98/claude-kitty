@@ -291,6 +291,11 @@ def accept_reply(env, wid, value, now=None):
 
 # ---- 常駐（HTTP） ---------------------------------------------------------------------
 
+def _reject_constant(name):
+    """厳密な JSON に無い NaN・Infinity を断る（受信箱の本文を、ほかの読み手が読めない JSON にしない）。"""
+    raise ValueError(f"JSON に無い値: {name}")
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "claude-worksheet"
     sys_version = ""
@@ -369,7 +374,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(413, {"ok": False, "error": f"大きすぎる（{limit} バイトまで）"})
         raw = self.rfile.read(length)
         try:
-            msg = json.loads(raw.decode("utf-8"))
+            msg = json.loads(raw.decode("utf-8"), parse_constant=_reject_constant)
         except (UnicodeDecodeError, ValueError):
             return self._json(400, {"ok": False, "error": "JSON として読めない"})
         if not isinstance(msg, dict) or "value" not in msg:

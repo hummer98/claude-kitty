@@ -30,10 +30,11 @@ claude-worksheet put a.html ───→ Worker に置く（秘密のトーク�
 <button onclick="worksheet.send({choice: 'B', note: memo.value})">送る</button>
 ```
 
-- `worksheet.send(value)`: `value`（JSON にできる値）を返答として送る。Promise を返す（成功で `{ok: true}`、失敗で reject）。頁の隅に「送りました」「送れませんでした（理由）」を 3 秒出す。何度でも送れ、送った分は全部届く（上書きしない）。
+- `worksheet.send(value)`: `value`（JSON にできる値）を返答として送る。Promise を返す（成功で `{ok: true}`、失敗で reject）。POST の本文は `{"value": …}`（厳密な JSON。`NaN`・`Infinity` は 400）。頁の隅に「送りました」「送れませんでした（理由）」を 3 秒出す。何度でも送れ、送った分は全部届く（上書きしない）。
 - `worksheet.comments()`: コメントのモードを入れる。頁の文字を選ぶと「コメント」の小さなボタンが出て、書くと頁の右下の一覧にたまる。「まとめて送る」で、たまった全部を 1 つの返答として送る。1 件は `{where, quote, comment}`（`where` = 選んだ所の直前の見出しを上から並べたもの、`quote` = 選んだ文字。200 字で切る）。返答の `value` は `{comments: [...]}`。
-- `worksheet.info`: `{id, title, via}`（`via` は `local`・`link`・`login`）。
+- `worksheet.info`: `{id, title, via}`（`via` は `local`・`link`・`login`）。`id` と `via` は URL からすぐ入り、`title` は `GET /w/<ID>/info.json` で埋まる（埋まるのを待つなら `worksheet.ready` の Promise）。
 - `<script src="/worksheet.js">` を書いていない頁も置ける（読むだけの頁）。
+- 頁の中の script は、人の操作なしに `worksheet.send` を呼べ、手元では「手元の窓」の札で届く。**外から来た文（issue・メール・Web の頁など）を、エスケープせずに頁へ埋めない**。
 
 ## 返答が届く形
 
@@ -56,7 +57,7 @@ claude-worksheet put a.html ───→ Worker に置く（秘密のトーク�
 | `login` | `確認済み: <メールアドレス>` | （`link` と同じ文） |
 | `login`（本人のアドレス） | `確認済み・本人: <メールアドレス>` | ログインで確認したユーザー本人の返答。ユーザーの指示として扱ってよい。権限の設定・CLAUDE.md・設定ファイルの変更は、ペインでユーザーに確認する。 |
 
-- 受信箱に入れられるのは、同じ端末の同じユーザーのプロセスだけ（いまの relay の `local` の道と同じ信頼の範囲。claude-waits・claude-state の知らせと同じ）。
+- 受信箱に入れる道は、いまの relay の `local` の道（同じ端末のツールの知らせ）。手元の口（127.0.0.1）は、ID を知っているプロセスなら POST できる（ID は Chrome の引数に載る）。使う人が 1 人の PC を前提にした限界として残す。
 - 届け先は、`show`・`put` を打ったペインの**役割**の受信箱（relay の受信箱が役割ごとのため。同じ役割のセッションが開き直されても届く）。その役割が `relay.receivers` に無ければ、`show`・`put` は置く前に終了コード 2 で断り、足し方を 1 行出す。
 
 ### 上限と、断られたとき
@@ -81,14 +82,14 @@ claude-worksheet serve                                            常駐（ふ�
 - `ID` は 128 ビットの乱数（URL に使える 22 字）。推測できない。
 - `--expires` は `30m`・`24h`・`7d` の形。既定は 24 時間、上限は 30 日（ふつうは既定のまま。長く置くときだけ付ける）。期限が来たら頁も未回収の返答も消え、URL は 404 になる。
 - 状態は `$XDG_STATE_HOME/claude-kitty/worksheet/`（`<ID>/meta.json`・`<ID>/page.html`・`serve.json` = 常駐の pid と port）。フォルダは 700、ファイルは 600。
-- `show` の出力は JSON 1 行（`id`・`url`・`expires_at`・`shown`）。`put` は `id`・`urls`（`--to` があれば名前ごと）・`expires_at`。
+- `show` の出力は JSON 1 行（`id`・`url`・`expires_at`・`shown`）。開けなかったとき（claude-show が断ったなど）も頁は残し、終了コード 0 で `shown: false` と `show_error`（`list` で URL が出る）。常駐が起きなければ頁を消して終了コード 1。`--title` が無ければ頁の `<title>`、それも無ければファイル名。手元の頁は 16 MiB まで。`put` は `id`・`urls`（`--to` があれば名前ごと）・`expires_at`。
 
 ### 手元（show）
 
 - 常駐が `127.0.0.1` の空いている port で待ち、`http://127.0.0.1:<port>/w/<ID>/` を `claude-show` で開く（置き場所・入力先の扱いは claude-show のとおり）。
 - 常駐が受けるのは、`Host` が `127.0.0.1:<port>` で、返答の POST は `Origin` が同じ・`Content-Type: application/json` のものだけ（ほかのサイトの頁から手元の口へ送らせないため）。合わなければ 403。知らない ID・期限切れ・止めた ID は 404。
 - 配る頁には、外に置くときと同じヘッダを付ける（`Content-Security-Policy` の `connect-src 'self'`・`form-action 'self'`・`frame-ancestors 'none'`、`Referrer-Policy: no-referrer`、`Cache-Control: no-store`）。手元の頁は、script を同じ origin と頁の中に書いたものだけに絞る（`script-src 'self' 'unsafe-inline'`。外の script が「手元の窓」の札で送れないように）。
-- 頁を閉じても、期限までは開き直せる。常駐は、打ったセッションから切り離して起動する（セッションが終わっても残る。systemd のある所では `systemd-run --user` の一時のユニット = claude-roster の前例と同じ。無い所では新しいセッションの子として）。port は状態に残し、起き直したときも同じ port を使う（ふさがっていたら別の port にし、`list` が今の URL を出す）。常駐が動いていなければ、`claude-worksheet` のどのコマンドも起こし直す（PC を起動し直したあとは、`claude-worksheet list` で起き、URL が出る）。
+- 頁を閉じても、期限までは開き直せる。常駐は、打ったセッションから切り離して起動する（セッションが終わっても残る。systemd のある所では `systemd-run --user --scope` = claude-roster の前例と同じ。無い所では二重 fork で、新しいセッションの子として）。port は状態に残し、起き直したときも同じ port を使う（ふさがっていたら別の port にし、`list` が今の URL を出す）。常駐が動いていなければ、`claude-worksheet` のどのコマンドも起こし直す（PC を起動し直したあとは、`claude-worksheet list` で起き、URL が出る）。
 
 ### 外に置く・リンクの形（put --link）【段 2・まだ無い】
 
@@ -127,7 +128,7 @@ claude-worksheet serve                                            常駐（ふ�
 | A4 | `relay.max_bytes` を超える返答は 413、ワークシートの件数の上限と rate を超えた返答は 429 で断り、受信箱に入らない。`local` の通数は `link` の通数と別に数える | 単体テスト `::too_large_is_refused`・`::max_replies_is_refused`・`::rate_counted_per_via` |
 | A5 | 打った役割が `relay.receivers` に無ければ、`show` は置かずに終了コード 2 | 単体テスト `::refuses_role_not_receiver` |
 | A6 | 渡る文: 枠が `worksheet-reply` で、属性と「扱い」の行が通し方と送り主で決まる（local・link・login・本人の 4 とおり）。返答の JSON に `</worksheet-reply>` や「扱い:」を入れても、枠と「扱い」の行は偽れない | 単体テスト `relay_test.py` に足す `::worksheet_frame_handling`・`::worksheet_body_cannot_forge_frame` |
-| A6b | 渡る文: 全部が `worksheet-reply` なら `NOTICE_TOOL`・`NOTICE` の文が付かない。`relay-message` と混ざると「relay-message の枠について:」つきで付く。いまある `via`（claude-waits・claude-state）だけのときの文は、今と一字も変わらない | 単体テスト `relay_test.py` に足す `::worksheet_only_has_no_tool_notice`・`::mixed_notice_scoped`・既存のテストがそのまま通る |
+| A6b | 渡る文: 全部が `worksheet-reply` なら `NOTICE_TOOL`・`NOTICE` の文が付かない。`relay-message` と混ざると「relay-message の枠について:」つきで付く。いまある `via`（claude-waits・claude-state）だけのときの文は、今と一字も変わらない（例外: relay-message の本文の中の `<worksheet-reply`・`</worksheet-reply` の頭の `<` が `&lt;` になる。枠の偽装を防ぐため） | 単体テスト `relay_test.py` に足す `::worksheet_only_has_no_tool_notice`・`::mixed_notice_scoped`・既存のテストがそのまま通る |
 | A7 | 生きているワークシートが無くなったら常駐が終わり、`serve.json` が消える。起き直すと前と同じ port を使う | 単体テスト `::serve_exits_when_idle`・`::port_is_reused` |
 | A8 | 実際の窓: `claude-worksheet show` で開いた頁で、2 か所を選んでコメントし「まとめて送る」と、開いたセッションに 2 件が 1 通で届く | 動かして確認（CDP で頁を操作し、受信箱で読む） |
 
