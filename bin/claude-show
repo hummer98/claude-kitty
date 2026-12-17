@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """見てほしいもの（HTML・画像）を開く（HTML は自分のペインがいない側の画面半分、画像は自分のペインの上）。
 
-  claude-show FILE_OR_URL [--ratio 0.6] [--force]
+  claude-show FILE_OR_URL [--ratio 0.6] [--force] [--summary TEXT]
+  claude-show --record-only FILE.html [--summary TEXT]
+  claude-show --docs [--ratio 0.6] [--force]
 
 - HTML / URL: claude-browser open <file:// か URL> --area others --mode show --focus none --ratio 1.0（kitty のタブを
   左右に 2 等分し、自分のペインがいない側の半分を縦 100% で覆う。左の列（統括）も覆う。自分のペインが中央をまたぎ、
@@ -27,6 +29,13 @@
   （結果の shown がそのコマンド、via が "browser.enabled: false"）。
 - Flatpak / Snap の Chrome から見えない場所の HTML は、claude-browser がアプリから見える場所に写して開く
   （結果の target は元のファイルのまま、staged が表示用のコピー。呼び直すと写し直す）。画像は kitty の overlay なので写さない。
+- 文書の一覧（lib/showdocs.py）: 手元の HTML は、見せた・断った（exit 2）・失敗のどれでも、プロジェクト（タブの統括。
+  いなければ view.left、claude-view の作業用のタブでは記録しない）ごとに写して記録し、結果に record
+  （または record_skipped・record_error）を足す。終了コードは見せた結果のまま（記録は見せたあと。失敗しても隠さない）。
+  --docs は一覧（index.html）を作り直して HTML と同じ道で開く（柵・--force・--ratio はそのまま。結果に project・count）。
+  --record-only は見せずに載せるだけ（柵は見ない。kitten は ls だけ）。--summary は一覧に添える説明（1 行、200 字）。
+  置き場は Chrome が読める場所（Flatpak はアプリのデータの中の claude-docs/）。写しは自動では消さない。
+  env の CLAUDE_SHOW_DOCS_DIR は試験用の口（あれば Chrome によらずそこに置く）。引数の誤りは JSON の error と exit 1。
 使う kitten @ は ls・launch だけ（close 系と send-text は使わない）。
 """
 import argparse

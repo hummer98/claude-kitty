@@ -213,6 +213,7 @@ hook は `tools/install.sh --hooks=lang` と明示したときだけ入ります
 | `notify_role` | `null` | 知らせを送る役割のセッション（`"main"` など）。`null` ならデスクトップの通知だけ |
 | `interval_sec` | `60` | 測る間隔（秒。5〜86400）。watch を起動したときにも 1 回測る |
 
+- `claude-show` の文書の一覧の写しは自動では消えない（[README](../README.md#文書の一覧--docs--record-only--summary)）。ディスクを見張るなら、その置き場（Flatpak の Chrome なら `~/.var/app/<アプリ ID>/claude-docs` など）を `paths` に足す。
 - 知らせ方: 閾値ごとに 1 回だけ。閾値より 10 ポイント下に下がってから、また超えたら、もう 1 回（閾値のあたりで上下して何度も知らせないため）。1 回で 2 つの閾値を超えたら、上の閾値の 1 通にまとめる。容量と inode は別々に数える。inode の総数が 0 以下のファイルシステム（btrfs など、数を持たないもの）は inode を見ない。
 - 知らせた印は `$XDG_RUNTIME_DIR/claude-disk-watch/state.json`（無ければ `/tmp/claude-kitty-<uid>/…`）に置き、watch を起動し直しても同じ知らせを繰り返さない。送る前に書く。書けない（inode が尽きているなど）ときは、動いている間だけ覚えて errors.log に残す。
 - 送り先: `notify_role` のセッションに、claude-relay 第 2 段の起こす部品（`lib/relay.py` の `WAKERS`。今は Claude Code の cross-session の socket）で 1 通。止まっているセッションも新しいターンで受け取る。socket と token は、そのセッションの hook が `relay/wake/<役割>/` に書いた記録を使うので、**その役割が `relay.receivers` に入っていて、relay の hook（`tools/install.sh --hooks=relay`）が入っている必要がある**（[relay.md](relay.md)）。claude-relay の回数の上限・受領の控えは使わない（受信箱を通らないため）。

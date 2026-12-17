@@ -425,8 +425,19 @@ def write_index(project_dir, project, records=None, warnings=()):
 
 
 def cap_warnings(project_dir, records):
-    """写しの合計（写しのフォルダごとに 1 回だけ数える。消えたものは数えない）が CAP_BYTES を超えたら知らせる文。"""
-    return []
+    """写しの合計（写しのフォルダごとに 1 回だけ数える。消えたものは数えない）が CAP_BYTES を超えたら知らせる文。
+
+    自動では消さない（「元が消えても一覧から開ける」を守るため）。要らないものを消すのは人。"""
+    seen = {}
+    for r in records:
+        snap = r.get("snapshot")
+        if SNAP_RE.match(snap or "") and isinstance(r.get("bytes"), int):
+            seen[snap] = r["bytes"]
+    total = sum(b for snap, b in seen.items() if (Path(project_dir) / snap).is_dir())
+    if total <= CAP_BYTES:
+        return []
+    return [f"写しが {total / 1024 ** 3:.1f} GB ある（目安 {CAP_BYTES / 1024 ** 3:.0f} GB を超えた）。"
+            f"要らないものは置き場のフォルダ（{project_dir}/<写し>）を消す（一覧の行は残り、灰色になる）"]
 
 
 # ---------- claude-show から呼ぶ ----------

@@ -638,5 +638,45 @@ class List(Tmp):
             self.assertIn(want, html)
 
 
+
+# ---------- 段 3: 写しがたまること・消えた写し ----------
+class Cap(Cli):
+    def test_over_cap_warns_and_keeps_all(self):
+        pages = [self.page(f"p{i}.html", f"<title>文書{i}</title>" + "x" * 200) for i in range(3)]
+        with mock.patch.object(SD, "CAP_BYTES", 300):
+            outs = [self.main(str(p))[1] for p in pages]
+            self.assertFalse(any("写しが" in w for w in outs[0].get("warnings", [])), outs[0])
+            self.assertTrue(any("写しが" in w for w in outs[-1]["warnings"]), outs[-1])
+            code, out = self.main("--docs")
+        self.assertEqual(code, 0)
+        self.assertTrue(any("写しが" in w for w in out["warnings"]))
+        self.assertIn('class="warn"', self.index())
+        # 自動では消さない: 写しも記録も全部残る
+        snaps = [p for p in (self.root() / "main").iterdir() if SD.SNAP_RE.match(p.name)]
+        self.assertEqual(len(snaps), 3)
+        self.assertEqual(len(self.links()), 3)
+        # 同じ写しを何回見せても、数えるのは 1 回（写しのフォルダごと）
+        recs = [dict(r, bytes=200) for r in self.records()[:1]] * 5
+        self.assertEqual(SD.cap_warnings(self.root() / "main", recs), [])
+        with mock.patch.object(SD, "CAP_BYTES", 300):
+            self.assertEqual(SD.cap_warnings(self.root() / "main", recs), [])
+
+    def test_missing_snapshot_row_is_grey(self):
+        import shutil
+        a = self.page("a.html", "<title>残る</title>")
+        b = self.page("b.html", "<title>消した</title>")
+        self.main(str(a))
+        snap_b = self.main(str(b))[1]["record"]["snapshot"]
+        shutil.rmtree(self.root() / "main" / snap_b)  # 人が写しのフォルダを消した
+        code, out = self.main("--docs")
+        self.assertEqual((code, out["count"]), (0, 2))  # 記録の行は残る
+        html = self.index()
+        self.assertEqual([s for _h, s in self.links()], [self.records()[0]["snapshot"]])
+        self.assertIn('class="doc missing"', html)
+        self.assertIn("写しが無い", html)
+        self.assertNotIn(f'data-snap="{snap_b}"', html)
+        self.assertIn("消した", html)
+
+
 if __name__ == "__main__":
     unittest.main()

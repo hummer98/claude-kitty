@@ -286,7 +286,7 @@ Claude Code の hook から呼び、セッションの状態をペインの背�
 
 ## claude-show（見てほしいものを開く）
 
-`claude-show FILE_OR_URL [--ratio 0.6] [--force]` — 見てほしいものを開く。結果は 1 行の JSON。
+`claude-show FILE_OR_URL [--ratio 0.6] [--force] [--summary TEXT]`・`claude-show --record-only FILE.html [--summary TEXT]`・`claude-show --docs [--ratio 0.6] [--force]` — 見てほしいものを開く（見せた HTML は文書の一覧に残る。下の「文書の一覧」）。結果は 1 行の JSON。
 
 - HTML（`.html`/`.htm`）と URL: `claude-browser open <file:// か URL> --area others --mode show --focus none --ratio 1.0`（kitty のタブを左右に 2 等分し、自分のペインがいない側の半分を縦 100% で覆い、会話は見せたまま。左の列も覆う。自分のペインが中央をまたぎ、幅が半分未満なら、重ならないよう縮める。半分以上なら重なってよい。入力先は動かさない。`--ratio` を省いても 1.0 を渡すので、前回の ratio を引き継がず、いつも縦いっぱい。`--ratio` を付ければその場所の上から何割）。Flatpak / Snap の Chrome から見えない場所なら、claude-browser が表示用のコピーを写して開く（claude-browser の項）。
   - そのときも `target` は元のファイルのままで、`staged` に表示用のコピー、`note` に「直すのは元のファイル。直したらもう一度呼ぶと写し直す」が入る。写さなかった参照などの知らせは `warnings` に入る。
@@ -303,6 +303,25 @@ Claude Code の hook から呼び、セッションの状態をペインの背�
 - kitty の外では `xdg-open`（macOS は `open`）に渡す。
 - 設定の `browser.enabled` が `false` なら、kitty の中でも HTML・画像・URL（ほかの種類のファイルも、kitty の外と同じく）を `xdg-open`（macOS は `open`）に渡す（結果の `via` が `"browser.enabled: false"`）。
 - overlay は重ねた先のペインと同じ window group に入るので、claude-view は並べ替えの対象に数えない。
+
+### 文書の一覧（`--docs`・`--record-only`・`--summary`）
+
+見せた HTML を、プロジェクト（kitty のタブの統括）ごとに写しと記録として残す。元のファイルが消えても、一覧から写しを開ける。
+
+- 手元の HTML を見せたあと、見せた・断った（exit 2）・失敗のどれでも写して記録する。結果に `record: {project, snapshot, new, list}` を足す（記録しなければ `record_skipped` に理由、失敗なら `record_error`。**終了コードは見せた結果のまま**で、記録に失敗しても見せることは止めない）。URL・画像は記録しない。
+- プロジェクトは、ペインのいるタブの統括（`view.left`、いなければ `view.leads` のうちタブにいる最初の役割）。統括のいないタブ（standby など）は `view.left`。`claude-view` の作業用のタブにいる間は記録しない。別のタブ（別の統括）の文書は混ざらない。kitty を 2 つ動かして、統括の役割名が同じなら、同じ一覧に混ざる。
+- `--docs`: そのプロジェクトの一覧（新しい順。題・説明・出した役割・時刻、同じ中身を何度も見せたら 1 行で「N 回」）を作り直し、HTML と同じ道で開く（テストプレイ中の断り・`--force`・`--ratio`・保護する窓はそのまま効く）。結果に `project`・`count`（一覧の行の数）。一覧の頁はリンクを開くと既読として覚え（Chrome の localStorage。Chrome は役割ごとなので、既読も役割ごと）、頭に「未読 N 件」。印: 「見せていない」（断られた・失敗した回だけで、1 回でも見せれば外れる）・「載せるだけ」・「資源の欠け」（`../`・絶対パスの参照や上限で写さなかったもの）・「写しが無い」（写しのフォルダを消した行。灰色でリンクなし）。
+- `--record-only FILE.html`: 見せずに載せるだけ。画面に何も出さないので柵は見ない（`kitten @ ls` だけ）。載せたら 0、載せられなければ 1。URL・画像・ほかの種類は exit 1。`--force`・`--ratio` は効果なし。
+- `--summary TEXT`: 一覧に添える説明（改行は空白にし、200 字で切る）。HTML 以外では見せ方はそのままで `warnings` に知らせ。`--docs` と FILE・`--record-only`・`--summary` は一緒に使えない。引数の誤りは JSON の `error` と exit 1（exit 2 は「断った」のため使わない）。
+- 写すもの: claude-browser の一時の写しと同じく、同じフォルダの中を指す相対参照の資源（img・script・link・srcset・CSS の `url()`・`@import`）も同じ位置に写す。`../`・絶対パス・JS の `import`・iframe の中の資源は写さず、記録の `notes` と結果の `warnings` に出す。資源の合計が 50MB を超えれば HTML だけ。中身（HTML と資源）が同じなら写し直さず記録の行だけ足し、中身が変われば別の写し（前の版も開ける）。
+- 置き場は Chrome の種類で変わる（Chrome が写さずに読める場所にするため。claude-browser と同じ決め方で Chrome を探す）:
+  - Flatpak: `~/.var/app/<アプリ ID>/claude-docs/<プロジェクト>/`（Chrome のアプリのデータの中。Chrome をデータごと消すと、写しも一緒に消える）
+  - Snap: `~/snap/<名前>/common/claude-docs/<プロジェクト>/`
+  - それ以外（`browser.enabled: false` も）: `$XDG_DATA_HOME/claude-kitty/docs/<プロジェクト>/`（既定 `~/.local/share/…`。macOS で `XDG_DATA_HOME` が無ければ `~/Library/Application Support/claude-kitty/docs/`）
+  - 中は `records.jsonl`（1 行 1 件）・`<YYYYMMDD-HHMMSS>-<ハッシュ>/`（写し）・`index.html`（一覧）。フォルダは 0700、ファイルは 0600。Chrome を入れ替えると置き場も移る（古い一覧は前の場所に残る）。
+- 写しは自動では消さない（時間でも消えない。claude-browser の一時の写し `claude-show/` は 1 日で消えるが、それとは別のフォルダ）。写しには元の HTML の中身がそのまま残る。1 つのプロジェクトの写しの合計が 1 GB を超えると、結果の `warnings` と一覧の頭に知らせる。要らない写しは、置き場のその写しのフォルダを消す（一覧の行は残り、灰色になる）。ディスクを見張るなら、設定の `disk_watch.paths` に置き場を足す（[docs/config.md](docs/config.md#disk_watchclaude-state-watch-ディスクの使用率の見張り)）。
+- kitty の外と、`HOME` も `XDG_DATA_HOME` も無い環境では記録しない（`--docs`・`--record-only` は exit 1）。
+- 試験用の口: 環境変数 `CLAUDE_SHOW_DOCS_DIR` があれば、Chrome の種類によらずそこを置き場にする（Chrome を探さない。`tests/run.py` が一時の場所に向ける）。設定の項目ではない。Chrome から見えない場所を指すと、一覧のリンクが開けないことがある。
 
 ## claude-relay（端末をまたぐ連絡）
 
