@@ -200,7 +200,8 @@ class Reply(Base):
         self.assertEqual(self.post(self.port, meta["id"], None, raw=b"not json")[0], 400)
         self.assertEqual(len(self.inbox()), 2)
         # 厳密な JSON でないもの（NaN・Infinity）は 400（受信箱の本文を、ほかの読み手が読めない JSON にしない）
-        for raw in (b'{"value": NaN}', b'{"value": [Infinity]}', b'{"value": {"a": -Infinity}}'):
+        for raw in (b'{"value": NaN}', b'{"value": [Infinity]}', b'{"value": {"a": -Infinity}}',
+                    b'{"value": 1e400}', b'{"value": [-1e999]}'):
             self.assertEqual(self.post(self.port, meta["id"], None, raw=raw)[0], 400, raw)
         # 対になっていないサロゲート（頁の側で絵文字の途中を切ったもの）は、切断せずに 400
         st, j = self.post(self.port, meta["id"], None, raw=b'{"value": "\\ud83d"}')

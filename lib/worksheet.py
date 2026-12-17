@@ -257,7 +257,11 @@ def accept_reply(env, wid, value, now=None):
         conf = relay.load_relay_config(env)
     except ValueError as e:
         return 503, {"ok": False, "error": f"受け取る側の設定が読めない: {e}"}
-    body = json.dumps(value, ensure_ascii=False)
+    try:
+        # 1e400 のように、数の書き方で inf になるものも断る（parse_constant は NaN・Infinity の字しか見ない）
+        body = json.dumps(value, ensure_ascii=False, allow_nan=False)
+    except ValueError:
+        return 400, {"ok": False, "error": "JSON として読めない"}
     try:
         size = len(body.encode("utf-8"))
     except UnicodeEncodeError:
