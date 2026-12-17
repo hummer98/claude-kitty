@@ -4253,6 +4253,7 @@ SIDE_TESTS = {
     "copy_link_test": "CopyLink",
     "perm_watch_test": "PermWatch",
     "agent_context_test": "AgentContext",
+    "worksheet_test": "Worksheet",
 }
 
 

@@ -1,0 +1,33 @@
+#!/usr/bin/env python3
+"""即興の HTML の頁（ワークシート）を置き、開いた人がその頁で送った返答を、置いたセッションの役割の受信箱（claude-relay）で受け取る。
+
+  claude-worksheet show FILE [--title T] [--expires 24h]   手元に開く（127.0.0.1 の常駐が配り、claude-show で開く）
+  claude-worksheet list [--json]                           生きているワークシート（今の URL）
+  claude-worksheet revoke ID                               期限の前に止める
+  claude-worksheet serve                                   常駐（ふつうは show が起こす）
+  claude-worksheet put …                                   外に置く（段 2・まだ無い。終了コード 2）
+
+頁には `<script src="/worksheet.js"></script>` を足し、`worksheet.send(value)` で返答を送る（`worksheet.comments()` で、
+文字を選んでコメントをためて「まとめて送る」）。返答は relay の hook が `<worksheet-reply>` の枠で渡す。
+show の出力は JSON 1 行（id・url・expires_at・shown）。終了コード: 0 = 置いた（開けなくても）、1 = 常駐が起きない・止める ID が無い、
+2 = 引数・設定の誤り（打った役割が relay.receivers に無いなど。置かない）。仕様は docs/worksheet.md、中身は lib/worksheet.py。
+"""
+import os
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if argv == ["--version"]:
+        from version import handle_version
+        handle_version(argv, "claude-worksheet")
+        return 0
+    import worksheet
+    return worksheet.main(argv, dict(os.environ))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

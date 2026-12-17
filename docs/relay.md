@@ -158,6 +158,7 @@ claude-relay: 別の端末から 1 通
 
 - `from` の端末の部分（`mac-a`）は authorized_keys の `--from`、`/main` は送る側の自称の役割（無ければ端末名だけ）。`at` は受け取った時刻。
 - 本文の中の `<relay-message`・`</relay-message`（大文字小文字・空白を問わない）と、`<system-reminder`・`<cross-session-message`・`<task-notification` などの Claude Code の印のタグは、頭の `<` を `&lt;` にする（枠を閉じたり、システムの文に見せかけたりできないように）。ほかの `<` やタグはそのまま。改行とタブ以外の制御文字は `\x1b` の形にする。
+- claude-worksheet の返答（同じ端末の受け口で `via: "claude-worksheet"`、記録に `worksheet` の欄）は、`<relay-message>` でなく `<worksheet-reply id=… worksheet=… title=… via=… sender=… at=…>` の枠で渡し、枠ごとに「扱い:」の行を付ける（通し方 `local`・`link`・`login`・本人で決まる）。末尾の注意書き（上の文と、ツールの知らせの文）は relay-message の枠にだけ掛ける: 渡す分が全部ワークシートの返答なら付けず、混ざっていれば頭に「relay-message の枠について: 」を付ける。ワークシートの返答が無いときの文は変わらない。`<worksheet-reply` も上の符号にするタグに入る。通数は通し方ごとに `local.claude-worksheet.<通し方>` で数える（[worksheet.md](worksheet.md)）。
 
 手で渡す: `claude-relay inbox --deliver [--role R]` が同じ文を出して delivered/ へ移す。
 
