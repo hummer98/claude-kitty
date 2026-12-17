@@ -2,7 +2,7 @@
 
 1 台で 2 つのアカウントに交互にログインして使うとき、どちらに何 % 残っていて、いつ戻るかを、タブバーの右でいつでも見るため。
 
-  A 2d4h 41.2%  B 6d1h 88%
+  A 2d4h 41.2% ┃ B 6d1h 88%
 
 記録（write_accounts。設定 statusline.usage_accounts_file、既定 $XDG_STATE_HOME/claude-kitty/usage-accounts.json）:
 
@@ -11,7 +11,8 @@
                             "five_hour": 3, "five_hour_resets_at": 1800010000, "five_hour_as_of": 1799999990.5,
                             "written_at": 1800000000}}}
 
-  - 値の持ち主: いまログインしているアカウント（<CLAUDE_CONFIG_DIR か HOME>/.claude.json の oauthAccount.accountUuid）。
+  - 値の持ち主: いまログインしているアカウント（<CLAUDE_CONFIG_DIR か HOME>/.claude.json の oauthAccount.accountUuid。
+    CLAUDE_SECURESTORAGE_CONFIG_DIR があり、そこの .claude.json に正しい accountUuid があれば、そちらを先に読む）。
     動いているセッションは、ほかで /login すると新しいアカウントの資格情報で動くので、どのセッションの rate_limits も
     いまの側の値とみる（ステータス行の入力の JSON にはアカウントの情報が無い）。分からなければ何も書かない。
   - current: そのアカウント（表示の「いまの側」）。switched_at: current が変わったのに気づいた時刻（記録を作ったときは作った時刻）。
@@ -42,7 +43,10 @@
   - 設定 statusline.tabbar_accounts が "labeled" なら、account_labels に名前のあるアカウントだけを出す（記録は全部残す）。
   - 戻る時刻を過ぎた窓は、古い % を出さずに「reset」。値がまだ無いアカウントは「-」。
   - % の色は週の使用量と同じ（statusline.usage_color = weekly_thresholds / weekly_colors。ほかの側も同じ色）。
+  - アカウントの間（先頭・末尾には出さない）に区切り（設定 statusline.tabbar_separator、既定「 ┃ 」）を
+    statusline.tabbar_separator_color（既定 250）で出す。
   - 幅が足りなければ、残り時間を省いた短い形（「A 41%」）、それでも入らなければ何も出さない（タブを優先）。
+    幅は区切りも含めて数える。
 """
 import json
 import math
@@ -58,7 +62,6 @@ from statusline import (SAME_WINDOW_SEC, USAGE_KEEP_SEC, USAGE_WINDOWS, _epoch, 
 VERSION = 4
 ACCOUNTS_NAME = "usage-accounts.json"
 SAME_PCT = 0.05       # (a) で「% が同じ」とみる差（写しなら同じ値。小数 1 桁の表示で別の値は別とみる）
-SEP = "  "
 RESET_MARK = "reset"   # 戻る時刻を過ぎた（正確な値は次の応答まで分からないので、0% とは書かない）
 NONE_MARK = "-"        # まだ値を見ていない
 STALE_COLOR = 244      # ほかの側（最後に見た値）の灰。SGR 2（薄く）は描き方しだいで見えないので、色で指す
@@ -83,15 +86,31 @@ def _valid_uuid(u):
     return isinstance(u, str) and 0 < len(u) <= 64 and all(c in "0123456789abcdefABCDEF-" for c in u)
 
 
-def account_uuid(env):
-    """いまログインしているアカウントの accountUuid（小文字）。分からなければ None（例外は投げない）。"""
+def _uuid_in(path):
+    """path（.claude.json）の oauthAccount.accountUuid（小文字）。分からなければ None（例外は投げない）。"""
     try:
-        data = json.loads(claude_json_path(env).read_text())
+        data = json.loads(Path(path).read_text())
     except (OSError, ValueError):
         return None
     oa = data.get("oauthAccount") if isinstance(data, dict) else None
     u = oa.get("accountUuid") if isinstance(oa, dict) else None
     return u.lower() if _valid_uuid(u) else None
+
+
+def account_uuid(env):
+    """いまログインしているアカウントの accountUuid（小文字）。分からなければ None（例外は投げない）。
+
+    CLAUDE_SECURESTORAGE_CONFIG_DIR（公式の文書に無い変数。ログインの置き場だけを CLAUDE_CONFIG_DIR から分ける）が
+    あり、そこの .claude.json に正しい accountUuid があれば、それを先に読む。ログインをこの変数で切り替えると、
+    CLAUDE_CONFIG_DIR 側の .claude.json の oauthAccount は前のアカウントのまま残る（2026-12-17 に claude 2.1.351 で
+    1 往復させて確かめた）ので、そちらを読むと値を別のアカウントの欄に書いてしまう。無ければ今までどおり。
+    """
+    sec = env.get("CLAUDE_SECURESTORAGE_CONFIG_DIR")
+    if sec:
+        u = _uuid_in(Path(sec) / ".claude.json")
+        if u:
+            return u
+    return _uuid_in(claude_json_path(env))
 
 
 def empty_doc(now):
@@ -410,12 +429,14 @@ def items(doc, conf, now):
 
 
 def pieces(doc, conf, now, short=False):
-    """[(文字, (太字か, 色))] の並び。色は FG（kitty の foreground）か 256 色の番号か None（区切りの空白）。"""
+    """[(文字, (太字か, 色))] の並び。色は FG（kitty の foreground）か 256 色の番号。"""
     out = []
+    sep = conf.get("tabbar_separator", DEFAULT_STATUSLINE["tabbar_separator"])
+    sep_style = (False, conf.get("tabbar_separator_color", DEFAULT_STATUSLINE["tabbar_separator_color"]))
     mark = conf.get("tabbar_current", True)  # false: いまの側を見分けない（全部 FG・太字なし。灰は使わない）
     for n, it in enumerate(items(doc, conf, now)):
         if n:
-            out.append((SEP, (False, None)))
+            out.append((sep, sep_style))
         cur = it["current"] if mark else False
         base = FG if cur or not mark else STALE_COLOR
         out.append((it["label"], (cur, base)))
