@@ -7,7 +7,7 @@
   claude-worksheet serve                                   常駐（ふつうは show が起こす）
   claude-worksheet put FILE --link [--to NAME…] [--title T] [--expires 24h] [--max-replies N] [--checked]
                                                            外に置く（Cloudflare Worker の置き場。URL を人に渡す）
-  claude-worksheet deploy --host HOST [--name N] [--dry-run]   外の置き場を公開する（contrib/worksheet-worker/README.md）
+  claude-worksheet deploy --host HOST [--name N] [--dry-run]   外の置き場を公開する（--dry-run は書かない。認証があれば読むだけの調べは Cloudflare に打つ。contrib/worksheet-worker/README.md）
 
 頁には `<script src="/worksheet.js"></script>` を足し、`worksheet.send(value)` で返答を送る（`worksheet.comments()` で、
 文字を選んでコメントをためて「まとめて送る」）。返答は relay の hook が `<worksheet-reply>` の枠で渡す。

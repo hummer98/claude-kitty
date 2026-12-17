@@ -41,7 +41,7 @@ WORKSHEET_WORKER_RUNTIME=node node --test test/worker.test.mjs   # 入れたあ�
 公開は 1 回のコマンドで行う（何度打っても同じ所に落ちる。あるものは作り直さない）。
 
 ```sh
-claude-worksheet deploy --host ws.example.com --dry-run   # 打つコマンドを見るだけ
+claude-worksheet deploy --host ws.example.com --dry-run   # 何も書かずに打つコマンドを見る（認証があれば、読むだけの調べは Cloudflare に打つ）
 claude-worksheet deploy --host ws.example.com
 ```
 

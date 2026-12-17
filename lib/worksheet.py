@@ -257,11 +257,13 @@ def revoke(env, wid):
         return _remove(env, wid)
 
 
-def sweep(env, now=None):
-    """期限の来たワークシートを、頁ごと消す。消した ID を返す。"""
+def sweep(env, now=None, keep_remote=False):
+    """期限の来たワークシートを、頁ごと消す。消した ID を返す。keep_remote なら外に置いたものは残す（取ってから片付けるため）。"""
     gone = []
     with state_lock(env):
         for m in all_metas(env):
+            if keep_remote and is_remote(m):
+                continue
             if not alive(m, now) and isinstance(m.get("id"), str) and _remove(env, m["id"]):
                 gone.append(m["id"])
     return gone
@@ -514,13 +516,12 @@ def run_serve(env, check_seconds=CHECK_SECONDS, stop=None, lock_timeout=LOCK_WAI
                     return 0
                 time.sleep(0.05)
         pull_state = {}
-        t0 = time.time()
-        if any(is_remote(m) and not alive(m, t0) for m in all_metas(env)):
-            _pull_tick(env, pull, pull_state)  # 期限の過ぎた外のものは、片付ける前に 1 回取りに行く
-        gone = sweep(env, t0)  # 取りに行く前に期限の過ぎていたものだけ（取ったあとに過ぎたものは次の回）
+        # 手元のものは先に片付ける。外のものは、期限が過ぎていても、待ち受けを始めて取りに行ってから片付ける
+        # （置き場への通信が固まっても、serve.json を先に書き、手元の口と show を待たせない）
+        gone = sweep(env, keep_remote=True)
         if gone:
             _log_expired(env, gone)
-        if not live(env, t0):  # 取ったあとに期限の来たものが残っていれば、次の回に取ってから片付ける
+        if not live(env) and not any(is_remote(m) for m in all_metas(env)):
             return 0
         srv = make_server(env, last_port(env))
         port = srv.server_address[1]
@@ -532,8 +533,9 @@ def run_serve(env, check_seconds=CHECK_SECONDS, stop=None, lock_timeout=LOCK_WAI
         t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.2}, daemon=True)
         t.start()
         try:
-            _pull_tick(env, pull, pull_state)  # 起き直したら、まず続きから取る
-            while not stop.wait(check_seconds):
+            first = True  # 起き直したら、待たずにまず続きから取る
+            while first or not stop.wait(check_seconds):
+                first = False
                 t0 = time.time()
                 _pull_tick(env, pull, pull_state)  # 片付ける前に取る（期限の直前に来た返答を落とさない）
                 gone = sweep(env, t0)  # 取りに行く前に期限の過ぎていたものだけ（取ったあとに過ぎたものは次の回）
@@ -790,7 +792,7 @@ def main(argv, env):
     dp = sub.add_parser("deploy", help="外の置き場（Cloudflare Worker + D1）を公開する（contrib/worksheet-worker/README.md）")
     dp.add_argument("--host", required=True, help="置き場のホスト名（カスタムドメイン）")
     dp.add_argument("--name", default="claude-worksheet", help="Worker と D1 の名前")
-    dp.add_argument("--dry-run", action="store_true", help="打つコマンドを出すだけ（Cloudflare に触らない）")
+    dp.add_argument("--dry-run", action="store_true", help="書かずに、打つコマンドを出す。Cloudflare の認証があれば、読むだけの調べ（既存のものとぶつからないか）は Cloudflare の API に打つ")
     li = sub.add_parser("list", help="生きているワークシート")
     li.add_argument("--json", action="store_true")
     rv = sub.add_parser("revoke", help="期限の前に止める")

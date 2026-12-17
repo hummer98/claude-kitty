@@ -66,7 +66,7 @@ claude-worksheet put a.html ───→ Worker に置く（秘密のトーク�
 - 1 つのワークシートが預かる返答は 200 件まで（`put --max-replies N` で変えられる）。
 - 通数は、relay の rate（既定 600 秒に 30 通）を、通し方ごとに別の名前で数える（`local`・`link`・`login`・本人）。リンクの形の返答が多くても、手元と本人の返答は断られない。
 - 断ったとき、頁には理由を出す:「大きすぎる」（413）、「このワークシートは返答がいっぱい」（429）、「多すぎる。少し待って送り直してください」（429）。
-- 外の分で、取りに行く係が受信箱に入れるときに rate で断られたら、続きの位置を進めない。次の回（30 秒後）に同じ返答から取り直す。続きの位置は通し方ごと（`link`・`login`・本人）に別に持ち、リンクの形の返答が断られている間も、本人の返答は先に入る。期限までに入れられなかった返答は Worker とともに消え、常駐のログ（`worksheet/serve.log`）に ID と件数を残す。
+- 外の分で、取りに行く係が受信箱に入れるときに rate で断られたら、続きの位置を進めない。次の回（30 秒後）に同じ返答から取り直す。続きの位置は通し方ごと（`link`・`login`・本人）に別に持ち、リンクの形の返答が断られている間も、ほかの流れは止まらない（段 3 で本人の返答が先に入るための形。段 2 の手元は owner・login の流れを受け取らずに飛ばす。補った点 41）。期限までに入れられなかった返答は Worker とともに消え、常駐のログ（`worksheet/serve.log`）に ID と件数を残す。
 
 ## コマンド
 
@@ -75,7 +75,7 @@ claude-worksheet show FILE [--title T] [--expires 24h]            手元に開�
 claude-worksheet put FILE --link [--to NAME…] [--title T] [--expires 24h] [--max-replies N] [--checked]
                                                                   外に置く（リンクの形）
 claude-worksheet put FILE [--to EMAIL…] …                          外に置く（ログインの形）【段 3】
-claude-worksheet deploy --host HOST [--name N] [--dry-run]         外の置き場を公開する
+claude-worksheet deploy --host HOST [--name N] [--dry-run]         外の置き場を公開する（--dry-run は何も書かない。認証があれば、読むだけの調べを Cloudflare の API に打つ）
 claude-worksheet list [--json]                                    生きているワークシート
 claude-worksheet revoke ID                                        期限の前に止める
 claude-worksheet serve                                            常駐（ふつうは show・put が起動する）
@@ -146,7 +146,7 @@ claude-worksheet serve                                            常駐（ふ�
 | B2 | Worker: 返答が保存され、`GET /api/replies?after=` で 1 回ずつ取れる。期限切れ・`DELETE` のあとは `/w/<token>/` が 404 | Worker の単体テスト。通しは `worksheet_test.py::put_reply_pull_revoke_against_local_worker`（手元だけで動かす Worker に put して送り、取りに行って revoke） |
 | B3 | `--to a b` で URL が 2 本出て、返答の `sender` が `未確認（リンク: a）` になる | 単体テスト `::per_recipient_links` |
 | B4 | 置く前の点検が、秘密らしい文字列・手元のパス・メールアドレスで断り、`--checked` で通す | 単体テスト `::precheck_*` |
-| B5 | 常駐が落ちて起き直しても、同じ返答を 2 回入れない。受信箱に rate で断られたら続きの位置を進めず、次の回に同じ返答から入る | 単体テスト `::pull_resumes_from_cursor`・`::pull_refused_keeps_cursor`・`::owner_not_blocked_by_link_backlog` |
+| B5 | 常駐が落ちて起き直しても、同じ返答を 2 回入れない。受信箱に rate で断られたら続きの位置を進めず、次の回に同じ返答から入る。続きの位置は流れごとで、リンクの形が断られている間もほかの流れは進む（段 2 では owner・login の返答は受け取らずに飛ばし、ログに残す） | 単体テスト `::pull_resumes_from_cursor`・`::pull_refused_keeps_cursor`・`::owner_not_blocked_by_link_backlog` |
 | B5b | Worker: `put` で渡した大きさを超える返答は 413、件数の上限を超えたら 429 で、保存しない | Worker の単体テスト |
 | B6 | 実際の置き場: 置いた URL を別の端末のブラウザで開いて送ると、30 秒ほどで、置いたセッションに `未確認（リンク）` で届く。`revoke` のあとは開けない（24 時間の期限は、`--expires 1m` で確認する） | 動かして確認（公開の承認のあと） |
 

@@ -146,6 +146,8 @@ def ensure_token(env):
 
 WRANGLER_VERSION = "4.170.0"  # 確認した版に固める（非 TTY での振る舞いが版で変わらないように）
 CF_API = "https://api.cloudflare.com/client/v4"
+PER_PAGE = 50
+MAX_PAGES = 50
 
 
 class CheckError(Exception):
@@ -161,10 +163,10 @@ def cf_api(renv, timeout=20):
 
     def get(path, params=None):
         shown = re.sub(r"^/accounts/[^/]+", "/accounts/<account>", path)  # 文にアカウント ID を出さない
-        out, page = [], 1
-        while page <= 50:
+        out, page, prev = [], 1, None
+        while page <= MAX_PAGES:
             q = dict(params or {})
-            q.update(page=page, per_page=50)  # ゾーンの一覧は 50 まで（ほかの口もそれに合わせる）
+            q.update(page=page, per_page=PER_PAGE)  # ゾーンの一覧は 50 まで（ほかの口もそれに合わせる）
             req = urllib.request.Request(f"{CF_API}{path}?{urllib.parse.urlencode(q)}", method="GET")
             req.add_header("Authorization", f"Bearer {token}")
             req.add_header("User-Agent", "claude-worksheet")
@@ -177,13 +179,20 @@ def cf_api(renv, timeout=20):
                 raise CheckError(f"{shown} に届かない・読めない（{type(e).__name__}）") from None
             if not isinstance(j, dict) or not j.get("success") or not isinstance(j.get("result"), list):
                 raise CheckError(f"{shown} の返事が成功でない")
-            out += j["result"]
+            rows = j["result"]
+            if rows == prev:
+                return out  # ページ送りを無視して毎回全部を返す口（同じ並びがもう 1 度来た）
+            out += rows
             info = j.get("result_info") or {}
             total = info.get("total_pages")
-            if not isinstance(total, int) or page >= total or not j["result"]:
+            if isinstance(total, bool) or not isinstance(total, int):
+                total = None
+            if not rows or (total is not None and page >= total) or (total is None and len(rows) < PER_PAGE):
                 return out
+            prev = rows
             page += 1
-        return out
+        # 黙って途中で止めない（見落としたものの中にぶつかりがあるかもしれない）
+        raise CheckError(f"{shown} が {MAX_PAGES} ページを超えた（読み切れない）")
     return get
 
 
@@ -198,6 +207,8 @@ def read_owned(env):
 
 def write_owned(env, **kv):
     o = read_owned(env)
+    if "account" in kv and o.get("account") != kv["account"]:
+        o = {}  # 別のアカウントの印に足し込まない（混ざった印で、人のものを自分のものとみなさないように）
     o.update(kv)
     relay.mkdir_private(deploy_dir(env))
     W.write_json(owned_path(env), o)
@@ -291,7 +302,7 @@ def deploy(env, host, name="claude-worksheet", dry_run=False, run=subprocess.run
         return r.returncode, (r.stdout or "") if capture else ""
 
     if dry_run:
-        out("（--dry-run: 打つコマンドを出すだけ。Cloudflare には読むだけの調べのほか触らず、手元の設定にも触らない）")
+        out("（--dry-run: 何も書かずに、打つコマンドを出す。認証があれば、読むだけの調べは Cloudflare の API に打つ。手元の設定にも触らない）")
     # 0. ぶつかりを調べる（読むだけ）
     owned = read_owned(env)
     get = api or cf_api(renv)

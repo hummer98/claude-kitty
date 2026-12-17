@@ -1068,6 +1068,42 @@ class RemoteServe(RemoteBase):
                     self.assertTrue(seen[-1])  # 最後の 1 回は、片付ける前
                 self.assertIsNone(W.load_meta(self.env, meta["id"]))
 
+    def test_serve_answers_while_first_pull_hangs(self):
+        # 期限の過ぎた外のものが残っていて、頭の取り込みが固まっても、手元の口は先に応え、show は通る（段 1 の退行を防ぐ）
+        meta = self.link_meta()
+        self._expire(meta["id"])
+        self.page.write_text(PAGE, encoding="utf-8")
+        release = threading.Event()
+        self.addCleanup(release.set)
+        stop = threading.Event()
+        self.addCleanup(stop.set)
+        seen = []
+
+        def pull(env):
+            seen.append(W.load_meta(env, meta["id"]) is not None)
+            release.wait(10)
+            return {"error": None}
+        t = threading.Thread(target=lambda: W.run_serve(self.env, check_seconds=0.05, stop=stop, pull=pull), daemon=True)
+        t.start()
+        t0 = time.monotonic()
+        out, rc = W.show(self.env, str(self.page), role="main", opener=lambda url, env: (True, ""),
+                         ensure=lambda env: W.ensure_serve(env, spawn=lambda env: None, timeout=3))
+        self.assertEqual(rc, 0, out)
+        self.assertLess(time.monotonic() - t0, 3)
+        self.assertFalse(release.is_set())          # 取り込みは固まったまま
+        r = self.request(W.running_port(self.env), "GET", f"/w/{out['id']}/")
+        self.assertEqual(r[0], 200)
+        self.assertEqual(seen, [True])              # 片付けは取ったあと（取りに行ったとき、期限の過ぎたものはまだ残っている）
+        self.assertIsNotNone(W.load_meta(self.env, meta["id"]))
+        release.set()
+        end = time.time() + 5
+        while time.time() < end and W.load_meta(self.env, meta["id"]) is not None:
+            time.sleep(0.02)
+        self.assertIsNone(W.load_meta(self.env, meta["id"]))  # 取ったあとに片付けた
+        stop.set()
+        W.revoke(self.env, out["id"])
+        t.join(5)
+
     def test_serve_does_not_exit_when_expiry_falls_during_pull(self):
         # 取りに行っている間に最後の外のものの期限が来ても、取らずに終わらない（次の回に取ってから片付けて終わる）
         meta = self.link_meta()
@@ -1602,6 +1638,55 @@ sys.exit(int(os.environ.get("FAKE_WRANGLER_FAIL_" + argv[0].replace("-", "_"), "
         with unittest.mock.patch.object(WR._OPENER, "open", lambda req, timeout=None: Resp(b'{"success": false, "result": null}')):
             with self.assertRaises(WD.CheckError):
                 WD.cf_api({"CLOUDFLARE_API_TOKEN": "t"})("/zones")
+
+    def test_cf_api_paging_edges(self):
+        # total_pages が読めないとき: ちょうど per_page 件なら次のページも引く。ページ送りを無視する口（同じ並びが
+        # もう 1 度来る）はそこで止める。上限のページに届いたら黙って止めずに CheckError
+        import io
+
+        class Resp(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        def opener(pages, info=None):
+            seen = []
+
+            def fake_open(req, timeout=None):
+                page = int(req.full_url.split("page=")[1].split("&")[0])
+                seen.append(page)
+                body = {"success": True, "result": pages(page)}
+                if info is not None:
+                    body["result_info"] = info
+                return Resp(json.dumps(body).encode())
+            return fake_open, seen
+        full = [{"id": f"w{i}"} for i in range(WD.PER_PAGE)]
+        cases = [
+            ("名前つきの total が無い・2 ページ目で短い", lambda p: full if p == 1 else [{"id": "last"}], None, WD.PER_PAGE + 1, [1, 2]),
+            ("total が文字", lambda p: full if p == 1 else [], {"total_pages": "2"}, WD.PER_PAGE, [1, 2]),
+            ("ページ送りを無視する口", lambda p: full, {}, WD.PER_PAGE, [1, 2]),
+        ]
+        for label, pages, info, n, want_pages in cases:
+            with self.subTest(label):
+                fake_open, seen = opener(pages, info)
+                with unittest.mock.patch.object(WR._OPENER, "open", fake_open):
+                    self.assertEqual(len(WD.cf_api({"CLOUDFLARE_API_TOKEN": "t"})("/accounts/a/workers/scripts")), n)
+                self.assertEqual(seen, want_pages)
+        fake_open, seen = opener(lambda p: [{"id": f"p{p}-{i}"} for i in range(WD.PER_PAGE)], {"total_pages": 999})
+        with unittest.mock.patch.object(WR._OPENER, "open", fake_open):
+            with self.assertRaises(WD.CheckError) as cm:
+                WD.cf_api({"CLOUDFLARE_API_TOKEN": "t"})("/accounts/acc-x/workers/scripts")
+        self.assertIn("ページを超えた", str(cm.exception))
+        self.assertEqual(len(seen), WD.MAX_PAGES)
+
+    def test_write_owned_resets_on_other_account(self):
+        WD.write_owned(self.env, account="acc-old", worker="claude-worksheet", host="old.example.com", d1_id=FakeCF.D1_UUID)
+        WD.write_owned(self.env, account="acc-new", d1_id="22222222-2222-3333-4444-555555555555")
+        self.assertEqual(WD.read_owned(self.env), {"account": "acc-new", "d1_id": "22222222-2222-3333-4444-555555555555"})
+        WD.write_owned(self.env, account="acc-new", worker="claude-worksheet", host="ws.example.com")
+        self.assertEqual(WD.read_owned(self.env)["d1_id"], "22222222-2222-3333-4444-555555555555")  # 同じアカウントなら足し込む
 
     def test_wrangler_version_is_pinned(self):
         npx = self.d / "bin" / "npx"
