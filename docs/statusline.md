@@ -130,7 +130,7 @@ claude-waits add usage-5h-back --role main --repeat --expires never --every 2m \
 
 claude-statusline が動くたびに、いまログインしているアカウントの値を `$XDG_STATE_HOME/claude-kitty/usage-accounts.json`（設定 `statusline.usage_accounts_file`）に、アカウントごとに分けて残します。usage.json と `claude-statusline usage` は今までどおりです。
 
-- アカウントは `<CLAUDE_CONFIG_DIR か HOME>/.claude.json` の `oauthAccount.accountUuid` で見分けます。ただし `CLAUDE_SECURESTORAGE_CONFIG_DIR`（公式の文書に無い変数。ログインの置き場だけを分ける）があり、そこの `.claude.json` に正しい accountUuid があれば、そちらを先に読みます（この変数でログインを替えても、`CLAUDE_CONFIG_DIR` 側の `oauthAccount` は前のアカウントのまま残るため。claude 2.1.351 で確かめた）。動いているセッションは、ほかのセッションで `/login` すると新しいアカウントで動くので、どのセッションの値も、いまログインしている側の値とみます（ステータス行の入力の JSON には、アカウントの情報がありません）。分からないとき（ファイルが読めない・API キーで使っている）は、この記録を書きません。
+- アカウントは `<CLAUDE_CONFIG_DIR か HOME>/.claude.json` の `oauthAccount.accountUuid` で見分けます。ただし `CLAUDE_SECURESTORAGE_CONFIG_DIR`（公式の文書に無い変数。ログインの置き場だけを分ける）があり、そこの `.claude.json` に正しい accountUuid があれば、そちらを先に読みます（この変数でログインを替えても、`CLAUDE_CONFIG_DIR` 側の `oauthAccount` は前のアカウントのまま残るため。claude 2.1.351 で確かめた）。公式の文書に無い変数なので、将来の版で効かなくなりえます。そのときは今までどおり `CLAUDE_CONFIG_DIR` 側を読むだけです。usage.json（`claude-statusline usage`）の分け方は今までどおり `CLAUDE_CONFIG_DIR` で決まり、この変数は見ません。動いているセッションは、ほかのセッションで `/login` すると新しいアカウントで動くので、どのセッションの値も、いまログインしている側の値とみます（ステータス行の入力の JSON には、アカウントの情報がありません）。分からないとき（ファイルが読めない・API キーで使っている）は、この記録を書きません。
 - 切り替えたあと、まだ応答していない止まったセッションは、前のアカウントの値を送り続けます。次の 3 つで、前のアカウントの値が新しい側に入らないようにします。
   - 入ってきた窓が、ほかのアカウントの記録にある、まだ戻っていない窓と同じ（戻る時刻の差が 1 時間未満）で、% も同じなら採りません（窓だけでは見分けられません。A の 5 時間の窓を使い切って 30 分後に B に移ると、窓が重なります）。
   - そのセッションが最後に API の応答を受けた時刻（会話の記録 `transcript_path` の末尾にある、最後の応答の行の `timestamp`）が、切り替えに気づいた時刻より前なら、その値は採りません（= 切り替えのあと、まだ応答していない。記録を初めて作ったときも、作った時刻より前のものは採りません）。ファイルの更新時刻は、入力・hook・compact などで応答なしでも進むので使いません。
@@ -145,7 +145,7 @@ claude-statusline が動くたびに、いまログインしているアカウ�
 {"statusline": {"account_labels": {"1a2b3c4d": "main", "5e6f7a8b": "sub"}}}
 ```
 
-accountUuid の頭は `jq -r '.oauthAccount.accountUuid[0:8]' ~/.claude.json` で出ます。
+accountUuid の頭は `jq -r '.oauthAccount.accountUuid[0:8]' ~/.claude.json` で出ます。`CLAUDE_CONFIG_DIR` を使っていればその中の `.claude.json`、`CLAUDE_SECURESTORAGE_CONFIG_DIR` でログインを替えていればその変数の先の `.claude.json` を見ます。
 
 `tabbar_accounts` が `"labeled"` のときは、名前を書かないアカウントはタブバーに出ません（いまログインしているアカウントでも出しません。記録には残ります）。名前が 1 つも当たらなければ、右に何も出しません。
 
@@ -182,7 +182,7 @@ accountUuid の頭は `jq -r '.oauthAccount.accountUuid[0:8]' ~/.claude.json` �
 - 新しい側の % が、ほかのアカウントの記録の同じ窓と同じ値（たとえば両方 100 %）になると、% が変わるか窓が戻るまで、その値を採りません（その間は `-` か前に見た値）。
 - 最後の応答の時刻が分からないセッション（記録の末尾 1 MB に応答の行が無い・記録が読めない）の値は、欄が空か、戻る時刻を過ぎているときに入ります。前のアカウントの値のこともあります（応答の時刻の分かる値が来れば置き換わります）。
 - いまの側の欄に違う窓の値が入っていて、正しい窓がほかのアカウントの記録の窓と重なる（戻る時刻の差が 1 時間未満）と、欄の窓が戻るまで置き換わりません。
-- `CLAUDE_CONFIG_DIR` を分けて 2 つ以上のアカウントを同時に使う形には向きません（「いまのアカウント」が書くたびに入れ替わり、値を取り違えます）。
+- `CLAUDE_CONFIG_DIR` を分けて 2 つ以上のアカウントを同時に使う形には向きません（「いまのアカウント」が書くたびに入れ替わり、値を取り違えます）。`CLAUDE_SECURESTORAGE_CONFIG_DIR` で違うアカウントにログインしたセッションが同時に動くときも同じで、こちらは取り違えずに、書くセッションが変わるたびに「切り替えの前の応答は採らない」に当たって、どちらの値も更新されなくなります（全部の区画をまとめて切り替えるなら、混ざっている間だけ止まります）。
   - その形でも、見た目だけは整理できます。`"tabbar_accounts": "labeled"` で見たいアカウントだけに絞り、`"tabbar_current": false` で、最後に書いたセッションの側へあちこち移る太字をやめます。ただし値のずれ・取り違えは、この 2 つでは直りません（出す範囲と見た目を変えるだけです）。
 
 ## 入れ方（任意）

@@ -209,6 +209,38 @@ class Record(Env):
                 env = dict(self.env, CLAUDE_CONFIG_DIR=str(proj), CLAUDE_SECURESTORAGE_CONFIG_DIR=str(sec))
                 self.assertEqual(TU.account_uuid(env), UA)
 
+    def test_securestorage_edge_cases(self):
+        proj, sec = self.d / "proj", self.d / "sec"
+        self.login(UA, where=proj)
+        self.login(UB, where=sec)
+        env = dict(self.env, CLAUDE_CONFIG_DIR=str(proj), CLAUDE_SECURESTORAGE_CONFIG_DIR="")
+        self.assertEqual(TU.account_uuid(env), UA)  # 空文字は無いのと同じ
+        (sec / ".claude.json").write_text("{broken")
+        env = dict(self.env, CLAUDE_CONFIG_DIR=str(proj), CLAUDE_SECURESTORAGE_CONFIG_DIR=str(sec))
+        self.assertEqual(TU.account_uuid(env), UA)  # 壊れていれば今までどおり
+        self.login(UB, where=sec)
+        self.login(UA)  # HOME 側
+        env = {k: v for k, v in self.env.items() if k != "CLAUDE_CONFIG_DIR"}
+        env["CLAUDE_SECURESTORAGE_CONFIG_DIR"] = str(sec)
+        self.assertEqual(TU.account_uuid(env), UB)  # CLAUDE_CONFIG_DIR が無くても変数の先を先に読む
+        del env["CLAUDE_SECURESTORAGE_CONFIG_DIR"]
+        self.assertEqual(TU.account_uuid(env), UA)
+
+    def test_concurrent_sessions_on_two_logins_freeze_values(self):
+        """いまの動きを固定する: 違うアカウントにログインしたセッションが交互に書くと、current が行き来し、
+        書くたびに switched_at が進むので、切り替えの前の応答として両方とも採られなくなる（docs の「向きません」）。"""
+        reset = NOW + 5 * 86400
+
+        def rec(p):
+            return TU.usage_record(limits(p, reset))
+        doc = None
+        for i, (u, p) in enumerate([(UA, 5), (UB, 20), (UA, 6), (UB, 21), (UA, 7)]):
+            now = NOW + i * 100
+            doc = TU.update_accounts(doc, u, rec(p), now, None if i == 0 else now - 50)
+            self.assertEqual((doc["current"], doc["switched_at"]), (u, now))
+        self.assertEqual(doc["accounts"][UA]["seven_day"], 5)
+        self.assertIsNone(doc["accounts"][UB].get("seven_day"))
+
     def test_uuid_is_lowercased(self):
         self.login(UA.upper())
         self.assertEqual(TU.account_uuid(self.env), UA)

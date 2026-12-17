@@ -11,7 +11,8 @@
                             "five_hour": 3, "five_hour_resets_at": 1800010000, "five_hour_as_of": 1799999990.5,
                             "written_at": 1800000000}}}
 
-  - 値の持ち主: いまログインしているアカウント（<CLAUDE_CONFIG_DIR か HOME>/.claude.json の oauthAccount.accountUuid）。
+  - 値の持ち主: いまログインしているアカウント（<CLAUDE_CONFIG_DIR か HOME>/.claude.json の oauthAccount.accountUuid。
+    CLAUDE_SECURESTORAGE_CONFIG_DIR があり、そこの .claude.json に正しい accountUuid があれば、そちらを先に読む）。
     動いているセッションは、ほかで /login すると新しいアカウントの資格情報で動くので、どのセッションの rate_limits も
     いまの側の値とみる（ステータス行の入力の JSON にはアカウントの情報が無い）。分からなければ何も書かない。
   - current: そのアカウント（表示の「いまの側」）。switched_at: current が変わったのに気づいた時刻（記録を作ったときは作った時刻）。
