@@ -260,22 +260,110 @@ def _show(kind, val, env, ratio, run, active_pid, no_above=False):
     return 1, {"error": f"開き方が分からない種類: {val}（HTML・画像・URL のどれか）"}
 
 
-def main(argv=None):
-    if (sys.argv[1:] if argv is None else argv) == ["--version"]:  # 版の表示だけは設定や kitty を読まずに返す
-        from version import handle_version
-        handle_version((sys.argv[1:] if argv is None else argv), "claude-show")
-        return 0
+class ArgError(Exception):
+    """引数の誤り。argparse の exit 2 は「断った（見せなかった）」と取り違えるので、JSON の error と exit 1 にする。"""
+
+
+def parser():
     ap = argparse.ArgumentParser(prog="claude-show")
-    ap.add_argument("target", help="HTML・画像のファイル、または URL")
+
+    def error(msg):
+        raise ArgError(msg)
+    ap.error = error
+    ap.add_argument("target", nargs="?", help="HTML・画像のファイル、または URL")
     ap.add_argument("--ratio", type=float, help="HTML のとき、開く場所の上から何割をブラウザにするか（既定 1.0 = 縦 100%%。省いても前回の値は引き継がない）")
     ap.add_argument("--force", action="store_true",
                     help="ユーザーが見せてと頼んだときだけ付ける。人がテストプレイ中・共同作業でゲームの窓が前面でも開く"
                          "（保護する窓 view.guard が前面なら断る）")
-    args = ap.parse_args(argv)
-    # force を付けたときだけ渡す（付けないときの呼び方は今までどおり）
-    code, out = show(args.target, os.environ, args.ratio, **({"force": True} if args.force else {}))
+    ap.add_argument("--summary", metavar="TEXT",
+                    help="文書の一覧に添える説明（1 行。改行は空白にし、200 字で切る）。HTML のときだけ記録に使う")
+    ap.add_argument("--record-only", action="store_true",
+                    help="見せずに、文書の一覧に載せるだけ（手元の HTML だけ。テストプレイ中の断りなどの柵は見ない）")
+    ap.add_argument("--docs", action="store_true",
+                    help="このタブのプロジェクトの文書の一覧を開く（柵・--force・--ratio は HTML を見せるときと同じ）")
+    return ap
+
+
+SHOWN_OF = {0: "shown", 2: "refused"}  # ほかの終了コードは "failed"
+
+
+def record_html(target, env, code, summary):
+    """見せた（断った・失敗した）あとで、手元の HTML なら文書の一覧に写して記録する。結果に足す dict と warnings。"""
+    import showdocs
+    kind, val = classify(target)
+    if kind != "html" or not Path(val).is_file():
+        warn = ["--summary は手元の HTML のときだけ文書の一覧に使う（この種類は記録しない）"] if summary is not None else []
+        return {}, warn
+    return showdocs.record(val, env, SHOWN_OF.get(code, "failed"), showdocs.clean_summary(summary))
+
+
+def record_only(args, env):
+    import showdocs
+    kind, val = classify(args.target)
+    if kind != "html":
+        return 1, {"error": f"--record-only は手元の HTML だけ（URL・画像・ほかの種類は載せない）: {val}"}
+    if not Path(val).is_file():
+        return 1, {"error": f"ファイルが無い: {val}"}
+    res, warn = showdocs.record(val, env, "record-only", showdocs.clean_summary(args.summary))
+    out = {"target": str(val), **res}
+    if warn:
+        out["warnings"] = warn
+    return (0 if "record" in res else 1), out
+
+
+def show_docs(args, env):
+    """--docs: 一覧を作り直して、HTML と同じ道（show）で見せる。一覧そのものは記録しない。"""
+    import showdocs
+    try:
+        index, project, count, warn = showdocs.docs_index(env)
+    except showdocs.Skip as e:
+        return 1, {"error": f"文書の一覧を開けない: {e}"}
+    except OSError as e:
+        return 1, {"error": f"文書の一覧を作れない: {e}"}
+    code, out = show(str(index), env, args.ratio, **({"force": True} if args.force else {}))
+    out.update(project=project, count=count)
+    if warn:
+        out["warnings"] = out.get("warnings", []) + warn
+    return code, out
+
+
+def main(argv=None, env=None):
+    if (sys.argv[1:] if argv is None else argv) == ["--version"]:  # 版の表示だけは設定や kitty を読まずに返す
+        from version import handle_version
+        handle_version((sys.argv[1:] if argv is None else argv), "claude-show")
+        return 0
+    env = os.environ if env is None else env
+    try:
+        args = parser().parse_args(argv)
+        if args.docs and (args.target is not None or args.record_only or args.summary is not None):
+            raise ArgError("--docs は FILE_OR_URL・--record-only・--summary と一緒に使えない")
+        if not args.docs and args.target is None:
+            raise ArgError("FILE_OR_URL か --docs が要る")
+    except ArgError as e:
+        print(json.dumps({"error": str(e)}, ensure_ascii=False))
+        print(f"claude-show: {e}", file=sys.stderr)
+        return 1
+    if args.record_only:  # 見せない: 柵も claude-browser も見ない（--force・--ratio は効果なし）
+        code, out = record_only(args, env)
+        print(json.dumps(out, ensure_ascii=False))
+        return code
+    if args.docs:
+        code, out = show_docs(args, env)
+    else:
+        # force を付けたときだけ渡す（付けないときの呼び方は今までどおり）
+        code, out = show(args.target, env, args.ratio, **({"force": True} if args.force else {}))
+        # 見せる処理が先、記録は後（記録に失敗しても、見せた結果と終了コードは変えない）
+        try:
+            res, warn = record_html(args.target, env, code, args.summary)
+        except Exception as e:  # 記録の不具合で、見せた結果を隠さない  # noqa: BLE001
+            res, warn = {"record_error": f"{type(e).__name__}: {e}"}, []
+        out.update(res)
+        if warn:
+            out["warnings"] = out.get("warnings", []) + warn
     print(json.dumps(out, ensure_ascii=False))
-    if code == 2 and "playtest" in out:
+    if args.docs and code == 1 and "error" in out and "shown" not in out:  # 一覧を作れなかった
+        print(f"claude-show: {out['error']}", file=sys.stderr)
+    elif code == 2 and "playtest" in out:
         print(f"claude-show: {out['skipped']}なので開かない。終わってから（{out['playtest']}）", file=sys.stderr)
     elif code == 2 and args.force and "retry" in out:
         print(f"claude-show: {out['skipped']}ので開かない。{out['retry']}", file=sys.stderr)

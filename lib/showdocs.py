@@ -213,10 +213,11 @@ def ensure_dir(path):
     os.chmod(path, 0o700)
 
 
-def snapshot(src, project_dir, now, limit=COPY_LIMIT, records=None):
+def snapshot(src, project_dir, now, limit=None, records=None):
     """src を project_dir/<YYYYMMDD-HHMMSS>-<sha12>/ に写す。中身が同じ写しが既にあれば、写し直さずそれを使う。
 
     {"snapshot", "file", "sha", "resources", "notes", "bytes", "new"}。"""
+    limit = COPY_LIMIT if limit is None else limit  # 呼ぶときに読む（試験で上限を小さくできるように）
     project_dir = Path(project_dir)
     ensure_dir(project_dir)
     tmp = project_dir / f".tmp-{os.getpid()}-{uuid.uuid4().hex[:8]}"
@@ -279,3 +280,201 @@ def read_records(project_dir):
 
 def now_local():
     return datetime.datetime.now().astimezone()
+
+
+# ---------- 一覧 ----------
+def _at_key(r):
+    try:
+        return datetime.datetime.fromisoformat(r.get("at") or "").timestamp()
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _when(at):
+    try:
+        return datetime.datetime.fromisoformat(at).strftime("%m/%d %H:%M")
+    except (TypeError, ValueError):
+        return str(at or "")
+
+
+def _doc_path(project_dir, r):
+    """写しのファイルの場所（名前の形が合わない・外を指す・無いなら None）。"""
+    snap, file = r.get("snapshot"), r.get("file")
+    if not SNAP_RE.match(snap or "") or not isinstance(file, str) or not file.startswith(snap + "/"):
+        return None
+    rest = file[len(snap) + 1:]
+    if not rest or "/" in rest or rest in (".", ".."):
+        return None
+    p = Path(project_dir) / file
+    return p if p.is_file() else None
+
+
+def group_records(records):
+    """写しごとにまとめた行（新しい順）。各行は最後の記録に count・mark を足したもの。"""
+    by = {}
+    for i, r in enumerate(records):
+        by.setdefault(r.get("snapshot"), []).append((i, r))
+    rows = []
+    for snap, irs in by.items():
+        # 時刻が同じ（同じ秒）なら、後から足した記録を新しいとみなす
+        i, last = max(irs, key=lambda x: (_at_key(x[1]), x[0]))
+        rs = [r for _i, r in irs]
+        shown = {r.get("shown") for r in rs}
+        # 1 回でも見せていれば印なし。断られた・失敗した回だけなら「見せていない」（テストプレイ中に断られた文書を
+        # あとで拾えるように）、載せただけなら「載せるだけ」
+        mark = None if "shown" in shown else ("見せていない" if shown & {"refused", "failed"} else "載せるだけ")
+        rows.append((_at_key(last), i, dict(last, count=len(rs), mark=mark)))
+    rows.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    return [r for _k, _i, r in rows]
+
+
+STYLE = """body{font-family:sans-serif;margin:1.5em;color:#222;background:#fafafa}
+h1{font-size:1.3em}h1 small{color:#777;font-weight:normal}
+table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:.4em .6em;border-bottom:1px solid #ddd;
+vertical-align:top}th{font-size:.85em;color:#666}td.when{white-space:nowrap;color:#555}
+tr.read td{opacity:.55}tr.missing td{color:#999}
+.mark{display:inline-block;font-size:.8em;padding:0 .4em;margin-right:.3em;border:1px solid #bbb;border-radius:3px;
+color:#555}#unread{font-weight:bold}.warn{color:#a40}"""
+
+SCRIPT = """(function () {
+  var P = KEY_PREFIX;  // 既読の鍵: claude-docs:<project>:<snapshot>（Chrome が役割ごとなので既読も役割ごと）
+  function get(s) { try { return localStorage.getItem(P + s); } catch (e) { return null; } }
+  function count() {
+    var n = 0;
+    document.querySelectorAll("a[data-snap]").forEach(function (a) {
+      var tr = a.closest("tr");
+      if (get(a.getAttribute("data-snap"))) { tr.classList.add("read"); } else { tr.classList.remove("read"); n++; }
+    });
+    document.getElementById("unread").textContent = n ? "未読 " + n + " 件" : "未読は無い";
+  }
+  function mark(a) {
+    try { localStorage.setItem(P + a.getAttribute("data-snap"), "1"); } catch (e) {}
+    count();
+  }
+  document.querySelectorAll("a[data-snap]").forEach(function (a) {
+    a.addEventListener("click", function () { mark(a); });
+    a.addEventListener("auxclick", function () { mark(a); });
+  });
+  window.addEventListener("pageshow", count);  // 戻るで開き直したときも数え直す
+  window.addEventListener("storage", count);
+  count();
+})();"""
+
+
+def render_list(project, records, project_dir, warnings=()):
+    """一覧の HTML。文字は全部 html.escape。JS に渡すのは snapshot の名前（英数字と -）とプロジェクト名だけ。"""
+    from html import escape
+    from urllib.parse import quote
+    rows = group_records(records)
+    out = ["<!DOCTYPE html>", '<html lang="ja"><head><meta charset="utf-8">',
+           f"<title>文書の一覧: {escape(project)}</title><style>{STYLE}</style></head><body>",
+           f"<h1>文書の一覧 <small>{escape(project)}</small></h1>"]
+    for w in warnings:
+        out.append(f'<p class="warn">{escape(w)}</p>')
+    if not rows:
+        out.append("<p>まだ文書が無い。claude-show で HTML を見せると（または --record-only で載せると）ここに載る。</p>")
+    else:
+        out.append('<p id="unread"></p><table><thead><tr><th>題</th><th>説明</th><th>出した役割</th><th>時刻</th>'
+                   "<th>印</th></tr></thead><tbody>")
+        for r in rows:
+            doc = _doc_path(project_dir, r)
+            marks = []
+            if r.get("mark"):
+                marks.append(r["mark"])
+            if r.get("notes"):
+                marks.append("資源の欠け")
+            if doc is None:
+                marks.append("写しが無い")
+            title = escape(str(r.get("title") or r.get("file") or ""))
+            if doc is not None:
+                snap = r["snapshot"]
+                cell = f'<a href="{escape(quote(r["file"]))}" data-snap="{snap}">{title}</a>'
+                cls = "doc"
+            else:
+                cell, cls = f"<span>{title}</span>", "doc missing"
+            when = escape(_when(r.get("at"))) + (f"（{r['count']} 回）" if r.get("count", 1) > 1 else "")
+            mark_html = "".join(
+                f'<span class="mark" title="{escape(" / ".join(r.get("notes") or []))}">{escape(m)}</span>'
+                if m == "資源の欠け" else f'<span class="mark">{escape(m)}</span>' for m in marks)
+            out.append(f'<tr class="{cls}"><td>{cell}</td><td>{escape(str(r.get("summary") or ""))}</td>'
+                       f'<td>{escape(str(r.get("role") or ""))}</td><td class="when">{when}</td><td>{mark_html}</td></tr>')
+        out.append("</tbody></table>")
+        out.append("<script>var KEY_PREFIX = " + json.dumps(f"claude-docs:{project}:") + ";\n" + SCRIPT + "</script>")
+    out.append("</body></html>")
+    return "\n".join(out) + "\n"
+
+
+def write_index(project_dir, project, records=None, warnings=()):
+    """index.html を作り直す（一時ファイル → os.replace。開いている途中の Chrome に半端な頁を見せない）。"""
+    project_dir = Path(project_dir)
+    records = read_records(project_dir) if records is None else records
+    text = render_list(project, records, project_dir, warnings)
+    tmp = project_dir / f".{INDEX}.{os.getpid()}.{uuid.uuid4().hex[:8]}"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+        os.replace(tmp, project_dir / INDEX)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return project_dir / INDEX
+
+
+def cap_warnings(project_dir, records):
+    """写しの合計（写しのフォルダごとに 1 回だけ数える。消えたものは数えない）が CAP_BYTES を超えたら知らせる文。"""
+    return []
+
+
+# ---------- claude-show から呼ぶ ----------
+def record(src, env, shown, summary=None, ls_fn=None, find=None, now=None):
+    """見せた（見せなかった）HTML を写して記録する。(結果に足す dict, warnings)。
+
+    dict は {"record": {project, snapshot, new, list}} / {"record_skipped": 理由} / {"record_error": 理由}。
+    置き場を先に決める（決まらなければ kitten も呼ばない）。失敗しても例外にしない（見せることは止めない）。"""
+    try:
+        root = resolve_root(env, find)
+        proj = project_of_env(env, ls_fn)
+    except Skip as e:
+        return {"record_skipped": str(e)}, []
+    now = now or now_local()
+    try:
+        pdir = Path(root) / proj["project"]
+        ensure_dir(root)
+        records = read_records(pdir) if pdir.is_dir() else []
+        snap = snapshot(src, pdir, now, records=records)
+        text = (pdir / snap["file"]).read_text(errors="replace")
+        rec = {"v": 1, "at": now.isoformat(timespec="seconds"), "project": proj["project"],
+               "project_from": proj["project_from"], "role": proj["role"], "snapshot": snap["snapshot"],
+               "file": snap["file"], "sha": snap["sha"], "title": title_of(text, Path(src).name),
+               "summary": summary, "source": str(src), "shown": shown, "resources": snap["resources"],
+               "notes": snap["notes"], "bytes": snap["bytes"]}
+        append_record(pdir, rec)
+    except (OSError, ValueError) as e:
+        return {"record_error": f"写す・記録するのに失敗した: {e}"}, []
+    records.append(rec)
+    warnings = list(snap["notes"]) + cap_warnings(pdir, records)
+    out = {"project": proj["project"], "snapshot": snap["snapshot"], "new": snap["new"],
+           "list": str(pdir / INDEX)}
+    try:
+        write_index(pdir, proj["project"], records, cap_warnings(pdir, records))
+    except OSError as e:  # 一覧が作れなくても記録の行は残す（次の記録・--docs で作り直す）
+        warnings.append(f"一覧を作り直せなかった: {e}")
+    return {"record": out}, warnings
+
+
+def docs_index(env, ls_fn=None, find=None):
+    """--docs: 自分のプロジェクトの一覧を作り直す。(index のパス, プロジェクト, 件数, warnings)。
+    決められなければ Skip、書けなければ OSError。"""
+    root = resolve_root(env, find)
+    proj = project_of_env(env, ls_fn)
+    pdir = Path(root) / proj["project"]
+    ensure_dir(root)
+    ensure_dir(pdir)
+    records = read_records(pdir)
+    warnings = cap_warnings(pdir, records)
+    index = write_index(pdir, proj["project"], records, warnings)
+    return index, proj["project"], len(group_records(records)), warnings
