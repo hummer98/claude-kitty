@@ -770,12 +770,65 @@ def target_tab(roster, role, pinned=()):
 
 # ---- restart ---------------------------------------------------------------
 
-def restart_refusal(role, pane, session_json, state_word, guard_running, waiter, left=None):
+IDLE_WORDS = ("", "idle", "done")
+# 待受中のうち、同じ会話を開き直してよい待ちの鍵: 手で付けた「問いを残した」（claude-state waiting、tag なし）だけ。
+# 判断待ちの一覧（pending）は waits の外にあり、resume の SessionStart で戻るので、いつでもよい
+REOPEN_OK_WAITS = ("manual",)
+
+
+def wait_refusal(word, rec):
+    """claude-state から見て、同じ会話を開き直してよいか（restart・fork の元・reboot で共通）。
+    よければ None、だめなら理由の断片。
+
+    空・idle・done はよい。waiting（待受中）は「何も実行しておらず、人の返事を待っている」ときだけよい:
+    記録（rec）で本体が動いておらず（main が偽）、動いているサブエージェントも無く（待ちが 1 つでもあると、背景の
+    サブエージェントが動いていても waiting になる。lib/state.py の derive）、待ちが手の待ち（tag なし）と判断待ち
+    （pending）だけのとき。許可の確認・AskUserQuestion・通知の待ちは、その場の画面の上の問いで、開き直すと消える。
+    tag つきの手の待ち（claude-browser login wait の login など）は、背景で動くツールが付け外しする印で、開き直すと
+    ツールの待ちと食い違いうる。relay（別の端末から届いて渡していない）は開き直すと印が外れる。どれも断る。"""
+    if word in IDLE_WORDS:
+        return None
+    if word != "waiting":
+        return f"claude-state={word}"
+    if not isinstance(rec, dict):
+        return "claude-state=waiting。記録が読めず、本体やサブエージェントが動いていないか分からない"
+    from state import normalize, running_agents
+    r = normalize(rec)
+    if r.get("main") or running_agents(r):
+        return "claude-state=waiting。待受中だが、本体か背景のサブエージェントが動いている"
+    for k, w in sorted(r["waits"].items()):
+        kind = w.get("kind")
+        if k in REOPEN_OK_WAITS and kind == "manual" and not w.get("hold"):
+            continue
+        if kind == "manual":
+            return f"claude-state=waiting。名前つきの待ち（{k.partition(':')[2] or k}）がある（ツールが付けた印。開き直すと食い違う）"
+        if kind == "ask":
+            return "claude-state=waiting。AskUserQuestion の問いに答える途中"
+        if kind in ("permission", "notify"):
+            return "claude-state=waiting。許可の確認か入力の求めが出ている"
+        return f"claude-state=waiting。開き直してよいか分からない待ち（{kind}）がある"
+    if r.get("relay"):
+        return "claude-state=waiting。別の端末から届いた知らせ（claude-relay）を渡していない"
+    return None
+
+
+def wait_mark_lost(rec):
+    """開き直すと外れる待受中の印があるか: 手の待ち（tag なし）が付いていて、判断待ち（pending）が無い・決め直し待ち。
+    resume の SessionStart は待ち（waits）を空にし、判断待ちだけを戻す（lib/state.py の transition）。"""
+    if not isinstance(rec, dict):
+        return False
+    from state import normalize, pending_active
+    r = normalize(rec)
+    return any(k in REOPEN_OK_WAITS for k in r["waits"]) and not pending_active(r)
+
+
+def restart_refusal(role, pane, session_json, state_word, guard_running, waiter, left=None, state_rec=None):
     """起動し直してよいか。だめなら理由（文字列）、よければ None。
 
     pane: pane_session() の結果。session_json: そのセッションの ~/.claude/sessions の JSON。
     state_word: claude-state get の 1 語（無ければ ""）。guard_running: 保護するプロセスが動いているか。
     waiter: そのセッションを開いた claude-wait の記録 {"pid"}（無ければ None）。
+    state_rec: claude-state の記録（waiting のとき、開き直してよい待ちかを見る。wait_refusal）。
     """
     if guard_running:
         return "保護するプロセス（view.guard。全画面のアプリなど）が動いているので止めない"
@@ -789,8 +842,9 @@ def restart_refusal(role, pane, session_json, state_word, guard_running, waiter,
     if status != "idle":
         hint = "。背景のシェルが残っているかもしれない（claude-roster status で見る）" if status == "shell" else ""
         return f"{role} は idle でない（status={status}）{hint}"
-    if state_word and state_word not in ("idle", "done"):
-        return f"{role} は idle でない（claude-state={state_word}）"
+    why = wait_refusal(state_word, state_rec)
+    if why:
+        return f"{role} は idle でない（{why}）"
     if not waiter or not pane.get("waiter_pid") or waiter.get("pid") != pane["waiter_pid"]:
         return (f"{role} の claude は、続きの指示に対応した claude-wait から開かれていない"
                 "（止めるとシェルに戻るだけなので止めない。一度 /exit して claude-wait で開き直す）")
@@ -844,14 +898,16 @@ def parked_stop_argv(claude, bg):
     return [claude, "stop", job]
 
 
-def parked_front_refusal(role, front_sj, state_word):
+def parked_front_refusal(role, front_sj, state_word, state_rec=None):
     """背景に移った会話の前面（古い ID の claude）が idle か。だめなら理由、よければ None。
-    前面の記録は背景が busy でも idle のままなので、背景の記録（restart_refusal）と両方を見る。"""
+    前面の記録は背景が busy でも idle のままなので、背景の記録（restart_refusal）と両方を見る。
+    claude-state の待受中は restart_refusal と同じ規則（wait_refusal）。"""
     status = (front_sj or {}).get("status")
     if status != "idle":
         return f"{role} の前面の claude は idle でない（status={status}）"
-    if state_word and state_word not in ("idle", "done"):
-        return f"{role} の前面の claude は idle でない（claude-state={state_word}）"
+    why = wait_refusal(state_word, state_rec)
+    if why:
+        return f"{role} の前面の claude は idle でない（{why}）"
     return None
 
 
@@ -927,14 +983,15 @@ def read_next(text, waiter_pid, wait_id, now, max_age=NEXT_MAX_AGE):
 FORK_ROLE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]*$")
 
 
-def fork_refusal(src, new, entry, pane, session_json, state_word, taken, busy):
+def fork_refusal(src, new, entry, pane, session_json, state_word, taken, busy, state_rec=None):
     """分岐してよいか。だめなら理由（文字列）、よければ None。
 
     entry: 名簿の src の項目（無ければ None）。pane: src のペインの pane_session()（ペインが無ければ None）。
     session_json: src の ~/.claude/sessions の JSON。state_word: claude-state get の 1 語。
     taken: 使われている役割の名前（いまの kitty のペインと名簿。寝ている・ペインの無い役割も入る）。
-    busy: busy_sessions() の {session_id: 理由}。
+    busy: busy_sessions() の {session_id: 理由}。state_rec: src の claude-state の記録（wait_refusal）。
     元が動いているときは idle のときだけ（ターンの途中で分けると、新しい側がやりかけのターンを持って始まる）。
+    待受中は restart と同じ規則で通す（元は止めないので、問いの画面も消えない）。
     元が動いていない（寝ている・ペインが無い・シェルに戻った）なら、名簿の ID がどこでも開かれていないときだけ。
     """
     if not isinstance(new, str) or not FORK_ROLE_RE.match(new):
@@ -954,8 +1011,9 @@ def fork_refusal(src, new, entry, pane, session_json, state_word, taken, busy):
         if status != "idle":
             hint = "。背景のシェルが残っているかもしれない（claude-roster status で見る）" if status == "shell" else ""
             return f"{src} は idle でない（status={status}）{hint}"
-        if state_word and state_word not in ("idle", "done"):
-            return f"{src} は idle でない（claude-state={state_word}）"
+        why = wait_refusal(state_word, state_rec)
+        if why:
+            return f"{src} は idle でない（{why}）"
         return None
     if pane is not None and pane["state"] == "waiting":
         return f"{src} のペインで claude-wait が待っている（開く途中なので分けない）"

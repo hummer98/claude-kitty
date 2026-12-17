@@ -859,6 +859,28 @@ class Cli(unittest.TestCase):
         self.hook("SessionStart", {"source": "startup"})  # 新しい会話には持ち越さない
         self.assertNotIn("pending", self.state())
 
+    def test_resume_restores_waiting_color_and_tab_mark(self):
+        # claude-roster restart・reboot は、待受中（問いを残した・判断待ち）のセッションも止めて同じ会話を resume する。
+        # 開き直したあと、判断待ちの一覧と一緒に、待受中の色とタブの「●」が戻ること
+        self.answers([Q])
+        self.turn("色を決めたい", "トンマナ A・B・C のどれにしますか")
+        self.assertEqual(self.cli("waiting").returncode, 0)  # 担当が手で付けた「問いを残した」
+        waiting_bg = ["@", "--to", "unix:/fake/kitty-1", "set-colors", "--match", "id:4", "background=#2e2a22"]
+        mark = ["@", "--to", "unix:/fake/kitty-1", "set-tab-title", "--match", "id:3", "● standby"]
+        for end in (True, False):  # SessionEnd が来た（SIGTERM で穏やかに終わった）・来なかった
+            if end:
+                self.hook("SessionEnd")
+                self.assertIsNone(self.state())
+            n = len(self.kcalls())
+            self.hook("SessionStart", {"source": "resume"})
+            st = self.state()
+            self.assertEqual((st["state"], st["reason"], st["pending"]["items"]), ("waiting", "pending", Q), end)
+            self.assertEqual(st["waits"], {}, end)  # 手の待ちは戻らない（判断待ちが待受中を保つ）
+            calls = self.kcalls()[n:]
+            if end:
+                self.assertIn(waiting_bg, calls)
+                self.assertIn(mark, calls)
+
     def test_judge_after_session_end_is_dropped(self):
         cs = load_cli()
         self.hook("UserPromptSubmit", {"prompt": "x"})
