@@ -8,6 +8,7 @@ kitten は偽のスクリプト（ls の JSON を返し、ほかの呼び出し�
 """
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -172,23 +173,35 @@ class SessionFileMaxRows(unittest.TestCase):
         text = R.session_file(r, ["lead", "a", "s1", "s2", "s3", "s4", "s5"], "w", max_rows=2)
         self.assertEqual(launch_shape(tab_lines(text, "standby")), [
             ("s1", None, None),
-            "focus_matching_window var:role=s1", ("s4", "--location=hsplit", "--bias=50"),
-            "focus_matching_window var:role=s1", ("s2", "--location=vsplit", "--bias=67"),
-            "focus_matching_window var:role=s2", ("s3", "--location=vsplit", "--bias=50"),
-            "focus_matching_window var:role=s4", ("s5", "--location=vsplit", "--bias=50")])
+            "focus_matching_window var:role=^s1$", ("s4", "--location=hsplit", "--bias=50"),
+            "focus_matching_window var:role=^s1$", ("s2", "--location=vsplit", "--bias=67"),
+            "focus_matching_window var:role=^s2$", ("s3", "--location=vsplit", "--bias=50"),
+            "focus_matching_window var:role=^s4$", ("s5", "--location=vsplit", "--bias=50")])
 
     def test_standby_two_and_one(self):
         r = self.roster([["a"]], ["s1", "s2"])
         text = R.session_file(r, ["lead", "a", "s1", "s2"], "w", max_rows=2)
         self.assertEqual(launch_shape(tab_lines(text, "standby")), [
-            ("s1", None, None), "focus_matching_window var:role=s1", ("s2", "--location=hsplit", "--bias=50")])
+            ("s1", None, None), "focus_matching_window var:role=^s1$", ("s2", "--location=hsplit", "--bias=50")])
         text = R.session_file(r, ["lead", "a", "s1"], "w", max_rows=2)
         self.assertEqual(launch_shape(tab_lines(text, "standby")), [("s1", None, None)])
         # 統括を開かないとき（統括のタブの役も standby へ）も同じ組み方
         text = R.session_file(r, ["a", "s1", "s2"], "w", max_rows=2)
         self.assertEqual(launch_shape(tab_lines(text, "standby")), [
-            ("a", None, None), "focus_matching_window var:role=a", ("s2", "--location=hsplit", "--bias=50"),
-            "focus_matching_window var:role=a", ("s1", "--location=vsplit", "--bias=50")])
+            ("a", None, None), "focus_matching_window var:role=^a$", ("s2", "--location=hsplit", "--bias=50"),
+            "focus_matching_window var:role=^a$", ("s1", "--location=vsplit", "--bias=50")])
+
+    def test_standby_focus_matches_whole_role_name(self):
+        # kitty の var: は部分一致の正規表現なので、似た名前（dev と dev-2、a.b と axb）を取り違えないよう全体に当てる
+        r = self.roster([["a"]], ["dev-2", "dev", "a.b", "axb"])
+        text = R.session_file(r, ["lead", "a", "dev-2", "dev", "a.b", "axb"], "w", max_rows=2)
+        focus = [x for x in tab_lines(text, "standby") if x.startswith("focus_matching_window")]
+        self.assertIn("focus_matching_window var:role=^dev\\-2$", focus)
+        for line in focus:
+            key, _, pat = line.split(" ", 1)[1].partition(":")[2].partition("=")
+            self.assertEqual(key, "role")
+            hits = [n for n in ("dev-2", "dev", "a.b", "axb", "lead", "a") if re.search(pat, n)]  # kitty と同じ search
+            self.assertEqual(len(hits), 1, (line, hits))
 
     def test_without_max_rows_standby_is_one_column(self):
         r = self.roster([["a"], ["b"], ["c"]], ["s1", "s2", "s3"])

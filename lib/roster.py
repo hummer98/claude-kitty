@@ -662,6 +662,14 @@ def plan_restore(roster, present_roles, busy, only=None, include_absent=False, i
     return launch, skipped
 
 
+def _focus_line(role):
+    """セッションファイルで role のペインに入力先を移す行。
+
+    kitty の var: の照合は正規表現の部分一致（re.search。kitty 0.51 で確認）なので、`var:role=dev` は dev-2 にも当たる。
+    役割の名前全体に当てるため ^…$ で囲み、名前の中の記号は re.escape する（行の残りはそのまま kitty に渡る）。"""
+    return f"focus_matching_window var:role=^{re.escape(role)}$"
+
+
 def _stack_lines(roles, sess, wait_cmd, max_rows):
     """統括のいないタブのペイン。max_rows が無ければ縦 1 列、あれば max_rows 段までに組む。
 
@@ -675,13 +683,13 @@ def _stack_lines(roles, sess, wait_cmd, max_rows):
     out = [_launch_line(rows[0][0], sess[rows[0][0]], wait_cmd)]
     n = len(rows)
     for i in range(1, n):
-        out.append(f"focus_matching_window var:role={rows[i - 1][0]}")
+        out.append(_focus_line(rows[i - 1][0]))
         out.append(_launch_line(rows[i][0], sess[rows[i][0]], wait_cmd,
                                 ["--location=hsplit", f"--bias={round(100 * (n - i) / (n - i + 1))}"]))
     for row in rows:
         k = len(row)
         for j in range(1, k):
-            out.append(f"focus_matching_window var:role={row[j - 1]}")
+            out.append(_focus_line(row[j - 1]))
             out.append(_launch_line(row[j], sess[row[j]], wait_cmd,
                                     ["--location=vsplit", f"--bias={round(100 * (k - j) / (k - j + 1))}"]))
     return out

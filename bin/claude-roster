@@ -500,6 +500,9 @@ def restore(args, view, conf, rost):
             return 0, launch, skipped
         before = {s for s, _ in kitties()}
         launcher = ENV.get("CLAUDE_ROSTER_LAUNCHER") or str(HERE / "bin/claude-kitty")
+        # 統括のタブを組んだ集合（セッションファイルも claude-view rows も restore_rows(…, launch, …)）。reboot の
+        # 照らし合わせが、試し直しのあとも最後に並べた集合で期待値を作るために残す
+        args.arranged = set(launch)
         args.launched = True  # reboot の作業プロセスは、起動したあとで止まっても、もう 1 つは起動しない
         subprocess.run([launcher, str(sfile)], check=False)
         kwait = envf("CLAUDE_ROSTER_KITTY_WAIT", 20)  # 試験用に短くできる
@@ -542,6 +545,7 @@ def restore(args, view, conf, rost):
     if rearrange and any(r in launch for row in main.get("rows", []) for r in row):
         keep = present | set(launch)
         rows = R.restore_rows(main["rows"], keep, [p for p in pins if p in keep], view.get("max_rows"))
+        args.arranged = keep  # 上と同じく、reboot の照らし合わせのため（並べ直した集合）
         if not args.dry_run:
             time.sleep(0.5)
         run_view(sock, left, rows, args.dry_run)
@@ -1820,10 +1824,10 @@ class RebootWorker:
         self.release_roster_lock()
         self.phase("restoring")
         rost = json.loads(json.dumps(rost))
-        expect, _, _ = reboot_expect(rost, {}, view["pinned"], view.get("max_rows"))
+        expect, _, _ = reboot_expect(rost, {}, view["pinned"])  # 使うのは役割だけ（段組みは照らし合わせで作る）
         exclude = set(self.before_socks or ())
         skipped_all = {}
-        opened = set()  # restore が開いた役割（試し直しの分も。照らし合わせの段組みはこの集合で切り直す）
+        arranged = None  # restore が最後に統括のタブを並べた集合（照らし合わせの段組みはこの集合で切り直す）
         roles, to = None, None
         launched = False
         delay = envf("CLAUDE_ROSTER_REBOOT_RETRY_DELAY", 5)
@@ -1838,12 +1842,14 @@ class RebootWorker:
             # exclude: 終わらせる前からあった kitty（試験用など）には足さない
             ns = argparse.Namespace(roles=roles, source=None, dry_run=False, include_absent=False,
                                     include_sleeping=False, force=True, to=to, exclude=exclude, started=None,
-                                    launched=False)
+                                    launched=False, arranged=None)
             try:
                 self.test_point(f"restore-{attempt + 1}")
                 _, launch, skipped = restore(ns, view, conf, rost)
             except (Exception, SystemExit) as e:  # noqa: BLE001  kitten の時間切れなども、回数の中で試し直す
                 launched = launched or ns.launched
+                if ns.arranged is not None:  # 起動したあとで止まっても、セッションファイルの形で並んでいる
+                    arranged = ns.arranged
                 code = e.code if isinstance(e, SystemExit) else f"{type(e).__name__}: {e}"
                 self.say(f"restore が止まった（{attempt + 1} 回目、{code}）")
                 roles = None
@@ -1856,7 +1862,8 @@ class RebootWorker:
                 skipped_all[r] = why
             for r in launch:
                 skipped_all.pop(r, None)
-            opened |= set(launch)
+            if ns.arranged is not None:  # 何も足さなかった回（launch が空）は、前の回の並びのまま
+                arranged = ns.arranged
             # 落ちた直後は claude の後片付けが終わらず「いま動いている」と見えることがある（docs の「もう一度」）
             again = [r for r, why in skipped if r in expect and ("動いている" in why or "開いている" in why or "待っている" in why)]
             if not again:
@@ -1868,7 +1875,7 @@ class RebootWorker:
         deadline = time.monotonic() + envf("CLAUDE_ROSTER_REBOOT_VERIFY_WAIT", 30)
         main = next((t for t in rost["tabs"] if "rows" in t), None)
         while True:
-            ok, bad, layout = self.check(rost, expect, main, view, exclude, opened)
+            ok, bad, layout = self.check(rost, expect, main, view, exclude, arranged)
             if not bad and not layout or time.monotonic() >= deadline:
                 break
             time.sleep(1.0)
@@ -1897,7 +1904,7 @@ class RebootWorker:
                 return None
             time.sleep(0.5)
 
-    def check(self, rost, expect, main, view, exclude, opened=None):
+    def check(self, rost, expect, main, view, exclude, arranged=None):
         left = rost["left"]
         hits = [(s, d) for s, d in kitties() if s not in exclude and (left in roles_in(d) or set(expect) & roles_in(d))]
         if len(hits) != 1:
@@ -1913,11 +1920,12 @@ class RebootWorker:
                 rows_now = next((t["rows"] for t in cur["tabs"] if "rows" in t), [])
             except (KeyError, ValueError):
                 rows_now = None
-            # view.max_rows があれば、restore が開いた集合（opened。無ければ expect）で切り直した段組みから、現れた
-            # 役割だけを残す（ここでは切り直さない。1 人が現れなかっただけで、段組みが違うと余計に言わないため）
+            # view.max_rows があれば、restore が最後に並べた集合（arranged。分からなければ expect）で切り直した
+            # 段組みから、現れた役割だけを残す（ここでは切り直さない。1 人が現れなかっただけで、段組みが違うと
+            # 余計に言わないため）。claude-view rows と同じ集合・同じ計算で期待値を作る
             base = main.get("rows")
             if view.get("max_rows") is not None:
-                keep = set(expect if opened is None else opened)
+                keep = set(expect if arranged is None else arranged)
                 base = R.restore_rows(base, keep, [p for p in view["pinned"] if p in keep and p != left], view["max_rows"])
             rows_exp = pin_rows(R.filter_rows(base, set(by_role)),
                                 [p for p in view["pinned"] if p in by_role and p != left])
