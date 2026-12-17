@@ -41,7 +41,28 @@ def cmd_hook(event, env):
             relay.finish(env, role, rest)
     except BaseException as e:  # noqa: BLE001 — hook は Claude Code を止めない
         relay.hook_log_error(env, event, f"{type(e).__name__}: {e}")
+    try:
+        revive_worksheet(env)
+    except BaseException as e:  # noqa: BLE001
+        relay.hook_log_error(env, event, f"worksheet: {type(e).__name__}: {e}")
     return 0
+
+
+def revive_worksheet(env, now=None):
+    """外に置いた生きているワークシートがあって、返答を取りに行く常駐がいなければ起こし直す（docs/worksheet.md）。
+    毎ターン走るので、まず remote.until（外に置いたもののいちばん遅い期限。lib/worksheet.py の state_dir の下）の
+    1 ファイルだけを見て、期限の中のときだけ worksheet を読み込む。"""
+    import time
+    import relay
+    base = Path(env["XDG_STATE_HOME"]) if env.get("XDG_STATE_HOME") else relay.home(env) / ".local" / "state"
+    try:
+        until = float((base / "claude-kitty" / "worksheet" / "remote.until").read_text().strip())
+    except (OSError, ValueError):
+        return False
+    if until <= (time.time() if now is None else now):
+        return False
+    import worksheet
+    return worksheet.revive(env, now=now)
 
 
 def cmd_recv(argv, env):

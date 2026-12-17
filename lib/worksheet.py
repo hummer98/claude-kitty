@@ -1,5 +1,7 @@
 """claude-worksheet: 即興の HTML の頁（ワークシート）を置き、開いた人がその頁で送った返答を、置いたセッションの役割の
-受信箱（claude-relay）で受け取る（bin/claude-worksheet の中身）。仕様は docs/worksheet.md。ここは段 1（手元）。
+受信箱（claude-relay）で受け取る（bin/claude-worksheet の中身）。仕様は docs/worksheet.md。ここは段 1（手元）と、
+常駐の中の段 2（外の置き場に置いたもの）の取りに行く係の呼び出し。外に置く・取りに行く・公開の中身は lib/worksheet_remote.py と
+lib/worksheet_deploy.py。
 
 - `show` は頁を状態の置き場に写し、常駐（`serve`）を起こして、`http://127.0.0.1:<port>/w/<ID>/` を claude-show で開く。
 - 常駐は 127.0.0.1 だけで待ち、頁・頁の JavaScript（lib/worksheet.js）を配り、返答の POST を relay の receive()
@@ -9,7 +11,10 @@
 
 置き場: $XDG_STATE_HOME/claude-kitty/worksheet/（フォルダ 700・ファイル 600）
   <ID>/meta.json・<ID>/page.html、serve.json（常駐の pid・起動時刻・port）、port（前に使った port。起き直しで同じ port を使う）、
-  serve.log（常駐のログ）、.lock（作る・止める・返答の数・常駐の終わりを並べる）、serve.lock（常駐を 1 つにする）
+  serve.log（常駐のログ）、.lock（作る・止める・返答の数・常駐の終わりを並べる）、serve.lock（常駐を 1 つにする）、
+  remote.until（外に置いた生きているワークシートの、いちばん遅い期限。relay の hook が常駐を起こし直すか見る）、
+  revive.at（hook が起こした時刻。起こし続けない歯止め）、pull.json・pull.lock（取りに行く係の続きの位置。worksheet_remote）、
+  deploy/（公開の手順が作る wrangler.toml と Worker の写し。worksheet_deploy）
 """
 import contextlib
 import fcntl
@@ -37,12 +42,14 @@ SHOW = REPO / "bin" / "claude-show"
 
 HOST = "127.0.0.1"
 ID_RE = relay.WORKSHEET_ID_RE
-MAX_REPLIES = 200                 # 1 つのワークシートが受ける返答の数（段 2 の put --max-replies で変えられる予定）
+MAX_REPLIES = 200                 # 1 つのワークシートが受ける返答の数（put は --max-replies で変えられる）
 MAX_EXPIRES = 30 * 86400          # --expires の上限（30 日）
 DEFAULT_EXPIRES = "24h"
 MAX_PAGE_BYTES = 16 * 1024 * 1024  # 手元の頁の大きさの歯止め（画像を data: で埋めた頁も置けるよう、外の 1 MiB より大きく）
 BODY_SLACK = 8192                 # 返答の POST の本文に、relay.max_bytes に足して許す分（{"value": …} の枠と符号の分）
-CHECK_SECONDS = 30                # 常駐が、生きているワークシートが残っているか・期限切れを見る間隔
+CHECK_SECONDS = 30                # 常駐が、生きているワークシートが残っているか・期限切れを見て、外の返答を取りに行く間隔
+SERVE_CAPS = ("pull",)            # 常駐ができること（serve.json に書く。pull の無い前の版の常駐は、外のものがあれば起こし直す）
+REVIVE_GAP = 60                   # relay の hook が常駐を起こし直したあと、次に起こすまで空ける秒数
 LOCK_WAIT = 10.0                  # 起き直すとき、終わりかけの前の常駐が serve.lock を放すのを待つ秒数
 START_WAIT = 10.0                 # show などが、起こした常駐の serve.json を待つ秒数
 LOCAL_SENDER = "手元の窓"
@@ -90,6 +97,8 @@ def write_bytes_private(path, data):
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(data)
+            f.flush()
+            os.fsync(f.fileno())  # 電源断で続きの位置（pull.json）が空・古い版に戻って、返答を重ねて入れないように
         os.replace(tmp, path)
     except BaseException:
         with contextlib.suppress(FileNotFoundError):
@@ -159,20 +168,20 @@ def page_title(data, fallback):
     return t or fallback
 
 
-def create(env, page, title, role, expires, now=None, max_replies=MAX_REPLIES, file=None):
-    """ワークシートを置く。meta を返す。page は頁の HTML（bytes）、expires は秒。"""
+def create(env, page, title, role, expires, now=None, max_replies=MAX_REPLIES, file=None, extra=None, wid=None):
+    """ワークシートを置く。meta を返す。page は頁の HTML（bytes）、expires は秒。
+    extra は meta に足す欄（外に置くもの: via link・remote・streams・links・max_bytes）。wid を渡せばその ID で（無ければ乱数）。"""
     now = time.time() if now is None else now
     with state_lock(env):
         d = state_dir(env)
-        while True:
+        while wid is None or (d / wid).exists():
             wid = new_id()
-            if not (d / wid).exists():
-                break
         wd = d / wid
         relay.mkdir_private(wd)
         meta = {"id": wid, "title": relay.clean(title, 200).replace("\n", " "), "role": role, "via": "local",
                 "created": now, "created_at": relay.now_iso(now), "expires": now + expires,
                 "expires_at": relay.now_iso(now + expires), "max_replies": max_replies, "replies": 0, "file": file}
+        meta.update(extra or {})
         write_bytes_private(wd / "page.html", page)
         write_json(wd / "meta.json", meta)
     return meta
@@ -193,6 +202,17 @@ def alive(meta, now=None):
 def live_meta(env, wid, now=None):
     meta = load_meta(env, wid)
     return meta if alive(meta, now) else None
+
+
+def is_remote(meta):
+    return isinstance(meta, dict) and meta.get("remote") is True
+
+
+def live_local_meta(env, wid, now=None):
+    """手元の口（127.0.0.1）で配る・受けるワークシート。外に置いたものの ID を手元の口で開かせない
+    （開けると、外の人向けの頁への記入が「手元の窓」の札で届くため）。"""
+    meta = live_meta(env, wid, now)
+    return meta if meta is not None and not is_remote(meta) else None
 
 
 def all_metas(env):
@@ -270,7 +290,7 @@ def accept_reply(env, wid, value, now=None):
     if size > conf["max_bytes"]:
         return 413, {"ok": False, "error": f"大きすぎる（{size} バイト。{conf['max_bytes']} バイトまで）"}
     with state_lock(env):
-        meta = live_meta(env, wid, now)
+        meta = live_local_meta(env, wid, now)
         if meta is None:
             return 404, {"ok": False, "error": "このワークシートは無い（期限切れか、止めた）"}
         if meta.get("replies", 0) >= meta.get("max_replies", MAX_REPLIES):
@@ -340,7 +360,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(500, b"worksheet.js")
             return self._send(200, js, "text/javascript; charset=utf-8", {"X-Content-Type-Options": "nosniff"})
         m = re.match(r"^/w/([A-Za-z0-9_-]{22})(/|/info\.json)?\Z", path)
-        meta = live_meta(env, m.group(1)) if m else None
+        meta = live_local_meta(env, m.group(1)) if m else None
         if meta is None:
             return self._send(404, b"not found")
         wid = meta["id"]
@@ -363,7 +383,7 @@ class Handler(BaseHTTPRequestHandler):
         if ctype != "application/json":
             return self._json(403, {"ok": False, "error": "Content-Type は application/json だけ"})
         m = re.match(r"^/w/([A-Za-z0-9_-]{22})/reply\Z", urlsplit(self.path).path)
-        if not m or live_meta(self.server.env, m.group(1)) is None:
+        if not m or live_local_meta(self.server.env, m.group(1)) is None:
             return self._json(404, {"ok": False, "error": "このワークシートは無い（期限切れか、止めた）"})
         try:
             length = int(self.headers.get("Content-Length") or "")
@@ -440,10 +460,40 @@ def last_port(env):
     return p if 1024 <= p <= 65535 else 0
 
 
-def run_serve(env, check_seconds=CHECK_SECONDS, stop=None, lock_timeout=LOCK_WAIT):
+def _pull_tick(env, pull, state):
+    """外に置いた生きているワークシートがあれば、返答を 1 回取りに行く（失敗しても常駐は止めない。同じ失敗はログに 1 回）。"""
+    if not any(is_remote(m) for m in live(env)):
+        return
+    try:
+        res = pull(env)
+        err = (res or {}).get("error")
+    except Exception as e:  # noqa: BLE001 — 置き場に届かなくても、手元の口は続ける
+        err = f"{type(e).__name__}: {e}"
+    if err and err != state.get("err"):
+        log(env, f"pull error: {err}")
+    elif not err and state.get("err"):
+        log(env, "pull ok")
+    state["err"] = err
+
+
+def _log_expired(env, gone):
+    """期限で消えたワークシートを 1 行に。外に置いたもので、受信箱に入れられずに残っていた返答があれば、その数も
+    （期限までに入れられなかった返答は置き場とともに消える。docs/worksheet.md の「上限と、断られたとき」）。"""
+    import worksheet_remote
+    unpulled = worksheet_remote.unpulled_counts(env, gone)
+    log(env, f"expired {len(gone)}: {','.join(gone)}")
+    for wid, n in unpulled.items():
+        log(env, f"expired-unpulled {wid} {n}")
+
+
+def run_serve(env, check_seconds=CHECK_SECONDS, stop=None, lock_timeout=LOCK_WAIT, pull=None):
     """常駐の本体。生きているワークシートが無くなったら（stop が立っても）終わり、serve.json を消す。終了コード。
-    ほかの常駐が動いていれば（serve.lock が取れなければ）、lock_timeout 秒待ってから何もせずに終わる。"""
+    ほかの常駐が動いていれば（serve.lock が取れなければ）、lock_timeout 秒待ってから何もせずに終わる。
+    外に置いた生きているワークシートがあれば、check_seconds ごとに pull（既定 worksheet_remote.pull_once）で返答を取りに行く。"""
     import proc
+    if pull is None:
+        import worksheet_remote
+        pull = worksheet_remote.pull_once
     stop = stop or threading.Event()
     d = state_dir(env)
     relay.mkdir_private(d)
@@ -458,22 +508,29 @@ def run_serve(env, check_seconds=CHECK_SECONDS, stop=None, lock_timeout=LOCK_WAI
                 if time.monotonic() >= end:
                     return 0
                 time.sleep(0.05)
-        sweep(env)
+        gone = sweep(env)
+        if gone:
+            _log_expired(env, gone)
         if not live(env):
             return 0
         srv = make_server(env, last_port(env))
         port = srv.server_address[1]
         pid = os.getpid()
-        write_serve_info(env, {"pid": pid, "start": proc.start_time(pid), "port": port, "started_at": relay.now_iso()})
+        write_serve_info(env, {"pid": pid, "start": proc.start_time(pid), "port": port, "started_at": relay.now_iso(),
+                               "caps": list(SERVE_CAPS)})
         write_bytes_private(d / "port", f"{port}\n".encode())
         log(env, f"start pid={pid} port={port}")
         t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.2}, daemon=True)
         t.start()
+        pull_state = {}
         try:
+            _pull_tick(env, pull, pull_state)  # 起き直したら、まず続きから取る
             while not stop.wait(check_seconds):
                 gone = sweep(env)
                 if gone:
-                    log(env, f"expired {len(gone)}: {','.join(gone)}")
+                    _log_expired(env, gone)
+                    refresh_remote_until(env)
+                _pull_tick(env, pull, pull_state)
                 with state_lock(env):
                     if not live(env):
                         # 残りなしと決めたら、ロックの中で serve.json を消す（このあと置いた show は、新しい常駐を起こす）
@@ -554,8 +611,27 @@ def spawn_detached(env):
     return name
 
 
+def retire_old_serve(env, wait=3.0):
+    """外に置いた生きているワークシートがあるのに、動いている常駐が取りに行けない前の版（serve.json に caps の pull が
+    無い）なら止める（その常駐は外のものも生きていると数えて終わらず、返答を 1 度も取らないため）。止めたら True。"""
+    import signal
+    info = read_serve(env)
+    if not info or "pull" in (info.get("caps") or []) or not relay.same_process(info.get("pid"), info.get("start")):
+        return False
+    if not any(is_remote(m) for m in live(env)):
+        return False
+    with contextlib.suppress(OSError):
+        os.kill(info["pid"], signal.SIGTERM)
+    end = time.monotonic() + wait
+    while time.monotonic() < end and relay.same_process(info.get("pid"), info.get("start")):
+        time.sleep(0.05)
+    log(env, f"retire old serve pid={info.get('pid')} (no pull)")
+    return True
+
+
 def ensure_serve(env, spawn=None, timeout=START_WAIT):
     """常駐の port。動いていなければ起こし、serve.json が出るまで待つ。起こせなければ RuntimeError。"""
+    retire_old_serve(env)
     port = running_port(env)
     if port:
         return port
@@ -632,7 +708,8 @@ def show(env, file, title=None, expires=DEFAULT_EXPIRES, role=None, opener=None,
 
 
 def list_items(env, ensure=None):
-    """生きているワークシートの一覧（今の URL つき）。常駐がいなければ起こす（起こせなければ url は None）。"""
+    """生きているワークシートの一覧（今の URL つき）。常駐がいなければ起こす（起こせなければ手元の url は None）。
+    外に置いたものは urls（名前ごとの URL）と、その 1 本目を url に。"""
     items = live(env)
     port = running_port(env)
     if items and not port:
@@ -640,8 +717,49 @@ def list_items(env, ensure=None):
             port = (ensure or ensure_serve)(env)
         except Exception:  # noqa: BLE001
             port = None
-    return [{"id": m["id"], "title": m.get("title") or "", "url": url_for(port, m["id"]) if port else None,
-             "expires_at": m.get("expires_at"), "replies": m.get("replies", 0), "role": m.get("role")} for m in items]
+    out = []
+    for m in items:
+        it = {"id": m["id"], "title": m.get("title") or "", "via": m.get("via") or "local",
+              "url": url_for(port, m["id"]) if port else None,
+              "expires_at": m.get("expires_at"), "replies": m.get("replies", 0), "role": m.get("role")}
+        if is_remote(m):
+            links = [x for x in (m.get("links") or []) if isinstance(x, dict)]
+            it["urls"] = links
+            it["url"] = links[0].get("url") if links else None
+        out.append(it)
+    return out
+
+
+def refresh_remote_until(env, now=None):
+    """remote.until を、残っている外のワークシートのいちばん遅い期限に書き直す（無ければ消す。relay の hook が
+    止めたあとまで毎ターン worksheet を読み込まないように）。"""
+    p = state_dir(env) / "remote.until"
+    with state_lock(env):
+        ends = [m["expires"] for m in live(env, now) if is_remote(m)]
+        if ends:
+            write_bytes_private(p, f"{max(ends):.0f}\n".encode())
+        else:
+            with contextlib.suppress(FileNotFoundError):
+                p.unlink()
+
+
+def revive(env, now=None, spawn=None):
+    """relay の hook から: 外に置いた生きているワークシートがあって常駐がいなければ、起こし直す（待たない）。
+    起こしたら True。続けて起こさないよう、起こしたあと REVIVE_GAP 秒は起こさない。"""
+    now = time.time() if now is None else now
+    if not any(is_remote(m) for m in live(env, now)):
+        return False
+    retire_old_serve(env)
+    if running_port(env):
+        return False
+    mark = state_dir(env) / "revive.at"
+    with contextlib.suppress(OSError):
+        if now - mark.stat().st_mtime < REVIVE_GAP:
+            return False
+    write_bytes_private(mark, f"{now:.0f}\n".encode())
+    (spawn or spawn_detached)(env)
+    log(env, "revive (relay hook)")
+    return True
 
 
 def main(argv, env):
@@ -652,8 +770,18 @@ def main(argv, env):
     s.add_argument("file")
     s.add_argument("--title")
     s.add_argument("--expires", default=DEFAULT_EXPIRES)
-    pu = sub.add_parser("put", help="外に置く（段 2・まだ無い）")
-    pu.add_argument("rest", nargs=argparse.REMAINDER)
+    pu = sub.add_parser("put", help="外に置く（いまはリンクの形 --link だけ）")
+    pu.add_argument("file")
+    pu.add_argument("--link", action="store_true", help="リンクの形（URL の token で開く。ログインなし）")
+    pu.add_argument("--to", nargs="+", metavar="NAME", help="名前ごとに別の URL を出す（返答の送り主に名前が付く）")
+    pu.add_argument("--title")
+    pu.add_argument("--expires", default=DEFAULT_EXPIRES)
+    pu.add_argument("--max-replies", type=int, default=MAX_REPLIES)
+    pu.add_argument("--checked", action="store_true", help="置く前の点検で止まったものを、確認したうえで置く")
+    dp = sub.add_parser("deploy", help="外の置き場（Cloudflare Worker + D1）を公開する（contrib/worksheet-worker/README.md）")
+    dp.add_argument("--host", required=True, help="置き場のホスト名（カスタムドメイン）")
+    dp.add_argument("--name", default="claude-worksheet", help="Worker と D1 の名前")
+    dp.add_argument("--dry-run", action="store_true", help="打つコマンドを出すだけ（Cloudflare に触らない）")
     li = sub.add_parser("list", help="生きているワークシート")
     li.add_argument("--json", action="store_true")
     rv = sub.add_parser("revoke", help="期限の前に止める")
@@ -662,8 +790,17 @@ def main(argv, env):
     a = ap.parse_args(argv)
 
     if a.cmd == "put":
-        print("claude-worksheet: put はまだ無い（段 2）。いまは show（手元）だけ", file=sys.stderr)
-        return 2
+        import worksheet_remote
+        out, rc = worksheet_remote.put(env, a.file, link=a.link, to=a.to, title=a.title, expires=a.expires,
+                                       max_replies=a.max_replies, checked=a.checked)
+        if rc == 0:
+            print(json.dumps(out, ensure_ascii=False))
+        else:
+            print(out, file=sys.stderr)
+        return rc
+    if a.cmd == "deploy":
+        import worksheet_deploy
+        return worksheet_deploy.deploy(env, a.host, name=a.name, dry_run=a.dry_run)
     if a.cmd == "serve":
         return run_serve(env)
     if a.cmd == "show":
@@ -674,7 +811,15 @@ def main(argv, env):
             print(out, file=sys.stderr)
         return rc
     if a.cmd == "revoke":
-        if not revoke(env, a.id):
+        meta = live_meta(env, a.id) if ID_RE.match(a.id or "") else None
+        if is_remote(meta):
+            import worksheet_remote
+            ok, why = worksheet_remote.revoke(env, meta)
+            if why:
+                print(why, file=sys.stderr)
+            if not ok:
+                return 1
+        elif not revoke(env, a.id):
             print(f"claude-worksheet: {a.id} は無い（期限切れか、止めた）", file=sys.stderr)
             return 1
         print(f"止めた: {a.id}")
@@ -690,5 +835,9 @@ def main(argv, env):
         print("生きているワークシートは無い")
         return 0
     for it in items:
-        print(f"{it['id']}  {it['title']}  {it['url'] or '（常駐が起きない）'}  期限 {it['expires_at']}  返答 {it['replies']}")
+        if "urls" in it:
+            where = "  ".join(f"{x.get('to') + ': ' if x.get('to') else ''}{x.get('url')}" for x in it["urls"])
+        else:
+            where = it["url"] or "（常駐が起きない）"
+        print(f"{it['id']}  {it['title']}  {where}  期限 {it['expires_at']}  返答 {it['replies']}")
     return 0

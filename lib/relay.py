@@ -592,7 +592,9 @@ def receive(env, sender, original, data, now=None, notify=None, local=False):
             hint = f"。受け取るなら設定の relay.receivers に {role} を足す" if local else ""
             raise Refused(f"役割 {role} は受け取らない（受け取るのは {', '.join(conf['receivers'])}{hint}）")
         limit = conf["max_bytes"]
-        if len(data) > limit + STDIN_SLACK:
+        # 同じ端末の道は、本文（JSON の文字列）が記録の JSON の中でもう一度エスケープされて膨らむ（" や \ は 2 倍、
+        # 制御文字は 6 倍）。本文の上限は下で本文の大きさで見るので、生の data はその分を許す（ssh の道は今のまま）
+        if len(data) > (6 * limit if local else limit) + STDIN_SLACK:
             raise Refused(f"大きすぎる（本文は {limit} バイトまで）")
         if not data.strip():
             entry.update(result="ping")

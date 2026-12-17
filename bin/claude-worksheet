@@ -5,14 +5,18 @@
   claude-worksheet list [--json]                           生きているワークシート（今の URL）
   claude-worksheet revoke ID                               期限の前に止める
   claude-worksheet serve                                   常駐（ふつうは show が起こす）
-  claude-worksheet put …                                   外に置く（段 2・まだ無い。終了コード 2）
+  claude-worksheet put FILE --link [--to NAME…] [--title T] [--expires 24h] [--max-replies N] [--checked]
+                                                           外に置く（Cloudflare Worker の置き場。URL を人に渡す）
+  claude-worksheet deploy --host HOST [--name N] [--dry-run]   外の置き場を公開する（contrib/worksheet-worker/README.md）
 
 頁には `<script src="/worksheet.js"></script>` を足し、`worksheet.send(value)` で返答を送る（`worksheet.comments()` で、
 文字を選んでコメントをためて「まとめて送る」）。返答は relay の hook が `<worksheet-reply>` の枠で渡す。
 頁の中の script も人の操作なしに送れ、手元の返答は「直しの求め」として渡るので、外から来た文（issue・Web の抜き書きなど）を
 エスケープせずに頁へ埋めない。
-show の出力は JSON 1 行（id・url・expires_at・shown）。終了コード: 0 = 置いた（開けなくても）、1 = 常駐が起きない・止める ID が無い、
-2 = 引数・設定の誤り（打った役割が relay.receivers に無いなど。置かない）。仕様は docs/worksheet.md、中身は lib/worksheet.py。
+外に置いた頁の返答は、常駐が 30 秒ごとに置き場へ取りに行き、「未確認（リンク）」の札で受信箱に入れる（外から手元へ入る口は開けない）。
+show の出力は JSON 1 行（id・url・expires_at・shown）、put は（id・urls・expires_at）。終了コード: 0 = 置いた（開けなくても）、
+1 = 常駐が起きない・置き場が断った・止める ID が無い、2 = 引数・設定の誤り（打った役割が relay.receivers に無い、置く前の点検で
+止めた など。置かない）。仕様は docs/worksheet.md、中身は lib/worksheet.py・lib/worksheet_remote.py・lib/worksheet_deploy.py。
 """
 import os
 import sys
