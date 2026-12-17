@@ -743,6 +743,26 @@ def find_window(osw_list, wid):
     return None
 
 
+TITLE_SOURCES = ("startup", "resume", "fork")  # Claude Code が SessionStart の sessionTitle を効かせる source
+
+
+def session_title_output(enabled, event, payload, role, result):
+    """SessionStart の hook の標準出力に出す、セッションの名前を役割にそろえる JSON の 1 行（出さないなら None）。
+
+    enabled は設定 state.session_title、role はいまのペインの役割（apply が kitty から読み直して記録に書いたもの）、
+    result は apply の結果。状態を記録した回（STATES）だけ出す: 入れ子の claude・kitty の外・ロックが取れない・
+    off などの回は、どのペインのセッションか確かでないので名前を付けない。標準出力は Claude の文脈に入りうるので、
+    出さないときは何も返さない。"""
+    if enabled is not True or event != "SessionStart" or result not in STATES:
+        return None
+    if not isinstance(payload, dict) or payload.get("source") not in TITLE_SOURCES or payload.get("agent_id"):
+        return None
+    if not isinstance(role, str) or not role or payload.get("session_title") == role:
+        return None  # 同じ名前なら出さない（resume のたびに名前を付け直す出力を文脈に入れない）
+    return json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "sessionTitle": role}},
+                      ensure_ascii=False) + "\n"
+
+
 def is_claude_argv(argv):
     if not argv:
         return False

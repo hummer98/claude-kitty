@@ -16,6 +16,12 @@
 - 設定 `view.max_rows`（1 以上の整数か `null`。既定 `null`）: `claude-view equalize --balance`（キー `ctrl+shift+l` の `--window` つきも、統括のタブ・統括のいないタブ・`view.leads` のタブのどれでも）は、段の数がこの値を超えていれば、読む順のまま max_rows 段に切り直す（上が多め、差は 1 まで）。段の数を保ったまま切り直す作りのため、kitty がペインを新しい段として入れたときや縦に積んだタブで、3 段・4 段のまま等分になっていた（利用者「自動レイアウト時に、1列4行になったり、3行になったりするんですが、基本的に2行にしてほしいんですよね」）。段を増やすことはしない。`null`・無いときは今までどおり。`rows`・`restore`・`pair`・`add`・`--balance` の無い `equalize` には効かない。誤った値（0・負・文字列・小数・真偽値）は設定の誤りとして断る。
 - `claude-roster` の `restore`・`wake`・`reboot` も `view.max_rows` に従う: 名簿の統括のタブの段組みが上限を超えていれば、読む順のまま上限の段に切り直して開く・並べ直す（上限以下の段組みは名簿のまま。6/4 を 5/5 にしない）。kitty ごと開くとき、統括のいないタブ（standby・`view.leads` のタブ）も縦 1 列でなく上限の段までに組む（`2` なら 5 人 → 3/2）。名簿に 3 段で残っていると、開き直すたびに 3 段に戻っていたため（利用者「復元のときも2段にそろえてください」）。`reboot` のあとの照らし合わせも切り直した段組みと比べる。名簿に保存する段組みは切り直さない。`view.max_rows` が無いときは今までどおり（[docs/roster.md](docs/roster.md)）。
 
+- 設定 `state.session_title`（既定 `false`）: `true` なら `claude-state` の SessionStart の hook（source が `startup`・`resume`・`fork`）が、Claude Code のセッションの名前をペインの役割にそろえる（hook の出力 `sessionTitle`。`/rename` と同じ効き目）。ペインには役割があるのに、セッションの名前は人が `/rename` を打たないと付かなかったため。名前が役割と同じなら何も出さない。設定が切・役割の無いペイン・kitty の外・入れ子の claude・サブエージェントでは何も出さない。新しい hook の登録は要らない（README の [claude-state](README.md#claude-state状態の色)、[docs/config.md](docs/config.md#stateclaude-state-状態の色)）。
+
+### 変更
+
+- `claude-state` の SessionStart は、記録の役割（`role`）を信じず、kitty の ls からいまのペインの役割を読み直す（状態が変わらない回も）。SessionEnd が届かずに古い記録が残ったペインで役割が変わっていると、記録の役割が古いままだったため。ls が読めなければ記録の役割を捨て、次の hook で読み直す。
+
 ### 修正
 
 - `claude-roster restore`（kitty ごと開くとき）のセッションファイルで、入力先を移す `focus_matching_window var:role=<役割>` が、名前の一部が同じほかの役割（`dev` に対する `dev-2`、統括 `main` に対する `main-2` など）にも当たりえた。kitty の `var:` の照合は正規表現の部分一致のため。`var:role=^<役割>$`（名前の中の記号はエスケープ）にして、役割の名前全体にだけ当てる。取り違えると、統括のタブを割る位置がずれていた（最後の `claude-view rows` でそろうが、統括のいないタブはそのまま残る）。

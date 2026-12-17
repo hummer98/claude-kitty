@@ -4289,6 +4289,7 @@ SIDE_TESTS = {
     "perm_watch_test": "PermWatch",
     "agent_context_test": "AgentContext",
     "worksheet_test": "Worksheet",
+    "session_title_test": "SessionTitle",
 }
 
 

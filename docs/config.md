@@ -75,6 +75,7 @@ Flatpak / Snap の Chrome（`command` に `flatpak run …` を書いたとき�
 | `notice.contains` | `[]` | 他のセッションからのメッセージの本文にこれのどれかがあれば「通知」とみて、色を変えない |
 | `notice.prefix` | `[]` | 本文がこれのどれかで始まれば「通知」 |
 | `subagent_colors.running` | `110` | `claude-state subagents`（ステータス行の `sub: N`）の色。`null` は色なし。前の版の `.ended`（終了済みの色）は、終了済みを出さなくなったので読み捨てる（書いてあっても断らない。値が 0〜255 か null でなければ今までどおり断る） |
+| `session_title` | `false` | `true` なら、セッションの始まり（SessionStart の source が `startup`・`resume`・`fork`）で、Claude Code のセッションの名前をペインの役割（`user_vars` の `role`）にそろえる（`/rename` と同じ効き目。名前が役割と同じなら何もしない）。真偽値以外は設定の誤り（README の [claude-state](../README.md#claude-state状態の色)） |
 | `pending_judge.enabled` | `false` | 判断待ち（pending）の判定をするか。ターンが終わるたびに外から安いモデルに判断待ちの一覧を決め直させ、一覧があれば待受中の色にする（トークンを使うので既定では無効。[pending.md](pending.md)） |
 | `pending_judge.model` | `"haiku"` | 判定に使うモデル（`claude -p --model`） |
 | `pending_judge.timeout_sec` | `60` | 1 回の判定の上限（1〜600 秒）。超えたら失敗として一覧を保つ |

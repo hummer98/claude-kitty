@@ -39,7 +39,7 @@ from config import kitten_path, load_state_config  # noqa: E402
 from kstate import (Kitten, all_states, alive, load, refresh_marks, save, session_lock, state_dir,  # noqa: E402
                     state_file, state_lock, turn_origin)
 from state import (DEFAULT_BASE, background_for, claude_pid, find_window, format_list, list_rows,  # noqa: E402
-                   is_notice, merge_colors, merge_notice, merge_subagent_colors, nested_claude, paint, subagent_summary, parse_hook_input, repaint_ops, stale_holds, transition, valid_session_id,
+                   is_notice, merge_colors, merge_notice, merge_subagent_colors, nested_claude, paint, subagent_summary, parse_hook_input, repaint_ops, session_title_output, stale_holds, transition, valid_session_id,
                    viewing)
 
 KITTEN_TIMEOUT = 2.0
@@ -54,7 +54,8 @@ def conf(env):
                 "watch_sockets": None,
                 "subagent_colors": merge_subagent_colors(None),
                 "left": env.get("CLAUDE_VIEW_LEFT") or "main",
-                "pending_judge": {"enabled": False}}  # 設定が壊れているときは判定しない（トークンを使うので、確かなときだけ）
+                "pending_judge": {"enabled": False},  # 設定が壊れているときは判定しない（トークンを使うので、確かなときだけ）
+                "session_title": False}  # 名前も付けない（入れたと確かなときだけ）
 
 
 def ancestors(limit=12):
@@ -181,6 +182,9 @@ def _apply(event, payload, env, now, d, sid, wid, sock, hooked=True):
     if dead:
         payload = dict(payload, _stale_holds=dead)  # 期限切れ・付けたプロセスがいない印は、ふつうの手の待ちとして扱う
     new = transition(prev, event, payload, now)
+    if new is None and event == "SessionStart" and hooked and payload.get("source") != "compact" and prev:
+        # 状態は変わらなくても先へ進む: SessionEnd が届かずに残った記録の role を、いまのペインのものに読み直すため（下）
+        new = dict(prev)
     if new is None:
         return "unchanged"  # ほとんどの PostToolUse はここで終わる（祖先をたどる前に、速く）
     # hook でないもの（判断待ちの判定・手の --clear）は、呼んだプロセスが claude の中とは限らないので、祖先を見ない
@@ -216,11 +220,16 @@ def _apply(event, payload, env, now, d, sid, wid, sock, hooked=True):
     if payload.get("cwd"):
         new["cwd"] = payload["cwd"]
     osw_list = None
-    if "role" not in new or (prev or {}).get("window") != wid or new["state"] == "done":
+    # SessionStart では記録の role を信じず読み直す: SessionEnd が届かずに古い記録が残ったペインで役割が変わっていると、
+    # 色と、その role から付けるセッションの名前（state.session_title）が古いままになるため。回数が少ないので費用は小さい
+    fresh = event == "SessionStart" and hooked
+    if fresh or "role" not in new or (prev or {}).get("window") != wid or new["state"] == "done":
         osw_list = kit.ls()
         hit = find_window(osw_list or [], wid)
         if hit:
             new["role"] = (hit[2].get("user_vars") or {}).get("role")
+        elif fresh:
+            new.pop("role", None)  # 読めなければ古い role は捨てる（次の hook で読み直す）
     # 終わった時点でユーザーがそのペインを見ているなら、未読（done）にしない
     if new["state"] == "done" and viewing(osw_list, wid):
         new = transition(new, "seen", {}, now)
@@ -274,8 +283,8 @@ def pane_bg(env, role, state, c):
 
 
 def cmd_hook(event, env):
-    """hook 本体。何が起きても exit 0。stdout には、SubagentStart で agent_context の文があるときだけ JSON を 1 つ出し、
-    ほかは何も出さない（UserPromptSubmit では文脈に入るため。lib/agentcontext.py）。"""
+    """hook 本体。何が起きても exit 0。stdout には、SubagentStart で agent_context の文があるときと、SessionStart で
+    設定 state.session_title によりセッションの名前を付けるときだけ JSON を 1 つ出し、ほかは何も出さない（UserPromptSubmit では文脈に入るため。lib/agentcontext.py）。"""
     payload, result = {}, None
     try:
         text = "" if sys.stdin is None or sys.stdin.isatty() else sys.stdin.read()  # 大きな tool_response でも切らない
@@ -297,6 +306,15 @@ def cmd_hook(event, env):
         note_records(event, payload, env, result)
     except BaseException as e:  # noqa: BLE001
         log_error(env, event, f"records: {type(e).__name__}: {e}")
+    if event == "SessionStart":
+        # 状態の記録（いまのペインの role）を済ませてから。失敗しても記録は変えず、何も出さない
+        try:
+            out = session_title(payload, env, result)
+            if out:
+                sys.stdout.write(out)
+                sys.stdout.flush()
+        except BaseException as e:  # noqa: BLE001
+            log_error(env, event, f"session_title: {type(e).__name__}: {e}")
     if event == "SubagentStart":
         # 状態の記録（サブエージェントの数と色）を済ませてから。文を作るところの失敗では何も出さない
         try:
@@ -307,6 +325,18 @@ def cmd_hook(event, env):
         except BaseException as e:  # noqa: BLE001
             log_error(env, event, f"agent_context: {type(e).__name__}: {e}")
     return 0
+
+
+def session_title(payload, env, result):
+    """SessionStart で出す、セッションの名前を役割にそろえる JSON の 1 行（出さないなら None）。役割は apply が
+    いまのペインから読み直して記録に書いたもの。設定は、記録した回にだけ読む（壊れていれば off）。"""
+    if result not in ("working", "waiting", "done", "idle") or not isinstance(payload, dict):
+        return None
+    if payload.get("source") not in ("startup", "resume", "fork"):
+        return None  # 設定を読む前に安く帰る（clear・compact）
+    sid = payload.get("session_id")
+    role = record_role(env, sid) if valid_session_id(sid) else None
+    return session_title_output(conf(env).get("session_title"), "SessionStart", payload, role, result)
 
 
 def agent_context_output(payload, env):
