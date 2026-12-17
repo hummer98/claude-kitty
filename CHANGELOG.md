@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+## [0.9.19] - 2026-12-18
+
 ### 追加
 
 - `claude-worksheet`（段 1・手元）: セッションが即興で作った HTML の頁を `claude-worksheet show FILE` で手元の Chrome に開き、その頁で送った返答を、開いたペインの役割の受信箱（claude-relay）で受け取る。頁の文字を選んで「どこをどう直すか」を言葉で伝える手間をなくすため。頁は `<script src="/worksheet.js"></script>` を足して `worksheet.send(value)` を呼ぶか、`worksheet.comments()` で文字を選んでコメントをため「まとめて送る」（1 件は `{where, quote, comment}`）。常駐（`claude-worksheet serve`）は 127.0.0.1 だけで待ち、Host・Origin・Content-Type の合わない送りは 403、知らない・期限切れ・止めた ID は 404、`relay.max_bytes` を超える返答は 413、1 つのワークシートの 200 件と relay の rate を超えた返答は 429。生きているワークシート（既定 24 時間、`--expires` で 30 日まで）が無くなったら終わる。`list`・`revoke` もある。打ったペインの役割が `relay.receivers` に無ければ置かずに終了コード 2。外に置く形は下の `put` の項（ログインの形は段 3）（[docs/worksheet.md](docs/worksheet.md)）。
@@ -21,15 +23,17 @@
 
 - `claude-state` の SessionStart は、記録の役割（`role`）を信じず、kitty の ls からいまのペインの役割を読み直す（状態が変わらない回も）。SessionEnd が届かずに古い記録が残ったペインで役割が変わっていると、記録の役割が古いままだったため。ls が読めなければ記録の役割を捨て、次の hook で読み直す。
 - タブバーの使用量: アカウントの間に区切りの記号を出す（既定は太い縦線を空白で挟んだ ` ┃ `、色はライトグレー = 256 色の 250。古い値の灰 244 とは別の色）。空白 2 つだけでは、アカウントの切れ目が分かりにくかったため。記号は `statusline.tabbar_separator`、色は `statusline.tabbar_separator_color` で変えられる（`"tabbar_separator": "  "` で前の見た目に戻る）。アカウントが 1 つなら出さない。区切りの幅も数えるので、前はぎりぎり入っていた幅では短い形（`A 41% ┃ B 12%`）になる。誤った値は、タブバーは既定で出し、`claude-kitty doctor` の「設定: statusline」が NG（[docs/config.md](docs/config.md#statuslineclaude-statusline-ステータス行)）。
-
-### 変更
-
 - `claude-roster restart`・`fork`（SRC の確認）・`reboot`: claude-state が待受中（waiting）でも、何も実行しておらず人の返事を待っているだけなら通す（`~/.claude/sessions` の `status` が `idle` で、claude-state の記録で本体もサブエージェントも動いておらず、待ちが手で付けた「問いを残した」（`claude-state waiting`、tag なし）と判断待ちの一覧（pending）だけのとき）。問いを 1 つ残して手を止めたセッションのモデルを替えようとすると「idle でない（claude-state=waiting）」で断られ、restart には確認を省く指定も無かったため（利用者「何も実行してないんですから」）。同じ会話を resume するので、問いと判断待ちの一覧は戻る（判断待ちがあれば待受中の色とタブの「●」も戻る）。手で付けた待受中の印は resume で外れるので、restart は「注意: … 開き直すと外れる」を出す。止める直前の確認も同じ規則。tag つきの手の待ち（`claude-browser login wait` の `login` など）・許可の確認・AskUserQuestion・入力の求め・渡していない claude-relay の知らせ・読めない記録は、今までどおり断る。`reboot` は今まで、待受中なら待ちの種類を見ずに止めていたが、これらの種類を断るようになった。`sleep` は今までどおり待受中を断る（[docs/roster.md](docs/roster.md#restart)）。
 
 ### 修正
 
 - `claude-roster restore`（kitty ごと開くとき）のセッションファイルで、入力先を移す `focus_matching_window var:role=<役割>` が、名前の一部が同じほかの役割（`dev` に対する `dev-2`、統括 `main` に対する `main-2` など）にも当たりえた。kitty の `var:` の照合は正規表現の部分一致のため。`var:role=^<役割>$`（名前の中の記号はエスケープ）にして、役割の名前全体にだけ当てる。取り違えると、統括のタブを割る位置がずれていた（最後の `claude-view rows` でそろうが、統括のいないタブはそのまま残る）。
 - タブバーの使用量: `CLAUDE_SECURESTORAGE_CONFIG_DIR` でログインを替えたとき、値を前のアカウントの欄に書いていた。その置き場の `.claude.json` に accountUuid があれば先に読む（無ければ今までどおり）。読むのは毎回新しいプロセスの claude-statusline だけなので、上げればすぐ効く（kitty の起動し直しは要らない）。
+
+### 上げるときに手で行うこと
+
+- タブバーの使用量を入れているなら、kitty を起動し直す（kitty は lib を読み込んだまま使うので、起動し直すまで区切りは前の空白 2 つのまま。`statusline.tabbar_separator`・`statusline.tabbar_separator_color` を設定に書いた場合、古い lib はそれを「知らない項目」とみて statusline の設定を全部既定にして出す。`kitten @ load-config` では lib は読み直されない）。
+- セッションの名前を役割にそろえるなら、設定に `"state": {"session_title": true}` を書く（次に起動・resume・fork したセッションから効く）。使わなければ何もしなくてよい。
 
 ## [0.9.18] - 2026-12-17
 
@@ -715,7 +719,8 @@
 - 設定ファイル `~/.config/claude-kitty/config.json`（`view.left`・`view.restore`・`view.guard`）。
 - テスト `python3 tests/run.py`（標準ライブラリだけ。kitty や Chrome は偽物）。
 
-[Unreleased]: https://github.com/hummer98/claude-kitty/compare/v0.9.18...HEAD
+[Unreleased]: https://github.com/hummer98/claude-kitty/compare/v0.9.19...HEAD
+[0.9.19]: https://github.com/hummer98/claude-kitty/compare/v0.9.18...v0.9.19
 [0.9.18]: https://github.com/hummer98/claude-kitty/compare/v0.9.17...v0.9.18
 [0.9.17]: https://github.com/hummer98/claude-kitty/compare/v0.9.16...v0.9.17
 [0.9.16]: https://github.com/hummer98/claude-kitty/compare/v0.9.15...v0.9.16
