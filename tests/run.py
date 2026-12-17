@@ -13,6 +13,11 @@ from pathlib import Path
 _STATE_HOME = tempfile.mkdtemp(prefix="claude-kitty-test-state-")
 os.environ["XDG_STATE_HOME"] = _STATE_HOME
 atexit.register(shutil.rmtree, _STATE_HOME, True)
+# claude-show は見せた HTML を文書の一覧に写して記録する（lib/showdocs.py）。main を通る試験が本物の HOME の下
+# （Chrome のアプリの場所や ~/.local/share）に書かないよう、置き場も一時の場所に向ける（Chrome も探さない）
+_SHOW_DOCS = tempfile.mkdtemp(prefix="claude-kitty-test-docs-")
+os.environ["CLAUDE_SHOW_DOCS_DIR"] = _SHOW_DOCS
+atexit.register(shutil.rmtree, _SHOW_DOCS, True)
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
 from geometry import (fit_correction, others_area_fraction, pane_fraction, right_area_fraction,  # noqa: E402
@@ -4290,6 +4295,7 @@ SIDE_TESTS = {
     "agent_context_test": "AgentContext",
     "worksheet_test": "Worksheet",
     "session_title_test": "SessionTitle",
+    "show_docs_test": "ShowDocs",
 }
 
 

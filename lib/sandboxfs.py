@@ -378,6 +378,15 @@ def copy_for(src, base, limit=COPY_LIMIT, now=None):
     if dest_dir.exists():
         shutil.rmtree(dest_dir)  # 前の写しの消えた資源を残さない
     dest_dir.mkdir(parents=True)
+    return copy_tree(src, dest_dir, limit)
+
+
+def copy_tree(src, dest_dir, limit=COPY_LIMIT):
+    """src を dest_dir/<元のファイル名> に、同じフォルダの中を指す相対参照の資源を同じ相対の位置に写す。
+    (写した先のファイル, 資源の数, 知らせる文の一覧)。掃除と消し直しはしない（呼ぶ側が決める。claude-show の
+    文書の一覧の写しは、一時の写しと違って時間では消さないので、copy_for と分けてある）。"""
+    dest_dir = Path(dest_dir)
+    dest_dir.mkdir(parents=True, exist_ok=True)
     dest = dest_dir / os.path.basename(src)
     shutil.copyfile(src, dest)
     notes, copied, failed = [], 0, []

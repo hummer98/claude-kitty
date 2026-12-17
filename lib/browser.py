@@ -30,6 +30,7 @@ MAC_CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 MAC_CHROMIUM = "/Applications/Chromium.app/Contents/MacOS/Chromium"
 FLATPAK_PROFILE_DIR = "claude-profiles"
 SNAP_PROFILE_DIR = "claude-kitty-profiles"
+DOCS_DIR = "claude-docs"  # claude-show の文書の一覧（Flatpak / Snap のアプリの場所の下）
 
 
 # flatpak run の、値を次の語に取るオプション（--branch beta など。--branch=beta の形は 1 語）
@@ -97,6 +98,31 @@ def default_profile_root(argv, env, home, resolved=None, family="chrome", os_nam
     else:
         base = home / ".local/share"
     return base / "claude-kitty" / ("chromium-profiles" if family == "chromium" else "browser-profiles")
+
+
+def docs_root(sandbox, env, home, os_name="Linux"):
+    """claude-show の文書の一覧（写しと記録）の置き場。Chrome が file:// で読める場所に置く（写さずに開けるように）。
+
+    sandbox は sandbox_of / find_browser の結果。Flatpak はアプリの場所、Snap は common の下、それ以外は
+    $XDG_DATA_HOME/claude-kitty/docs（無ければ ~/.local/share、macOS は ~/Library/Application Support）。
+    一時の写し（sandboxfs の claude-show/、24 時間で消す）とは別のフォルダにする（掃除に巻き込まれないように）。
+    home が None（HOME が分からない）で決められなければ None。"""
+    if sandbox and home is not None:
+        home = Path(home)
+        if sandbox["type"] == "flatpak":
+            return home / ".var/app" / sandbox["id"] / DOCS_DIR
+        return home / "snap" / sandbox["id"] / "common" / DOCS_DIR
+    if sandbox:
+        return None
+    if env.get("XDG_DATA_HOME"):
+        base = Path(env["XDG_DATA_HOME"])
+    elif home is None:
+        return None
+    elif os_name == "Darwin":
+        base = Path(home) / "Library" / "Application Support"
+    else:
+        base = Path(home) / ".local/share"
+    return base / "claude-kitty" / "docs"
 
 
 def find_browser(conf, env, home, which, exists, flatpak_has, os_name="Linux"):
