@@ -143,6 +143,7 @@ SessionStart は第 2 段で足した（起こすための socket を、まだ 1
 - 渡した分は受信箱から `delivered/<役割>/` へ移す（二重に渡さない）。渡す文を先に出してから、印 `relay` を外す（kitten の待ちで hook が時間切れになっても、文は届くように）。受信箱のロックは 2 秒しか待たない。
 - 1 回に渡すのは 9,000 字まで（Claude Code は hook の文を 1 つ 10,000 字で切り、残りをファイルに逃がして読ませないため）。入らない分は受信箱に残して「ほかに N 通が受信箱に残っている」と書き、次のターンで渡す。1 通だけで超えるときは途中までにして、全文の場所（delivered/ のファイル）を書く。
 - `relay.enabled` が false なら渡さない。hook は何が起きても exit 0（失敗は `relay/errors.log`）。
+- claude-worksheet の常駐の起こし直し: どのセッションの hook も、渡す仕事のあとで `$XDG_STATE_HOME/claude-kitty/worksheet/remote.until`（`claude-worksheet put` で外に置いたワークシートの、いちばん遅い期限）を 1 つだけ読み、期限の中で、外に置いた生きているワークシートがあって返答を取りに行く常駐がいなければ、常駐を切り離して起こす（待たない。起こしたら 60 秒は起こさない）。PC を起動し直したあとも、外の返答が受信箱に届くように（[worksheet.md](worksheet.md) の「外に置く・リンクの形」）。ファイルが無い・期限が過ぎていれば何もしない（worksheet の中身も読み込まない）。
 
 渡すときの枠（届いた順に並べ、最後に注意書きを付ける）:
 
@@ -158,7 +159,7 @@ claude-relay: 別の端末から 1 通
 
 - `from` の端末の部分（`mac-a`）は authorized_keys の `--from`、`/main` は送る側の自称の役割（無ければ端末名だけ）。`at` は受け取った時刻。
 - 本文の中の `<relay-message`・`</relay-message`（大文字小文字・空白を問わない）と、`<system-reminder`・`<cross-session-message`・`<task-notification` などの Claude Code の印のタグは、頭の `<` を `&lt;` にする（枠を閉じたり、システムの文に見せかけたりできないように）。ほかの `<` やタグはそのまま。改行とタブ以外の制御文字は `\x1b` の形にする。
-- claude-worksheet の返答（同じ端末の受け口で `via: "claude-worksheet"`、記録に `worksheet` の欄）は、`<relay-message>` でなく `<worksheet-reply id=… worksheet=… title=… via=… sender=… at=…>` の枠で渡し、枠ごとに「扱い:」の行を付ける（通し方 `local`・`link`・`login`・本人で決まる）。末尾の注意書き（上の文と、ツールの知らせの文）は relay-message の枠にだけ掛ける: 渡す分が全部ワークシートの返答なら付けず、混ざっていれば頭に「relay-message の枠について: 」を付ける。ワークシートの返答が無いときの文は変わらない。`<worksheet-reply` も上の符号にするタグに入る。通数は通し方ごとに `local.claude-worksheet.<通し方>` で数える（[worksheet.md](worksheet.md)）。
+- claude-worksheet の返答（同じ端末の受け口で `via: "claude-worksheet"`、記録に `worksheet` の欄）は、`<relay-message>` でなく `<worksheet-reply id=… worksheet=… title=… via=… sender=… at=…>` の枠で渡し、枠ごとに「扱い:」の行を付ける（通し方 `local`・`link`・`login`・本人で決まる）。末尾の注意書き（上の文と、ツールの知らせの文）は relay-message の枠にだけ掛ける: 渡す分が全部ワークシートの返答なら付けず、混ざっていれば頭に「relay-message の枠について: 」を付ける。ワークシートの返答が無いときの文は変わらない。`<worksheet-reply` も上の符号にするタグに入る。通数は通し方ごとに `local.claude-worksheet.<通し方>` で数える。外に置いたワークシートの返答は、常駐が置き場から取って同じ受け口で入れ、記録の `from_session` に印 `worksheet-pull:<流れ>:<seq>` を残す（落ちて起き直したとき、同じ返答を 2 回入れないため。枠には出ない）。同じ端末の道だけ、受け口の生の大きさの歯止めを `6 × relay.max_bytes` ＋ 枠の分にする（本文が記録の JSON の中でエスケープされて膨らむ分。本文の上限は変えない）（[worksheet.md](worksheet.md)）。
 
 手で渡す: `claude-relay inbox --deliver [--role R]` が同じ文を出して delivered/ へ移す。
 

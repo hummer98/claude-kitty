@@ -72,8 +72,10 @@ claude-worksheet put a.html ───→ Worker に置く（秘密のトーク�
 
 ```
 claude-worksheet show FILE [--title T] [--expires 24h]            手元に開く
-claude-worksheet put FILE --link [--to NAME…] [--title T] [--expires 24h]   外に置く（リンクの形）【段 2】
+claude-worksheet put FILE --link [--to NAME…] [--title T] [--expires 24h] [--max-replies N] [--checked]
+                                                                  外に置く（リンクの形）
 claude-worksheet put FILE [--to EMAIL…] …                          外に置く（ログインの形）【段 3】
+claude-worksheet deploy --host HOST [--name N] [--dry-run]         外の置き場を公開する
 claude-worksheet list [--json]                                    生きているワークシート
 claude-worksheet revoke ID                                        期限の前に止める
 claude-worksheet serve                                            常駐（ふつうは show・put が起動する）
@@ -82,7 +84,7 @@ claude-worksheet serve                                            常駐（ふ�
 - `ID` は 128 ビットの乱数（URL に使える 22 字）。推測できない。
 - `--expires` は `30m`・`24h`・`7d` の形。既定は 24 時間、上限は 30 日（ふつうは既定のまま。長く置くときだけ付ける）。期限が来たら頁も未回収の返答も消え、URL は 404 になる。
 - 状態は `$XDG_STATE_HOME/claude-kitty/worksheet/`（`<ID>/meta.json`・`<ID>/page.html`・`serve.json` = 常駐の pid と port）。フォルダは 700、ファイルは 600。
-- `show` の出力は JSON 1 行（`id`・`url`・`expires_at`・`shown`）。開けなかったとき（claude-show が断ったなど）も頁は残し、終了コード 0 で `shown: false` と `show_error`（`list` で URL が出る）。常駐が起きなければ頁を消して終了コード 1。`--title` が無ければ頁の `<title>`、それも無ければファイル名。手元の頁は 16 MiB まで。`put` は `id`・`urls`（`--to` があれば名前ごと）・`expires_at`。
+- `show` の出力は JSON 1 行（`id`・`url`・`expires_at`・`shown`）。開けなかったとき（claude-show が断ったなど）も頁は残し、終了コード 0 で `shown: false` と `show_error`（`list` で URL が出る）。常駐が起きなければ頁を消して終了コード 1。`--title` が無ければ頁の `<title>`、それも無ければファイル名。手元の頁は 16 MiB まで。`put` は `id`・`urls`（`[{"to": 名前か null, "url": …}]`。`--to` があれば名前ごと、無ければ共用の 1 本）・`expires_at`。終了コードは 0 = 置いた、1 = 置き場が断った・届かない、2 = 引数・設定の誤り・置く前の点検で止めた（置かない）。
 
 ### 手元（show）
 
@@ -91,22 +93,25 @@ claude-worksheet serve                                            常駐（ふ�
 - 配る頁には、外に置くときと同じヘッダを付ける（`Content-Security-Policy` の `connect-src 'self'`・`form-action 'self'`・`frame-ancestors 'none'`、`Referrer-Policy: no-referrer`、`Cache-Control: no-store`）。手元の頁は、script を同じ origin と頁の中に書いたものだけに絞る（`script-src 'self' 'unsafe-inline'`。外の script が「手元の窓」の札で送れないように）。
 - 頁を閉じても、期限までは開き直せる。常駐は、打ったセッションから切り離して起動する（セッションが終わっても残る。systemd のある所では `systemd-run --user --scope` = claude-roster の前例と同じ。無い所では二重 fork で、新しいセッションの子として）。port は状態に残し、起き直したときも同じ port を使う（ふさがっていたら別の port にし、`list` が今の URL を出す）。常駐が動いていなければ、`claude-worksheet` のどのコマンドも起こし直す（PC を起動し直したあとは、`claude-worksheet list` で起き、URL が出る）。
 
-### 外に置く・リンクの形（put --link）【段 2・まだ無い】
+### 外に置く・リンクの形（put --link）
 
-- 置き場は Worker（`contrib/worksheet-worker/`）。ホスト・トークンは設定ファイルで、リポジトリには書かない。
+- 置き場は Worker（`contrib/worksheet-worker/`）。ホスト・トークンは設定ファイルで、リポジトリには書かない。公開は `claude-worksheet deploy --host <ホスト>`（D1 を作る → スキーマを入れる → 秘密のトークンを作って手元に 600 で置く → カスタムドメインと cron つきで公開 → 同じトークンを Worker の secret に入れる → 手元の `worker.json` に URL。手順の細部は [contrib/worksheet-worker/README.md](../contrib/worksheet-worker/README.md)）。
 
 | 口 | だれが | 通し方 |
 |---|---|---|
 | `GET /w/<token>/`、`GET /worksheet.js`、`POST /w/<token>/reply` | 開く人 | URL の `token`（128 ビット）。期限の中なら何度でも開け、何度でも送れる（開いただけでは使い切らない。Slack などがプレビューで取りに来ても影響しない） |
-| `PUT /api/worksheets`、`GET /api/replies?after=…`、`DELETE /api/worksheets/<ID>` | 手元の常駐とコマンド | `Authorization: Bearer <秘密のトークン>`。無い・違うときは 404 |
+| `PUT /api/worksheets`、`GET /api/replies?via=link&after=…`、`DELETE /api/worksheets/<ID>` | 手元の常駐とコマンド | `Authorization: Bearer <秘密のトークン>`。無い・違うときは 404 |
 
 - `--to NAME…` を付けると、名前ごとに別の `token` の URL を出す。返答の `sender` に、どの名前のリンクから来たかが付く。付けなければ共用の URL 1 本。
 - 保存は D1（書いた直後に読めるため。KV は一覧に出るまで遅れることがある）。期限切れは、読むときに断り、1 時間ごとの cron で消す。
 - 配る頁に付けるヘッダ: `Content-Security-Policy`（`connect-src 'self'`・`form-action 'self'`・`frame-ancestors 'none'`。script・style・img・font は https を許す）、`Referrer-Policy: no-referrer`、`X-Robots-Tag: noindex`、`Cache-Control: no-store`。
 - 置ける頁は 1 ファイルの HTML、1 MiB まで（画像は data: で埋めるか、https の外の場所を指す）。
 - **置く前の点検**: HTML の中に、秘密の値らしい文字列（`sk-`・`ghp_`・`Bearer ` に続く長い英数字、`-----BEGIN … PRIVATE KEY-----`）、手元のパス（`/home/`・`/var/home/`・`/Users/`）、メールアドレスがあれば、置かずに終了コード 2 で、行番号と種類を出す。確認して置くなら `--checked` を付ける。
-- 常駐は、外に置いたワークシートが生きている間、30 秒ごとに `GET /api/replies?after=<前回の続き>` で返答を取り、受信箱に入れる。続きの位置は状態に残す（常駐が落ちても、次に起きたとき続きから取る。同じ返答を 2 回入れない）。常駐が動いていなければ、`claude-worksheet` のどのコマンドも起こし直す。relay の hook も、外に置いた生きているワークシートがあって常駐がいなければ、起こし直す（relay の hook の変更なので、docs/relay.md にも書く）。
-- 秘密のトークンは `~/.config/claude-kitty/worksheet/`（700・600）。値はファイル・出力・ログに書かない。
+- D1 に置くのは URL の token の SHA-256 だけ。`after` は手元が受け取った印で、置き場はそれ以前の返答を消す。
+- 常駐は、外に置いたワークシートが生きている間、30 秒ごとに `GET /api/replies?via=<流れ>&after=<前回の続き>` で返答を取り、受信箱に入れる。続きの位置は状態に残す（常駐が落ちても、次に起きたとき続きから取る。同じ返答を 2 回入れない）。常駐が動いていなければ、`claude-worksheet` のどのコマンドも起こし直す。relay の hook も、外に置いた生きているワークシートがあって常駐がいなければ、起こし直す（relay の hook の変更なので、docs/relay.md にも書く）。
+- 秘密のトークンは `~/.config/claude-kitty/worksheet/`（700・600）。値はファイル・出力・ログに書かない。手元の設定は `worker.json`（`{"url": "https://<ホスト>"}`）と `token`（1 行）。`token` が 600 でなければ使わない。
+- 外に置いたワークシートの ID は、手元の口（127.0.0.1）では開けない（404。外の人向けの頁への記入が「手元の窓」の札で届かないように）。
+- `revoke` は、先に返答を取り切ってから置き場から消す。置き場に届かなければ手元を残し、終了コード 1（もう一度打てる）。
 
 ### 外に置く・ログインの形（put）【段 3・まだ無い】
 
@@ -136,8 +141,8 @@ claude-worksheet serve                                            常駐（ふ�
 
 | # | 条件 | 確認のしかた |
 |---|---|---|
-| B1 | Worker: 秘密のトークンなしの `/api/*` は 404。置いた頁が `/w/<token>/` で配られ、ヘッダ 4 つが付く | Worker の単体テスト（miniflare か `wrangler dev`） |
-| B2 | Worker: 返答が保存され、`GET /api/replies?after=` で 1 回ずつ取れる。期限切れ・`DELETE` のあとは `/w/<token>/` が 404 | Worker の単体テスト |
+| B1 | Worker: 秘密のトークンなしの `/api/*` は 404。置いた頁が `/w/<token>/` で配られ、ヘッダ 4 つが付く | Worker の単体テスト（`contrib/worksheet-worker/test/worker.test.mjs`。miniflare か、無ければ node:sqlite の真似の D1。`tests/run.py` からも回る） |
+| B2 | Worker: 返答が保存され、`GET /api/replies?after=` で 1 回ずつ取れる。期限切れ・`DELETE` のあとは `/w/<token>/` が 404 | Worker の単体テスト。通しは `worksheet_test.py::put_reply_pull_revoke_against_local_worker`（手元だけで動かす Worker に put して送り、取りに行って revoke） |
 | B3 | `--to a b` で URL が 2 本出て、返答の `sender` が `未確認（リンク: a）` になる | 単体テスト `::per_recipient_links` |
 | B4 | 置く前の点検が、秘密らしい文字列・手元のパス・メールアドレスで断り、`--checked` で通す | 単体テスト `::precheck_*` |
 | B5 | 常駐が落ちて起き直しても、同じ返答を 2 回入れない。受信箱に rate で断られたら続きの位置を進めず、次の回に同じ返答から入る | 単体テスト `::pull_resumes_from_cursor`・`::pull_refused_keeps_cursor`・`::owner_not_blocked_by_link_backlog` |
