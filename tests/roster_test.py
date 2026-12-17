@@ -157,11 +157,11 @@ class SessionFileMaxRows(unittest.TestCase):
         r = self.roster([["a"], ["b"], ["c"]], [])
         text = R.session_file(r, ["lead", "a", "b", "c"], "w", max_rows=2)
         self.assertEqual(launch_shape(tab_lines(text, "main")), launch_shape(
-            R.main_tab_lines("lead", [["a", "b"], ["c"]], r["sessions"], "w") + ["focus_matching_window var:role=lead"]))
+            R.main_tab_lines("lead", [["a", "b"], ["c"]], r["sessions"], "w") + ["focus_matching_window var:role=^lead$"]))
         # 上限なしなら名簿の 3 段のまま
         text = R.session_file(r, ["lead", "a", "b", "c"], "w")
         self.assertEqual(launch_shape(tab_lines(text, "main")), launch_shape(
-            R.main_tab_lines("lead", [["a"], ["b"], ["c"]], r["sessions"], "w") + ["focus_matching_window var:role=lead"]))
+            R.main_tab_lines("lead", [["a"], ["b"], ["c"]], r["sessions"], "w") + ["focus_matching_window var:role=^lead$"]))
 
     def test_main_tab_within_limit_unchanged(self):
         r = self.roster([list("abcdef"), list("ghij")], [])
@@ -190,6 +190,17 @@ class SessionFileMaxRows(unittest.TestCase):
         self.assertEqual(launch_shape(tab_lines(text, "standby")), [
             ("a", None, None), "focus_matching_window var:role=^a$", ("s2", "--location=hsplit", "--bias=50"),
             "focus_matching_window var:role=^a$", ("s1", "--location=vsplit", "--bias=50")])
+
+    def test_main_tab_focus_matches_whole_role_name(self):
+        # 統括のタブも同じ（統括 main と役 main-2、a と a-b のように、前方が同じ名前を取り違えない）
+        r = plain_roster([{"title": "main", "roles": ["main", "a", "a-b", "main-2"], "rows": [["a"], ["a-b"], ["main-2"]]}])
+        r["left"] = "main"
+        text = R.session_file(r, ["main", "a", "a-b", "main-2"], "w")
+        focus = [x for x in text.splitlines() if x.startswith("focus_matching_window")]
+        self.assertIn("focus_matching_window var:role=^main$", focus)
+        for line in focus:
+            pat = line.split("=", 1)[1]
+            self.assertEqual(len([n for n in ("main", "a", "a-b", "main-2") if re.search(pat, n)]), 1, line)
 
     def test_standby_focus_matches_whole_role_name(self):
         # kitty の var: は部分一致の正規表現なので、似た名前（dev と dev-2、a.b と axb）を取り違えないよう全体に当てる
@@ -581,8 +592,8 @@ class SessionFile(unittest.TestCase):
         self.assertEqual(loc, [
             ("lead", None, None),
             ("a", "--location=vsplit", "--bias=67"),  # 右側 2 列 + 統括 1 列の等分 → 統括 33%
-            "focus_matching_window var:role=a", ("c", "--location=hsplit", "--bias=50"),
-            "focus_matching_window var:role=a", ("b", "--location=vsplit", "--bias=50")])
+            "focus_matching_window var:role=^a$", ("c", "--location=hsplit", "--bias=50"),
+            "focus_matching_window var:role=^a$", ("b", "--location=vsplit", "--bias=50")])
 
     def test_main_tab_pinned_first(self):
         sess = self.roster()["sessions"]

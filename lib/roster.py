@@ -601,6 +601,14 @@ def _launch_line(role, entry, wait_cmd, extra=()):
     return shlex.join(args + pane_command(role, entry, wait_cmd))
 
 
+def _focus_line(role):
+    """セッションファイルで role のペインに入力先を移す行。
+
+    kitty の var: の照合は正規表現の部分一致（re.search。kitty 0.51 で確認）なので、`var:role=dev` は dev-2 にも当たる。
+    役割の名前全体に当てるため ^…$ で囲み、名前の中の記号は re.escape する（行の残りはそのまま kitty に渡る）。"""
+    return f"focus_matching_window var:role=^{re.escape(role)}$"
+
+
 def main_tab_lines(left, rows, sessions, wait_cmd, pinned=()):
     """統括のタブ: 左に統括、右に段組みどおり（等分割に近い比で。最後は claude-view rows で正確にそろえる）。
 
@@ -617,13 +625,13 @@ def main_tab_lines(left, rows, sessions, wait_cmd, pinned=()):
                             ["--location=vsplit", f"--bias={100 - left_percent(rows)}"]))
     n = len(rows)
     for i in range(1, n):
-        out.append(f"focus_matching_window var:role={rows[i - 1][0]}")
+        out.append(_focus_line(rows[i - 1][0]))
         out.append(_launch_line(rows[i][0], sessions[rows[i][0]], wait_cmd,
                                 ["--location=hsplit", f"--bias={round(100 * (n - i) / (n - i + 1))}"]))
     for row in rows:
         k = len(row)
         for j in range(1, k):
-            out.append(f"focus_matching_window var:role={row[j - 1]}")
+            out.append(_focus_line(row[j - 1]))
             out.append(_launch_line(row[j], sessions[row[j]], wait_cmd,
                                     ["--location=vsplit", f"--bias={round(100 * (k - j) / (k - j + 1))}"]))
     return out
@@ -660,14 +668,6 @@ def plan_restore(roster, present_roles, busy, only=None, include_absent=False, i
             continue
         launch.append(role)
     return launch, skipped
-
-
-def _focus_line(role):
-    """セッションファイルで role のペインに入力先を移す行。
-
-    kitty の var: の照合は正規表現の部分一致（re.search。kitty 0.51 で確認）なので、`var:role=dev` は dev-2 にも当たる。
-    役割の名前全体に当てるため ^…$ で囲み、名前の中の記号は re.escape する（行の残りはそのまま kitty に渡る）。"""
-    return f"focus_matching_window var:role=^{re.escape(role)}$"
 
 
 def _stack_lines(roles, sess, wait_cmd, max_rows):
@@ -717,7 +717,7 @@ def session_file(roster, launch, wait_cmd, header="", pinned=(), max_rows=None):
         placed = {left} | {r for row in rows for r in row}
         # 段組みに無かったが統括のタブにいた role（段の計算から漏れたもの）は standby に回す
         rest_main = [r for r in main["roles"] if r in keep and r not in placed]
-        lines.append(f"focus_matching_window var:role={left}")
+        lines.append(_focus_line(left))
         first = False
     else:
         rest_main = [r for r in (main["roles"] if main else []) if r in keep and r != left]
