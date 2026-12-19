@@ -412,14 +412,60 @@ def find_parts(text, table):
     return lead, tail
 
 
+# 判断待ちを下ろす語（docs/pending.md）。受け持つのは claude-state の hook で、ここでは見分け方だけを持つ
+# （claude-state・relay・waits が、設定を読まずに同じ決まりで見分けるため）。略号の表には入れない:
+# 設定の suffixes で消す・上書きすることはできず、設定に nq があっても、こちらが先に効く
+NQ = "nq"
+
+
+def _nq_cut(word):
+    """語の最後の nq を除いた残り（語が nq だけなら ""）。nq で終わらなければ None。区切りは略号と同じ（TAIL）。"""
+    if word.lower() == NQ:
+        return ""
+    m = TAIL.search(word)
+    if m and m.group(1).lower() == NQ:
+        return word[:m.start(1)]
+    return None
+
+
+def nq_kind(text):
+    """文の最後の語が nq か。None（違う）・"only"（文が nq の 1 語だけ）・"tail"（文の最後に付けた）。
+
+    拾う決まりは略号と同じ（貼り付け・打った文でないもの・スラッシュコマンド・コード・コマンド・引用の行は見ない。
+    [Image #N] は除いて見る）。貼り付けや画像が付いていれば、文を送るので "tail"。設定は読まない。"""
+    if not _lookable(text):
+        return None
+    line = last_line(text)
+    if line is None:
+        return None
+    words = line.split()
+    if not words or _nq_cut(words[-1]) is None:
+        return None
+    return "only" if text.strip().lower() == NQ else "tail"
+
+
+def nq_only(payload):
+    """hook の入力の文が nq の 1 語だけか（claude-state が止めて、モデルに届かない入力）。例外は投げない。"""
+    try:
+        return nq_kind(payload.get("prompt")) == "only"
+    except Exception:  # noqa: BLE001 — 見分けられなければ、ふつうの入力として扱う
+        return False
+
+
 def find_tail(text, table):
-    """文の最後の略号の並び [(名前, 番号か None), ...]（書いた順）。無ければ []。"""
+    """文の最後の略号の並び [(名前, 番号か None), ...]（書いた順）。無ければ []。最後の nq は飛ばして見る（「wdt nq」）。"""
     if not _lookable(text):
         return []
     line = last_line(text)
     if line is None:
         return []
     words = line.split()                 # 全角の空白も区切りに数える
+    if words:
+        rest = _nq_cut(words[-1])
+        if rest == "":
+            words.pop()
+        elif rest is not None:
+            words[-1] = rest             # 「…についてnq」: 前の部分は略号でない語として残す
     found = []
     i = len(words) - 1
     while i >= 0 and len(found) < MAX_SUFFIXES:

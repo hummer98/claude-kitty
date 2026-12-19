@@ -1324,6 +1324,17 @@ class Hook(Base):
         self.assertIn("無くなった", out["hookSpecificOutput"]["additionalContext"])
         self.assertIsNone(W.hook_output("UserPromptSubmit", {"session_id": SID}, self.env))
 
+    def test_nq_only_prompt_does_not_mark_seen(self):
+        # nq だけの入力はモデルに届かない: 見せた印を書かず、次の入力で渡す
+        self.add()
+        self.assertIsNone(W.hook_output("UserPromptSubmit", {"session_id": SID, "prompt": "nq"}, self.env))
+        self.assertIsNone(W.hook_output("UserPromptSubmit", {"session_id": SID, "prompt": "nq"},
+                                        dict(self.env, CLAUDE_KITTY_STATE="off")))
+        self.assertFalse(W.seen_path(self.env, SID).exists())
+        out = W.hook_output("UserPromptSubmit", {"session_id": SID, "prompt": "x"}, self.env)
+        self.assertIn("- k1:", out["hookSpecificOutput"]["additionalContext"])
+        self.assertTrue(W.seen_path(self.env, SID).exists())
+
     def test_first_user_prompt_without_session_start_shows(self):
         self.add()
         out = W.hook_output("UserPromptSubmit", {"session_id": SID}, self.env)

@@ -233,6 +233,7 @@ PR のレビュー・返事・CI の終わりや、毎朝の定例を、セッ�
 
 - 入れる: `tools/install.sh --hooks=suffix`（`--all` には入らない）。手で入れるなら `hooks.UserPromptSubmit` に `{"type": "command", "command": "/path/to/claude-kitty/bin/claude-prompt-suffix", "timeout": 10}`。
 - 拾うのは最後の行の最後の単独の語だけ（貼り付けた文・コードブロック・`$ ` や `--` のあるコマンドの行・引用は見ない）。略号の足し方・変え方・消し方、スクリーンショットの置き場は [docs/prompt-suffix.md](docs/prompt-suffix.md)。
+- 文の最後の `nq`（判断待ちを下ろす）は claude-state の hook が受け持つので、claude-prompt-suffix を入れなくても動く（`nq` だけなら担当には送らない。[docs/pending.md](docs/pending.md) の「nq」）。`どう？ wdt nq` は wdt も効く。
 - `desc 2` で指せるよう、一覧に番号を振らせるなら CLAUDE.md に「案・判断・指摘の一覧には番号を振る」と 1 行書く（設定 `prompt_suffix.number_lists: true` でも足せるが、毎ターン増える）。
 
 ## 6. 守るべき決まり

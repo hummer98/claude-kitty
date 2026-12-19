@@ -131,7 +131,7 @@ claude-waits run                                # 常駐
 `tools/install.sh --hooks=waits` で入ります（`--all` には入らない）。
 
 - **SessionStart**: その役割の active な待ち（クラウドの分も）を数行、`additionalContext` で渡します。
-- **UserPromptSubmit**: そのセッションに前に見せたときから、台帳のその役割の分（キー・登録し直し・状態）が変わったときだけ渡します（毎ターン増やさない。調べた時刻だけの変化では出さない）。全部無くなったときも 1 度だけ知らせます。
+- **UserPromptSubmit**: そのセッションに前に見せたときから、台帳のその役割の分（キー・登録し直し・状態）が変わったときだけ渡します（毎ターン増やさない。調べた時刻だけの変化では出さない）。全部無くなったときも 1 度だけ知らせます。入力が `nq` の 1 語だけ（claude-state が止める入力。[pending.md](pending.md) の「nq」）なら渡さず、見せた印も書きません（次の入力で渡します）。
 - どちらも何が起きても exit 0 で、stdout には Claude Code に渡す JSON だけを出します。失敗は `$XDG_RUNTIME_DIR/claude-waits/errors.log`（無ければ `/tmp/claude-kitty-<uid>/…`）に残します。台帳が空で前に見せたものも無ければ、役割も調べずに帰ります。前に見せた印は `$XDG_RUNTIME_DIR/claude-waits/seen/<セッション id>.json`。
 
 ## 常駐の入れ方

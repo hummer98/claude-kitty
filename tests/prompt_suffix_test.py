@@ -299,6 +299,51 @@ class Find(Base):
         self.assertEqual(len(self.find("opt wdt pre ss next desc")), P.MAX_SUFFIXES)
 
 
+class Nq(Base):
+    """nq（判断待ちを下ろす。claude-state の hook が受け持つ）の見分け方と、略号の拾い方との並び。"""
+
+    def test_kinds(self):
+        for text in ("nq", "NQ", " nq ", "\u3000nq\n"):
+            self.assertEqual(P.nq_kind(text), "only", repr(text))
+        for text in ("見てください nq", "見てくださいnq", "これどう？ wdt nq", "nq [Image #1]",
+                     "nq" + paste("長い文\n二行目"), "別の件\n二行目 Nq"):
+            self.assertEqual(P.nq_kind(text), "tail", repr(text))
+        for text in ("nq wdt", "xnq", "nq2", "abc-nq", "nq.", "nq。", "見て nq?", "",
+                     paste("nq"), "見て" + paste("x nq"), "$ nq", "> nq", "```\nnq", "```\nx\n```\nnq\n```",
+                     "/cmd nq", "!nq", '<task-notification>x</task-notification>\nnq',
+                     '<cross-session-message from="x">y nq</cross-session-message>', None, 3):
+            self.assertIsNone(P.nq_kind(text), repr(text))
+
+    def test_find_skips_trailing_nq(self):
+        self.assertEqual(self.find("これどう？ wdt nq"), [("wdt", None)])
+        self.assertEqual(self.find("desc 2 nq"), [("desc", "2")])
+        self.assertEqual(self.find("どれがいい？ opt wdt nq"), [("opt", None), ("wdt", None)])
+        self.assertEqual(self.find("見てくださいnq"), [])
+        self.assertEqual(self.find("nq"), [])
+        self.assertEqual(self.find("これどう？ nq wdt"), [("wdt", None)])   # nq は最後の語でないので拾わない
+        self.assertIsNone(P.nq_kind("これどう？ nq wdt"))
+        self.assertIsNone(self.hook("nq"))
+        self.assertEqual(self.hook("どう？ wdt nq")["systemMessage"], "略号 wdt を適用")
+
+    def test_builtin_nq_wins_over_config(self):
+        # 設定の suffixes に nq を書いても、文の最後の nq は略号として拾わない（claude-state が受け持つ）
+        self.write_cfg({"suffixes": {"nq": "なにか"}})
+        self.assertEqual(self.find("見て nq"), [])
+        self.assertEqual(self.find("見て wdt nq"), [("wdt", None)])
+
+    def test_cli_check(self):
+        env = dict(os.environ, **self.env)
+        r = subprocess.run([str(BIN), "check"], input="desc 2 nq", env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("nq: 判断待ちを下ろす（文の最後。下ろしてから送る", r.stdout)
+        self.assertIn("略号 desc 2 を適用", r.stdout)
+        r = subprocess.run([str(BIN), "check"], input="nq", env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("nq: 判断待ちを下ろす（1 語だけ。担当には送らない", r.stdout)
+        r = subprocess.run([str(BIN), "check"], input="直して", env=env, capture_output=True, text=True, timeout=30)
+        self.assertNotIn("nq:", r.stdout)
+
+
 class Config(Base):
     def test_defaults_without_file(self):
         cfg, problems = self.cfg()

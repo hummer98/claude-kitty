@@ -1275,6 +1275,8 @@ def hook_output(event, payload, env, now=None):
     受け取りの役割のセッションでは、起こすための socket を記録する（SessionStart は記録だけ）。"""
     if event not in ("UserPromptSubmit", "Stop", "SessionStart"):
         return None
+    if event == "UserPromptSubmit" and nq_only(payload):
+        return None  # claude-state が止める入力（nq だけ）: 渡すとモデルに届かず失われる。次の入力か Stop で渡す
     if event == "Stop" and payload.get("stop_hook_active"):
         return None  # stop hook で続けているところ。もう一度止めると終わらなくなりうる
     try:
@@ -1312,6 +1314,16 @@ def hook_output(event, payload, env, now=None):
     else:
         out = {"decision": "block", "reason": text}
     return out, (role, rest)
+
+
+def nq_only(payload):
+    """入力が nq の 1 語だけ（claude-state の hook が止めて、モデルに届かない。lib/promptsuffix.py の nq_only）か。
+    claude-state が止めないとき（CLAUDE_KITTY_STATE=off・時間切れ）も見送る: 渡すのは次の機会で足りるため。"""
+    try:
+        from promptsuffix import nq_only as only
+        return only(payload)
+    except Exception:  # noqa: BLE001 — 見分けられなければ、ふつうに渡す
+        return False
 
 
 def receiving(env):

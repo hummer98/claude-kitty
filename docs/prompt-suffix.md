@@ -27,7 +27,16 @@ CLAUDE.md に略号の意味を書いてモデルに任せるだけだと、効�
 
 - 並べると全部効く: `どれがいい？ opt wdt`（案を出す + 意見だけ）。`aq` を並べると、先に質問して答えを待ち、ほかの略号の指示は答えを受けてから従う（`opt aq` = 質問 → 答え → 案）。`sub htpre` = サブエージェントに調べさせ、HTML のレポートで見せる。`wdt sub` = サブエージェントには読むだけの調べものをさせる。`wdt htpre` = 意見を HTML で見せる（見せるための HTML の保存は「変更しない」に数えない）。`opt` の返答の後に `rec` = 案のおすすめで進める。4 つまで。同じものは 1 回に数える。
 - 大文字小文字は区別しない（`WDT` も同じ）。
-- 使える略号と文は `claude-prompt-suffix list`、ある文で拾うかは `echo 'どう思う？ wdt' | claude-prompt-suffix check`（拾えば exit 0 と足す文、拾わなければ 1）。
+- 使える略号と文は `claude-prompt-suffix list`、ある文で拾うかは `echo 'どう思う？ wdt' | claude-prompt-suffix check`（拾えば exit 0 と足す文、拾わなければ 1。文の最後が `nq` なら、その旨の 1 行も出す）。
+
+### nq（判断待ちを下ろす）
+
+文の最後の `nq` は、判断待ち（claude-state の pending）の一覧を下ろす印。受け持つのは claude-prompt-suffix ではなく `claude-state` の UserPromptSubmit hook で、claude-prompt-suffix を入れていない端末でも動く（動きは [pending.md](pending.md) の「nq」）。
+
+- `nq` の 1 語だけ: 一覧を下ろし、入力を止める（担当には送らない）。画面に `判断待ちを下ろした（N 件）`。Claude Code が止めた知らせの頭に固定の 1 行（`UserPromptSubmit operation blocked by hook:`）を付けるので、画面では 2 行になる。
+- 文の最後に付けた（`別の件です nq`）: 下ろしてから、文をそのまま送る。画面に 1 行（0 件でも）、担当には断りの 1 行。
+- 拾う決まりは、上の「混同を防ぐ決まり」と同じ（最後の語だけ）。claude-prompt-suffix は最後の `nq` を飛ばしてから略号を探すので、`どう？ wdt nq` は wdt も効く。`… nq wdt` の `nq` は最後の語でないので拾わない（並べるなら `wdt nq` の順）。
+- 略号の表には入らない（`list` に出ない）。設定の `suffixes` に `nq` を書いても、組み込みの `nq` が先に効く。`notice: false` でも、下ろしたことの 1 行は消えない。
 
 ## 混同を防ぐ決まり
 
@@ -76,6 +85,7 @@ CLAUDE.md に略号の意味を書いてモデルに任せるだけだと、効�
 - `rec` も、`$` の無いコマンドの行（`git rec`・`cd rec`）や、録画の意味の英文の終わり（`start the screen rec`）で拾う。英文の終わりの語になることはまれなので、`language: "en"` の既定にも入れてある。
 - 日本語の文の最後に英単語を置いた形（`…はnext`）も同じく拾う。
 - **`desc` + 数字で始まる英文**: `desc 3 items …` のように、文の頭が `desc` と番号の形なら拾う（まれ）。
+- `nq` も、`$` の無いコマンドの行（`which nq`。`nq` は Unix のジョブキューのコマンド名でもある）や英文の終わりで拾う。文の最後なら、前からの判断待ちが消えて断りの 1 行が付くだけで、画面の 1 行で気づける。
 - **`$` の無いコマンドの行**: `make pre`・`pip install pre`・`ls -la pre`（`--` が無いもの）のように、コマンドを打っただけの行の最後の語も拾う。無理に見分けず、画面の 1 行と断りの文に任せる。
 
 足す文の例（`どれにする？ opt wdt`）:
