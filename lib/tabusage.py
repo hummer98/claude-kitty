@@ -464,23 +464,27 @@ def fit_width(s, width, measure=None):
     return out + ELLIPSIS
 
 
-def email_labels(doc, account_labels, width=DEFAULT_STATUSLINE["account_email_label_width"]):
+def email_labels(doc, account_labels, width=DEFAULT_STATUSLINE["account_email_label_width"], separator=""):
     """{uuid: 表示名} のうち、設定に名前が無く、記録に @ より前のあるアカウントのもの（width 桁で切る）。
     取り違えを避けるため、次のものは入れない（そのアカウントは記号に戻る）: 切ったあとの名前がほかのアカウントの
-    @ より前の名前と同じ・設定の名前と同じ・記号（A・B…、#27…）のどれかと同じ（どれも大文字小文字を区別しない）。"""
+    @ より前の名前と同じ・設定の名前と同じ・記号（A・B…、#27…）のどれかと同じ（どれも大文字小文字を区別しない）・
+    切ると「…」しか残らない・区切り separator の空白でない文字を含む（アカウントの境目と見間違えるため）。"""
     named = configured_labels(doc, account_labels)
     found = email_locals(doc)
-    cand = {u: fit_width(found[u], width) for u in doc["order"] if u in found and u not in named}
+    sep = {ch for ch in separator if not ch.isspace()}
+    cand = {u: fit_width(found[u], width) for u in doc["order"]
+            if u in found and u not in named and not sep & set(found[u])}
+    cand = {u: v for u, v in cand.items() if v != ELLIPSIS}
     seen = Counter(v.casefold() for v in cand.values())
     taken = {v.casefold() for v in named.values()} | {default_label(i).casefold() for i in range(len(doc["order"]))}
     return {u: v for u, v in cand.items() if seen[v.casefold()] == 1 and v.casefold() not in taken}
 
 
-def labels(doc, account_labels, email=False, width=DEFAULT_STATUSLINE["account_email_label_width"]):
+def labels(doc, account_labels, email=False, width=DEFAULT_STATUSLINE["account_email_label_width"], separator=""):
     """{uuid: 表示名}。設定に名前が無ければ、email が真なら記録の @ より前（email_labels）、それも無ければ初めて見た順に A, B, …"""
     named = configured_labels(doc, account_labels)
     if email:
-        named = dict(email_labels(doc, account_labels, width), **named)
+        named = dict(email_labels(doc, account_labels, width, separator), **named)
     return {u: named.get(u, default_label(i)) for i, u in enumerate(doc["order"])}
 
 
@@ -499,7 +503,8 @@ def items(doc, conf, now):
     state: "value"（% がある）/ "reset"（戻る時刻を過ぎた）/ "none"（値が無い）。"""
     window = conf.get("tabbar_window", "seven_day")
     names = labels(doc, conf.get("account_labels"), conf.get("account_email_labels") is True,
-                   conf.get("account_email_label_width", DEFAULT_STATUSLINE["account_email_label_width"]))
+                   conf.get("account_email_label_width", DEFAULT_STATUSLINE["account_email_label_width"]),
+                   conf.get("tabbar_separator", DEFAULT_STATUSLINE["tabbar_separator"]))
     # labeled: account_labels に名前を付けたアカウントだけ（いまの側でも、名前が無ければ出さない）。記録には全部が残る。
     # @ より前の名前は数えない（ほぼ全部のアカウントに付くので、絞りにならない）
     shown = configured_labels(doc, conf.get("account_labels")) if conf.get("tabbar_accounts") == "labeled" else names

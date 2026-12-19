@@ -681,6 +681,20 @@ class EmailLabels(Env):
         d["email_local"] = {UA: "verylongname1", UB: "verylongname2", UC2: "short"}
         self.assertEqual(TU.labels(d, {}, email=True), {UA: "A", UB: "B", UC2: "short", UD: "D"})
         self.assertEqual(TU.labels(d, {}, email=True, width=13)[UA], "verylongname1")
+        # 切ると「…」しか残らないものは記号（全角は 2 桁なので、幅 2 では 1 文字も入らない）
+        d["email_local"] = {UA: "山田", UB: "abc"}
+        self.assertEqual(TU.labels(d, {}, email=True, width=2), {UA: "A", UB: "a…", UC2: "C", UD: "D"})
+        # 区切りの文字を含むものは記号（空白は数えない）
+        d["email_local"] = {UA: "x┃y", UB: "x y", UC2: "p|q"}
+        self.assertEqual(TU.labels(d, {}, email=True, separator=" ┃ "), {UA: "A", UB: "x y", UC2: "p|q", UD: "D"})
+        self.assertEqual(TU.labels(d, {}, email=True, separator=" | ")[UC2], "C")
+        self.assertEqual(TU.plain(TU.render(d, conf(), NOW, 80)), "A 10% ┃ D 40% ┃ p|q 30% ┃ x y 20%")
+        # 27 個目からの記号（#27…）と同じものも記号
+        many = [f"{i:08x}-0000-4000-8000-{i:012x}" for i in range(28)]
+        big = doc(many[0], *[(u, 1, None) for u in many])
+        big["email_local"] = {many[1]: "#27", many[27]: "#2"}
+        got = TU.labels(big, {}, email=True)
+        self.assertEqual((got[many[1]], got[many[26]], got[many[27]]), ("B", "#27", "#2"))
 
     def test_long_and_wide_names_are_cut(self):
         self.assertEqual(TU.fit_width("abcdefghij", 10), "abcdefghij")
