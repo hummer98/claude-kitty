@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+## [0.9.20] - 2026-12-20
+
 ### 追加
 
 - `claude-show` の文書の一覧: 見せた HTML を、プロジェクト（kitty のタブの統括）ごとに写しと記録として残し、`claude-show --docs` で一覧（新しい順。題・説明・出した役割・時刻）を開く。見せた HTML の元のファイルが消えると、あとから開き直せなかったため。元を消しても写しから開ける。同じ中身は 1 行で「N 回」、中身が変われば別の行（前の版も開ける）。一覧のリンクを開くと既読として覚える（Chrome の localStorage。Chrome は役割ごとなので既読も役割ごと）。見せずに載せるだけの `--record-only`、説明を 1 行添える `--summary` も足した。テストプレイ中で断られた（exit 2）・失敗した回も載せ、「見せていない」の印を付ける（1 回でも見せれば外れる）。別のタブ（別の統括）の文書は混ざらない。統括のいないタブは `view.left`、`claude-view` の作業用のタブでは記録しない。`claude-show FILE` の見せ方と終了コードは変わらない（記録は見せたあとで、失敗しても `record_error` を足すだけ）。置き場は Chrome が写さずに読める場所で、Chrome の種類で変わる（Flatpak は `~/.var/app/<ID>/claude-docs/` = Chrome のアプリのデータの中なので、Chrome をデータごと消すと写しも消える。ネイティブは `$XDG_DATA_HOME/claude-kitty/docs/`）。写しは時間では消さず、1 プロジェクトで 1 GB を超えたら知らせるだけ（要らないものは置き場のフォルダを消す）。引数の誤りは JSON の `error` と exit 1。環境変数 `CLAUDE_SHOW_DOCS_DIR` は試験用の口（[README の claude-show](README.md#文書の一覧--docs--record-only--summary)）。
@@ -743,7 +745,8 @@
 - 設定ファイル `~/.config/claude-kitty/config.json`（`view.left`・`view.restore`・`view.guard`）。
 - テスト `python3 tests/run.py`（標準ライブラリだけ。kitty や Chrome は偽物）。
 
-[Unreleased]: https://github.com/hummer98/claude-kitty/compare/v0.9.19...HEAD
+[Unreleased]: https://github.com/hummer98/claude-kitty/compare/v0.9.20...HEAD
+[0.9.20]: https://github.com/hummer98/claude-kitty/compare/v0.9.19...v0.9.20
 [0.9.19]: https://github.com/hummer98/claude-kitty/compare/v0.9.18...v0.9.19
 [0.9.18]: https://github.com/hummer98/claude-kitty/compare/v0.9.17...v0.9.18
 [0.9.17]: https://github.com/hummer98/claude-kitty/compare/v0.9.16...v0.9.17
