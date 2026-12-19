@@ -260,6 +260,127 @@ class Master(Base):
             self.assertEqual(pw.fired, set())  # 送っていない待ちに印を付けない（設定を直して起動し直せば知らせる）
 
 
+class TabLeads(Base):
+    """届け先を、待ちの役割のいたタブの統括（名簿の leads）にする。届け先ごとに 1 通。"""
+
+    ROUTES = {"dev-c": ("lead-b", None), "dev-d": ("lead-b", None), "dev-e": ("lead-e", None)}
+
+    def make(self, minutes=5, master="main", send=None, route=None):
+        return PW.PermWatch({}, {"enabled": True, "minutes": minutes}, master, read=lambda: list(self.records),
+                            alive=lambda e: True, send=send or self.send, log=self.logs.append,
+                            state_file=self.state_file,
+                            route=route or (lambda role: self.ROUTES.get(role, (master, None))))
+
+    def test_perm_routes_to_tab_lead(self):
+        self.records = [record(role="dev-c")]
+        self.assertEqual(self.pw.check(1300), 1)
+        self.assertEqual([to for to, _ in self.sent], ["lead-b"])
+        self.assertIn("役割 dev-c のツール Bash", self.sent[0][1])
+
+    def test_perm_groups_by_lead(self):
+        self.records = [record(sid="s1", role="dev-c", at=1000), record(sid="s2", role="dev-e", at=1001),
+                        record(sid="s3", role="dev-d", at=1002), record(sid="s4", role="dev-a", at=1003)]
+        self.assertEqual(self.pw.check(1400), 4)
+        self.assertEqual([to for to, _ in self.sent], ["lead-b", "lead-e", "main"])  # いちばん早い待ちの順
+        self.assertEqual(self.sent[0][1].count("\n"), 1)  # dev-c と dev-d の 2 行を 1 通に
+        self.assertEqual(self.pw.check(1500), 0)          # 知らせ済み
+
+    def test_perm_send_failure_to_one_lead_keeps_others(self):
+        def send(role, text):
+            self.sent.append((role, text))
+            return (role != "lead-b"), "断られた"
+        self.pw = self.make(send=send)
+        self.records = [record(sid="s1", role="dev-c"), record(sid="s2", role="dev-e", at=1001)]
+        self.assertEqual(self.pw.check(1400), 1)
+        self.assertEqual(len([x for x in self.logs if "lead-b" in x]), 1)
+        self.assertEqual(self.pw.check(1500), 0)  # 送り直さない（今までどおり）
+
+    def test_perm_lead_note_is_prefixed(self):
+        self.pw = self.make(route=lambda role: ("main", "名簿の統括 lead-b は relay.receivers に無いので waits.master_role の main へ回した"))
+        self.records = [record(role="dev-c")]
+        self.pw.check(1300)
+        self.assertEqual(self.sent[0][0], "main")
+        self.assertTrue(self.sent[0][1].startswith("名簿の統括 lead-b は relay.receivers に無いので"), self.sent[0][1])
+
+    def test_perm_lead_own_wait_goes_to_master(self):
+        # タブの統括自身の待ちは外さず、waits.master_role へ（今までどおり。route は waits.lead_for = 自分自身なら master）
+        self.pw = self.make(route=None)
+        self.pw.route = lambda role: ("main", None) if role == "lead-b" else self.ROUTES.get(role, ("main", None))
+        self.records = [record(role="lead-b")]
+        self.assertEqual(self.pw.check(1300), 1)
+        self.assertEqual(self.sent[0][0], "main")
+
+    def test_route_not_called_without_due_waits(self):
+        calls = []
+        self.pw = self.make(route=lambda role: calls.append(role) or ("main", None))
+        self.records = [record(role="dev-c", at=1290)]
+        self.assertEqual(self.pw.check(1300), 0)
+        self.assertEqual(calls, [])  # 知らせる待ちが無ければ名簿を読まない
+
+    def test_perm_preview_shows_lead(self):
+        self.records = [record(role="dev-c", at=0), record(sid="s2", role="dev-a", at=0), record(sid="s3", role="main", at=0)]
+        rows = self.pw.preview(600)
+        self.assertEqual([r[6] for r in rows], ["lead-b", None, None])
+        self.assertEqual(self.sent, [])
+
+
+class TabLeadsRoster(unittest.TestCase):
+    """名簿（一時の HOME の roster.json）から引く、既定の届け先（waits.lead_for）。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        t = Path(self.tmp.name)
+        self.cfg = t / "c.json"
+        (t / "run" / "claude-state").mkdir(parents=True)
+        self.env = {"HOME": str(t), "CLAUDE_KITTY_CONFIG": str(self.cfg), "XDG_STATE_HOME": str(t / "st"),
+                    "XDG_RUNTIME_DIR": str(t / "run"), "PATH": "/usr/bin:/bin"}
+        d = t / ".local" / "share" / "claude-kitty"
+        d.mkdir(parents=True)
+        (d / "roster.json").write_text(json.dumps({"version": 1, "left": "main", "tabs": [], "sessions": {},
+                                                   "leads": {"dev-c": "lead-b", "lead-b": "lead-b"}}))
+        self.sent = []
+
+    def write_cfg(self, receivers):
+        self.cfg.write_text(json.dumps({"view": {"left": "main"}, "relay": {"receivers": receivers},
+                                        "permission_watch": {"enabled": True, "minutes": 5}}))
+
+    def watch(self):
+        pw = load_claude_state().make_perm_watch(self.env)
+        pw.read, pw.alive = (lambda: [record(role="dev-c")]), (lambda e: True)
+        pw.send = lambda role, text: self.sent.append((role, text)) or (True, "ok")
+        return pw
+
+    def test_tab_lead_absent_falls_back_to_master(self):
+        self.write_cfg(["main", "lead-b"])
+        self.assertEqual(self.watch().check(1300), 1)  # lead-b のセッションが無い（記録が無い）
+        self.assertEqual(self.sent[0][0], "main")
+        self.assertTrue(self.sent[0][1].startswith("名簿の統括 lead-b は不在（動いているセッションが無い）なので"
+                                                   " waits.master_role の main へ回した。"), self.sent[0][1])
+
+    def test_tab_lead_not_receiver_falls_back(self):
+        self.write_cfg(["main"])
+        self.watch().check(1300)
+        self.assertEqual(self.sent[0][0], "main")
+        self.assertIn("名簿の統括 lead-b は relay.receivers に無いので", self.sent[0][1])
+
+    def test_tab_lead_alive_gets_it(self):
+        import waits as W
+        self.write_cfg(["main", "lead-b"])
+        pw = self.watch()
+        pw.route = lambda role: W.lead_for(self.env, "main", ["main", "lead-b"], role, alive=lambda env, r: "socket")
+        pw.check(1300)
+        self.assertEqual(self.sent[0][0], "lead-b")
+        self.assertTrue(self.sent[0][1].startswith("許可の確認が"), self.sent[0][1])
+
+    def test_no_roster_unchanged(self):
+        self.write_cfg(["main", "lead-b"])
+        (Path(self.env["HOME"]) / ".local/share/claude-kitty/roster.json").unlink()
+        self.watch().check(1300)
+        self.assertEqual(self.sent[0][0], "main")
+        self.assertTrue(self.sent[0][1].startswith("許可の確認が"))
+
+
 class UnknownRole(Base):
     """A13: 役割の無い記録の本文。"""
 
@@ -562,6 +683,7 @@ class WatchCli(unittest.TestCase):
             self.assertIn("perm 役割不明（kitty のペイン 7）: ツール 不明（サブエージェント）", text)
             self.assertIn("perm 役割 main: ツール Bash、0 分（統括。知らせない）", text)
             self.assertEqual(text.count("（統括。知らせない）"), 1)  # 統括でない行には付けない
+            self.assertNotIn("→ 統括", text)  # 名簿の無い端末は今までの文のまま
             self.assertEqual(sent, [])
             self.assertFalse(pw.state_file.exists())
             self.assertEqual(pw.fired, set())

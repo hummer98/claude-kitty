@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -412,6 +413,57 @@ class Doctor(unittest.TestCase):
                 r = self.by_name(self.w.ctx())["設定: statusline"]
                 self.assertEqual(r["status"], "ng")
                 self.assertIn(f"statusline.{key}", r["detail"])
+
+
+class RosterLeads(unittest.TestCase):
+    """view.leads を使う端末だけ: 名簿の leads（待ちの知らせの回し先）が書かれているかの 1 行。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.w = FakeWorld(self.tmp.name)
+        self.rdir = self.w.home / ".local/share/claude-kitty"
+        self.rdir.mkdir(parents=True)
+
+    def config(self, view):
+        (self.w.root / "config.json").write_text(json.dumps({"view": view}))
+
+    def roster(self, **data):
+        (self.rdir / "roster.json").write_text(json.dumps(dict({"version": 1, "left": "main", "tabs": [],
+                                                                "sessions": {}}, **data)))
+
+    def item(self):
+        return {i["name"]: i for i in D.run_checks(self.w.ctx()).items}.get("名簿の統括の対応")
+
+    def test_no_line_single_lead(self):
+        self.roster(leads={"dev-a": "main"}, saved_at=time.time())
+        self.assertIsNone(self.item())                       # 設定ファイルなし
+        self.config({"left": "main"})
+        self.assertIsNone(self.item())                       # view.leads なし
+
+    def test_ok_line(self):
+        self.config({"left": "main", "leads": ["lead-b"]})
+        self.roster(leads={"dev-a": "main", "dev-c": "lead-b", "bad,x": "lead-b"}, saved_at=time.time() - 120)
+        it = self.item()
+        self.assertEqual(it["status"], "ok", it)
+        self.assertIn("2 役割（2 分前の保存", it["detail"])
+
+    def test_warn_without_leads_field(self):
+        self.config({"left": "main", "leads": ["lead-b"]})
+        self.roster(saved_at=time.time())
+        it = self.item()
+        self.assertEqual(it["status"], "warn", it)
+        self.assertIn("名簿に leads が無い", it["detail"])
+
+    def test_warn_old_or_missing_roster(self):
+        self.config({"left": "main", "leads": ["lead-b"]})
+        self.roster(leads={"dev-c": "lead-b"}, saved_at=time.time() - 3 * 3600)
+        self.assertIn("3 時間前の保存", self.item()["detail"])
+        self.assertEqual(self.item()["status"], "warn")
+        (self.rdir / "roster.json").unlink()
+        it = self.item()
+        self.assertEqual(it["status"], "warn")
+        self.assertIn("名簿が無い", it["detail"])
 
 
 class ConfigExample(unittest.TestCase):

@@ -352,6 +352,147 @@ class Build(unittest.TestCase):
         self.assertNotIn("rows", r["tabs"][0])  # 統括のいないタブに段組みは無い
 
 
+def pairs_of(ids):
+    if len(ids) == 1:
+        return {"one": ids[0]}
+    right = ids[1] if len(ids) == 2 else {"horizontal": False, "one": ids[1], "two": ids[2]}
+    return {"bias": 0.33, "one": ids[0], "two": right}
+
+
+def leads_tab(tid, title, roles, base):
+    """役割だけのタブ（window id は base から。claude はいない）。"""
+    ws = [win(base + i, r, []) for i, r in enumerate(roles)]
+    return {"id": tid, "title": title, "windows": ws, "groups": [{"id": w["id"], "windows": [w["id"]]} for w in ws],
+            "layout_state": {"class": "Splits", "pairs": pairs_of([w["id"] for w in ws])}}
+
+
+def leads_ls(*tabs):
+    return [{"id": 1, "tabs": [leads_tab(i + 1, t, roles, 10 * (i + 1)) for i, (t, roles) in enumerate(tabs)]}]
+
+
+def leads_built(*tabs, leads=("lead-b",), now=100.0):
+    return R.build_roster(leads_ls(*tabs), [], "main", tab_pane_fraction, now=now, leads=list(leads))
+
+
+class Leads(unittest.TestCase):
+    """名簿の leads の欄（役割 → そのタブの統括）と、読む口 read_leads・pick_lead。"""
+
+    def test_build_roster_leads_per_tab(self):
+        r = leads_built(("main", ["main", "dev-a"]), ("proj-b", ["dev-c", "lead-b", "dev-d"]), ("other", ["dev-e"]))
+        self.assertEqual(r["leads"], {"main": "main", "dev-a": "main", "dev-c": "lead-b", "lead-b": "lead-b",
+                                      "dev-d": "lead-b"})  # 統括のいないタブ（other）の役は載らない
+        R.check_roster(json.loads(json.dumps(r)))
+
+    def test_build_roster_without_view_leads(self):
+        r = R.build_roster(leads_ls(("main", ["main", "dev-a"]), ("proj-b", ["lead-b", "dev-c"])), [], "main",
+                           tab_pane_fraction)
+        self.assertEqual(r["leads"], {"main": "main", "dev-a": "main"})  # view.leads が無い端末は left のタブだけ
+
+    def test_leads_skip_standby_and_work_tab(self):
+        r = leads_built(("main", ["main"]), ("standby", ["lead-b", "dev-c"]), ("● " + WORK_TAB, ["dev-d", "main2"]),
+                        leads=("lead-b", "dev-d"))
+        self.assertEqual(r["leads"], {"main": "main"})
+
+    def test_same_role_in_two_tabs_first_tab_wins(self):
+        r = leads_built(("proj-b", ["lead-b", "dev-c"]), ("main", ["main", "dev-c"]))
+        self.assertEqual(r["leads"]["dev-c"], "lead-b")
+
+    def test_carry_keeps_lead_when_moved_to_standby(self):
+        old = R.carry_over(leads_built(("main", ["main"]), ("proj-b", ["lead-b", "dev-c"])), None, 100.0, 3600)
+        new = leads_built(("main", ["main"]), ("proj-b", ["lead-b"]), ("standby", ["dev-c"]), now=200.0)
+        got = R.carry_over(new, old, 200.0, 3600)
+        self.assertEqual(got["leads"]["dev-c"], "lead-b")
+        # 統括ごと standby に下げても、前の値のまま
+        new = leads_built(("main", ["main"]), ("standby", ["lead-b", "dev-c"]), now=300.0)
+        self.assertEqual(R.carry_over(new, got, 300.0, 3600)["leads"], {"main": "main", "lead-b": "lead-b",
+                                                                        "dev-c": "lead-b"})
+
+    def test_carry_keeps_lead_after_absent_expired_and_manual_save(self):
+        old = R.carry_over(leads_built(("main", ["main"]), ("proj-b", ["lead-b", "dev-c"])), None, 100.0, 3600)
+        new = leads_built(("main", ["main"]), ("proj-b", ["lead-b"]), now=200.0)
+        gone = R.carry_over(new, old, 200.0, 3600)
+        self.assertEqual(gone["sessions"]["dev-c"]["absent_since"], 200.0)
+        late = R.carry_over(new, gone, 200.0 + 3601, 3600)
+        self.assertNotIn("dev-c", late["sessions"])  # keep_absent_hours を過ぎて sessions からは消えた
+        self.assertEqual(late["leads"]["dev-c"], "lead-b")
+        manual = R.carry_over(new, old, 150.0, 3600, drop_absent=True)
+        self.assertNotIn("dev-c", manual["sessions"])
+        self.assertEqual(manual["leads"]["dev-c"], "lead-b")
+        R.check_roster(json.loads(json.dumps(manual)))  # sessions に無い役の行があっても名簿は読める
+
+    def test_carry_keeps_lead_of_sleeping_role(self):
+        old = R.carry_over(leads_built(("main", ["main"]), ("proj-b", ["lead-b", "dev-c"])), None, 100.0, 3600)
+        old["sessions"]["dev-c"].update(sleeping=True, state="sleeping")
+        new = leads_built(("main", ["main"]), ("proj-b", ["lead-b"]), now=200.0)
+        self.assertEqual(R.carry_over(new, old, 200.0, 3600)["leads"]["dev-c"], "lead-b")
+
+    def test_carry_updates_lead_when_tab_changes(self):
+        old = R.carry_over(leads_built(("main", ["main", "dev-c"]), ("proj-b", ["lead-b"])), None, 100.0, 3600)
+        self.assertEqual(old["leads"]["dev-c"], "main")
+        new = leads_built(("main", ["main"]), ("proj-b", ["lead-b", "dev-c"]), now=200.0)
+        self.assertEqual(R.carry_over(new, old, 200.0, 3600)["leads"]["dev-c"], "lead-b")
+
+    def test_carry_work_tab_keeps_previous_lead(self):
+        old = R.carry_over(leads_built(("main", ["main"]), ("proj-b", ["lead-b", "dev-c"])), None, 100.0, 3600)
+        new = leads_built(("main", ["main"]), ("proj-b", ["lead-b"]), (WORK_TAB, ["dev-c"]), now=200.0)
+        self.assertEqual(R.carry_over(new, old, 200.0, 3600)["leads"]["dev-c"], "lead-b")
+
+    def test_carry_drops_malformed_leads(self):
+        old = R.carry_over(leads_built(("main", ["main"]), ("proj-b", ["lead-b", "dev-c"])), None, 100.0, 3600)
+        old["leads"].update({"bad,name": "lead-b", "dev-x": 3, "dev-y": "a b"})
+        new = leads_built(("main", ["main"]), now=200.0)
+        got = R.carry_over(new, old, 200.0, 3600)
+        self.assertEqual(got["leads"], {"main": "main", "lead-b": "lead-b", "dev-c": "lead-b"})
+        for bad in (None, [], "x", {"a": ["b"]}):
+            o = dict(old, leads=bad)
+            self.assertEqual(R.carry_over(new, o, 200.0, 3600)["leads"], {"main": "main"})
+        R.check_roster(dict(old, leads={"bad,name": 1}))  # 欄の中身で名簿全体を断らない（古い版も読める）
+
+    def test_roster_path_env_only(self):
+        self.assertEqual(R.roster_path({"CLAUDE_ROSTER_DIR": "/r", "XDG_DATA_HOME": "/x", "HOME": "/h"}),
+                         "/r/roster.json")
+        self.assertEqual(R.roster_path({"XDG_DATA_HOME": "/x", "HOME": "/h"}), "/x/claude-kitty/roster.json")
+        self.assertEqual(R.roster_path({"HOME": "/h"}), "/h/.local/share/claude-kitty/roster.json")
+        self.assertIsNone(R.roster_path({}))
+        self.assertEqual(R.read_leads({}), ({}, None))  # 置き場が無ければ読まない（本物の名簿を読まない）
+
+    def test_read_leads(self):
+        with tempfile.TemporaryDirectory() as t:
+            env = {"CLAUDE_ROSTER_DIR": t}
+            p = Path(t) / "roster.json"
+            self.assertEqual(R.read_leads(env), ({}, None))                       # 名簿が無い
+            p.write_text(json.dumps({"version": 1, "left": "main", "tabs": [], "sessions": {}}))
+            self.assertEqual(R.read_leads(env), ({}, "main"))                     # 欄が無い（古い版の名簿）
+            p.write_text(json.dumps({"version": 1, "left": "main", "leads": {}}))
+            self.assertEqual(R.read_leads(env), ({}, "main"))                     # 空
+            p.write_text(json.dumps({"left": "main", "leads": {"dev-c": "lead-b", "x,y": "lead-b"}}))
+            self.assertEqual(R.read_leads(env), ({"dev-c": "lead-b"}, "main"))
+            (Path(t) / "roster.json.1").write_text(json.dumps({"left": "main", "leads": {"dev-d": "lead-b"}}))
+            p.write_text("{壊れた")
+            self.assertEqual(R.read_leads(env), ({"dev-d": "lead-b"}, "main"))   # 壊れていれば 1 つ前の世代
+            p.unlink()
+            self.assertEqual(R.read_leads(env), ({"dev-d": "lead-b"}, "main"))   # 世代を回している途中（.1 だけ）
+            (Path(t) / "roster.json.1").write_text("[1, 2]")
+            self.assertEqual(R.read_leads(env), ({}, None))
+
+    def test_pick_lead_table(self):
+        L = {"dev-c": "lead-b", "lead-b": "lead-b", "dev-a": "main", "dev-z": "lead-z"}
+        rx = ["main", "lead-b", "dev-c"]
+        self.assertEqual(R.pick_lead(L, "main", None, "main", rx), ("main", None))       # 役割が分からない
+        self.assertEqual(R.pick_lead(L, "main", "dev-q", "main", rx), ("main", None))    # 表に無い
+        self.assertEqual(R.pick_lead(L, "main", "lead-b", "main", rx), ("main", None))   # 統括が自分自身
+        self.assertEqual(R.pick_lead(L, "main", "dev-a", "main", rx), ("main", None))    # 名簿の left
+        self.assertEqual(R.pick_lead(L, "main", "dev-a", "boss", rx + ["boss"]), ("boss", None))  # master_role が別でも
+        self.assertEqual(R.pick_lead({"dev-a": "boss"}, "main", "dev-a", "boss", ["boss"]), ("boss", None))
+        to, note = R.pick_lead(L, "main", "dev-z", "main", rx)                           # receivers に無い
+        self.assertEqual(to, "main")
+        self.assertIn("lead-z", note)
+        self.assertIn("relay.receivers", note)
+        self.assertEqual(R.pick_lead(L, "main", "dev-c", "main", rx), ("lead-b", None))  # それ以外
+        self.assertEqual(R.pick_lead({}, None, "dev-c", "main", rx), ("main", None))     # 名簿が無い
+        self.assertEqual(R.pick_lead(None, None, "dev-c", "main", rx), ("main", None))
+
+
 class Model(unittest.TestCase):
     def call(self, conf=None, argv=None, settings=None, transcript=None):
         return R.resolve_model("a", "/a", SID_A, argv, conf, lambda cwd: settings, lambda sid: transcript)
@@ -1707,6 +1848,41 @@ json.dump({{"waiter_pid": pid, "wait_id": {SID_A!r}, "session_id": {SID_A!r}, "c
         self.roster("save", "--auto")
         self.assertEqual(self.saved()["tabs"][0]["rows"], [["a"]])
         self.roster("save", ok=(1,))
+
+    def test_save_writes_leads_with_view_leads(self):
+        (self.d / "config.json").write_text(json.dumps({"view": {"left": "lead", "guard": [], "leads": ["lead-b"]}}))
+        tabs = [{"id": 1, "title": "main", "windows": [win(1, "lead", []), win(2, "a", [])],
+                 "groups": [{"id": 1, "windows": [1]}, {"id": 2, "windows": [2]}],
+                 "layout_state": {"class": "Splits", "pairs": self.pairs([1, 2])}},
+                {"id": 2, "title": "proj-b", "windows": [win(3, "lead-b", []), win(4, "dev-c", [])],
+                 "groups": [{"id": 3, "windows": [3]}, {"id": 4, "windows": [4]}],
+                 "layout_state": {"class": "Splits", "pairs": self.pairs([3, 4])}}]
+        (self.d / "ls.json").write_text(json.dumps([{"id": 1, "wm_class": "kitty-claude", "tabs": tabs}]))
+        self.roster("save", "--auto")
+        self.assertEqual(self.saved()["leads"], {"lead": "lead", "a": "lead", "lead-b": "lead-b", "dev-c": "lead-b"})
+        self.assertEqual(R.read_leads({"CLAUDE_ROSTER_DIR": str(self.d / "data")})[0]["dev-c"], "lead-b")
+        # dev-c を閉じて手で save（いまが正）: sessions からは消えるが、leads は残る
+        tabs[1]["windows"].pop()
+        tabs[1]["groups"].pop()
+        tabs[1]["layout_state"]["pairs"] = self.pairs([3])
+        (self.d / "ls.json").write_text(json.dumps([{"id": 1, "wm_class": "kitty-claude", "tabs": tabs}]))
+        self.roster("save")
+        self.assertNotIn("dev-c", self.saved()["sessions"])
+        self.assertEqual(self.saved()["leads"]["dev-c"], "lead-b")
+
+    def test_concurrent_auto_saves_keep_roster_readable(self):
+        # 起動時の hook が、同時に起こした役割の数だけ save --auto を呼ぶ: 名簿は壊れず、世代も無駄に回らない
+        self.write_ls([win(1, "lead", []), win(2, "a", []), win(3, "b", [])])
+        self.roster("save", "--auto")
+        ps = [subprocess.Popen([sys.executable, str(ROOT / "bin/claude-roster"), "save", "--auto"], env=self.env,
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT) for _ in range(6)]
+        for p in ps:
+            out = p.communicate(timeout=90)[0]
+            self.assertEqual(p.returncode, 0, out)
+        R.check_roster(self.saved())
+        self.assertEqual(self.saved()["leads"], {"lead": "lead", "a": "lead", "b": "lead"})
+        self.assertFalse((self.d / "data/roster.json.1").exists())  # 中身が同じなので世代は回らない
+        self.assertEqual([p.name for p in (self.d / "data").iterdir() if p.name.endswith(".tmp")], [])
 
     def test_auto_save_while_maximized_keeps_rows(self):
         # 定期の save --auto が、統括のタブの最大化中（stack）に走る: 段組みは前の値のまま、役の一覧は更新する

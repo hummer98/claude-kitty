@@ -23,7 +23,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "lib"))
 from geometry import split_rects, tab_pane_fraction  # noqa: E402
-from view import lead_notes, plan, tab_lead, tab_plan, tab_rows  # noqa: E402
+from view import lead_notes, lead_of_roles, plan, tab_lead, tab_plan, tab_rows  # noqa: E402
 
 VIEW = ROOT / "bin" / "claude-view"
 WORK = "claude-view-work"
@@ -1015,6 +1015,21 @@ class EqualizeTabPure(unittest.TestCase):
         self.assertIsNone(tab_lead({}, "x", ["b"]))
         self.assertEqual(len(lead_notes(["x", "b", "x"], "x")), 1)
         self.assertEqual(lead_notes([], "x"), [])
+
+    def test_tab_lead_skips_overlay(self):
+        # overlay（group の 2 つめ）の役割は統括に数えない（role_window と同じ）
+        tab = {"windows": [{"id": 1, "user_vars": {"role": "a"}}, {"id": 9, "user_vars": {"role": "b"}}],
+               "layout_state": {"all_windows": {"window_groups": [{"id": 1, "window_ids": [1, 9]}]}}}
+        self.assertIsNone(tab_lead(tab, "x", ["b"]))
+        self.assertEqual(tab_lead(tab, "x", ["a"]), "a")
+
+    def test_lead_of_roles_left_then_leads(self):
+        self.assertEqual(lead_of_roles({"a", "b"}, "a", ["b"]), "a")            # left が先
+        self.assertEqual(lead_of_roles(["c", "b"], "x", ["b", "c"]), "b")        # leads の並びの順
+        self.assertEqual(lead_of_roles({"x2", "b"}, "x", ["x", "b"]), "b")       # left と同じ leads は外す
+        self.assertIsNone(lead_of_roles({"c"}, "x", ["b"]))
+        self.assertIsNone(lead_of_roles((), "x", ["b"]))
+        self.assertIsNone(lead_of_roles(None, "x", None))
 
     def test_tab_rows(self):
         tab = {"layout": "splits", "layout_state": {"class": "Splits", "pairs": UNEVEN},

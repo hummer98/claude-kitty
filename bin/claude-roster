@@ -64,10 +64,9 @@ def die(msg, code=1):
 
 
 def roster_dir():
-    if ENV.get("CLAUDE_ROSTER_DIR"):
-        return Path(ENV["CLAUDE_ROSTER_DIR"])
-    base = Path(ENV["XDG_DATA_HOME"]) if ENV.get("XDG_DATA_HOME") else Path.home() / ".local/share"
-    return base / "claude-kitty"
+    # 置き場の決め方は lib/roster.py の 1 か所（待ちの回し先が読む名簿と同じ所）。HOME の無い環境だけ Path.home() に倒す
+    d = R.roster_dir_of(ENV)
+    return Path(d) if d else Path.home() / ".local/share" / "claude-kitty"
 
 
 def roster_conf():
@@ -348,17 +347,19 @@ def write_roster(data, generations):
     return changed
 
 
-def current_roster(sock, data, left, conf):
+def current_roster(sock, data, left, conf, leads=()):
     try:
-        return _current_roster(data, left, conf)
+        return _current_roster(data, left, conf, leads)
     except (KeyError, ValueError) as e:  # splits 以外の配置（stack でズーム中など）で位置が取れないとき
         die(f"ペインの配置を読めない（splits でないタブがあるかもしれない）: {e}")
 
 
-def _current_roster(data, left, conf):
+def _current_roster(data, left, conf, leads=()):
+    """leads（view.leads）: 名簿の leads の欄（役割 → そのタブの統括）を決めるのに使う。書く道（save・sleep・reboot）は渡す。"""
     note_pane_config_dirs(data)
     return R.build_roster(data, live_sessions(), left, tab_pane_fraction, conf["models"], settings_model,
-                          transcript_model, now=time.time(), ignore=set(conf["ignore"]), config_dir_fn=config_dir_of)
+                          transcript_model, now=time.time(), ignore=set(conf["ignore"]), config_dir_fn=config_dir_of,
+                          leads=leads)
 
 
 def show(rost):
@@ -387,7 +388,7 @@ def cmd_save(args, view, conf):
         # kitty が落ちた直後に空の名簿で上書きしない（戻すための名簿が消えてしまう）
         print("claude-roster: 対象の kitty が無いので保存しない（前の名簿を残す）", file=sys.stderr)
         return 0 if args.auto else 1
-    new = current_roster(sock, data, view["left"], conf)
+    new = current_roster(sock, data, view["left"], conf, view.get("leads") or ())
     if not new["sessions"]:
         print("claude-roster: 役割のあるペインが無いので保存しない", file=sys.stderr)
         return 0 if args.auto else 1
@@ -811,7 +812,7 @@ def cmd_sleep(args, view, conf):
     sessions = live_sessions()
     by_pid = {s["pid"]: s for s in sessions}
     by_sid = {s.get("sessionId"): s for s in sessions}
-    cur = current_roster(sock, data, left, conf) if data else None
+    cur = current_roster(sock, data, left, conf, view.get("leads") or ()) if data else None
     if cur and cur["sessions"] and (left in cur["sessions"] or not old or left not in old["sessions"]):
         # いまの kitty から作った名簿に、前の名簿の引き継ぎ（absent・寝ている役割）を足したものを土台にする
         base = R.carry_over(cur, old, now, conf["keep_absent_hours"] * 3600)
@@ -1156,7 +1157,7 @@ def cmd_status(args, view, conf):
     if rost is None:
         die("名簿が無い（先に claude-roster save）")
     sock, data = find_kitty(args.to, rost["left"], rost["sessions"].keys())
-    now_r = current_roster(sock, data, rost["left"], conf) if sock else None
+    now_r = current_roster(sock, data, rost["left"], conf, view.get("leads") or ()) if sock else None
     age = time.time() - rost["saved_at"]
     print(f"名簿: {time.strftime('%F %T', time.localtime(rost['saved_at']))}（{age / 60:.0f} 分前）"
           f"、kitty: {sock or '無し'}")
@@ -1306,7 +1307,7 @@ def reboot_expect(rost, busy, pinned, max_rows=None):
 
 def reboot_snapshot(data, view, conf, old):
     """いまの kitty の名簿（自動の保存と同じく、ペインの無い役割・寝ている役割を引き継ぐ）。(名簿, 断る理由)。"""
-    new = current_roster(None, data, view["left"], conf)
+    new = current_roster(None, data, view["left"], conf, view.get("leads") or ())
     if view["left"] not in new["sessions"]:
         # 統括と段組みが名簿から落ちると、戻したときに並べられない
         return None, f"統括 {view['left']} のペインが kitty に無い（並べ直せないので起動し直さない）"
