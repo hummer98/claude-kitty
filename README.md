@@ -253,6 +253,7 @@ Claude Code の hook から呼び、セッションの状態をペインの背�
 - セッションの名前（任意。設定 `state.session_title`、既定は切）: `/rename` を打たなくてもセッションの名前がペインの役割になるように、SessionStart（source が `startup`・`resume`・`fork`）の hook が、入力の `session_title` が役割と違えば（欄が無いとき・人が付けた別の名前のときも）stdout に `{"hookSpecificOutput": {"hookEventName": "SessionStart", "sessionTitle": "<役割>"}}` を 1 行出す。役割は、その回に kitty の ls から読み直したいまのペインの `role`（SessionEnd が届かずに残った古い記録の role は使わない。この読み直しは設定が切でも行い、記録の role も新しくなる）。出さないのは: 設定が切・役割の無いペイン・kitty の外・入れ子の claude・サブエージェント（入力に `agent_id`）・`clear`・`compact`・状態を記録しなかった回（ロックが取れないなど）。
 - 名簿の保存: SessionStart（source が `startup`・`resume`・`fork`、役割のあるペインだけ）の hook は、名簿の自動の保存と同じ `claude-roster save --auto` を背景で 1 回呼ぶ（待たない・何も出さない）。名簿の `leads`（役割 → そのタブの統括）に、起動した役割を 5 分を待たずに載せるため（[docs/roster.md](docs/roster.md#自動の保存)）。
 - `claude-state pending [SESSION_ID] [--json] [--clear]`: 判断待ち（ユーザーの判断を待っている問い）の一覧を出す・手で下ろす。一覧はターンが終わるたびに外から安いモデルが決め直し、一覧があれば待受中の色にする（設定 `state.pending_judge.enabled`、既定は無効。[docs/pending.md](docs/pending.md)）。
+- その区画で `nq` とだけ打つ: 判断待ちを下ろす（UserPromptSubmit の hook が入力を止め、担当には送らない）。文の最後に付けると、下ろしてから送る（[docs/pending.md](docs/pending.md) の「nq」）。
 - `claude-state list [--json] [--all]`: 統括用。1 行 1 セッションで role・状態・続いている時間（waiting・done・working・idle の順）。`--all` は claude が動いていない古い記録も出す。
 - `claude-state get [SESSION_ID]` / `claude-state paint SESSION_ID TEXT`: ステータス行用（状態の 1 語 / TEXT を状態の色で）。SESSION_ID を省くと `$CLAUDE_CODE_SESSION_ID`。
 - `claude-state marks [--clear]`: タブの題の「●」を付け直す（ふつうは hook と claude-view が行う）。

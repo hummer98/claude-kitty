@@ -9,6 +9,7 @@
   claude-prompt-suffix list         使える略号と意味（既定と設定を重ねたもの）を出す
 
 略号は設定の prompt_suffix.suffixes で足す・変える・消す（null で消す）。詳しくは docs/prompt-suffix.md。
+文の最後の nq（判断待ちを下ろす）は claude-state の hook が受け持ち、ここでは飛ばして前の略号を見る（「wdt nq」）。
 """
 import json
 import os
@@ -39,6 +40,12 @@ def main(argv):
         except (OSError, UnicodeDecodeError) as e:
             print(f"claude-prompt-suffix: 読めない: {e}", file=sys.stderr)
             return 2
+        from promptsuffix import nq_kind
+        nq = nq_kind(text)
+        if nq:
+            # nq は略号の表に無く、claude-state の hook が受け持つ（設定の enabled によらない）
+            print("nq: 判断待ちを下ろす（" + ("1 語だけ。担当には送らない" if nq == "only" else "文の最後。下ろしてから送る")
+                  + "。claude-state の hook が受け持つ。docs/pending.md）")
         found = find(text, cfg["table"]) if cfg["enabled"] else []
         lead = find_parts(text, cfg["table"])[0] if found else []
         context, notice = render(found, cfg, os.environ, cwd=os.getcwd(), lead=lead)

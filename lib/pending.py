@@ -410,6 +410,28 @@ def drain(d, sid, process, log=lambda m: None):
                 return n
 
 
+def busy(d, sid):
+    """判定の待ち行列にターンが残っているか、judge が処理中（ロックを持っている）か。画面の文を選ぶためだけに使う。
+
+    ロックは試してすぐ返す。待ち行列が空のときだけ試すので、その一瞬に起動した judge が処理を譲っても、そのターンは
+    次の judge が拾う（drain の決まり）。"""
+    if queued(d, sid):
+        return True
+    lock = judge_root(d) / f".{sid}.lock"
+    if not lock.exists():
+        return False
+    try:
+        with open(lock, "r") as lk:
+            try:
+                fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            fcntl.flock(lk, fcntl.LOCK_UN)
+    except OSError:
+        return False
+    return bool(queued(d, sid))   # ロックを持っていた一瞬に置かれ、judge が譲った分も「判定中」に数える
+
+
 # ---- SessionEnd で残した一覧（resume で戻す） ------------------------------------------------
 
 def kept_path(d, sid):

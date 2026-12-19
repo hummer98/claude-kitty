@@ -143,6 +143,7 @@ SessionStart は第 2 段で足した（起こすための socket を、まだ 1
 - 渡した分は受信箱から `delivered/<役割>/` へ移す（二重に渡さない）。渡す文を先に出してから、印 `relay` を外す（kitten の待ちで hook が時間切れになっても、文は届くように）。受信箱のロックは 2 秒しか待たない。
 - 1 回に渡すのは 9,000 字まで（Claude Code は hook の文を 1 つ 10,000 字で切り、残りをファイルに逃がして読ませないため）。入らない分は受信箱に残して「ほかに N 通が受信箱に残っている」と書き、次のターンで渡す。1 通だけで超えるときは途中までにして、全文の場所（delivered/ のファイル）を書く。
 - `relay.enabled` が false なら渡さない。hook は何が起きても exit 0（失敗は `relay/errors.log`）。
+- 入力が `nq` の 1 語だけ（claude-state が止めて、判断待ちを下ろす入力。[pending.md](pending.md) の「nq」）なら、受信箱を取らず印も外さない（モデルに届かず失われるため）。次の入力か Stop で渡る。claude-state が止めなかったとき（`CLAUDE_KITTY_STATE=off`・時間切れ）も同じく見送る。
 - claude-worksheet の常駐の起こし直し: どのセッションの hook も、渡す仕事のあとで `$XDG_STATE_HOME/claude-kitty/worksheet/remote.until`（`claude-worksheet put` で外に置いたワークシートの、いちばん遅い期限）を 1 つだけ読み、期限の中で、外に置いた生きているワークシートがあって返答を取りに行く常駐がいなければ、常駐を切り離して起こす（待たない。起こしたら 60 秒は起こさない）。PC を起動し直したあとも、外の返答が受信箱に届くように（[worksheet.md](worksheet.md) の「外に置く・リンクの形」）。ファイルが無い・期限が過ぎていれば何もしない（worksheet の中身も読み込まない）。
 
 渡すときの枠（届いた順に並べ、最後に注意書きを付ける）:

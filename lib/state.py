@@ -147,7 +147,13 @@ def normalize(prev):
         rec["pending"] = p
     else:
         rec.pop("pending", None)
+    if not _num(rec.get("pending_cut_at")):
+        rec.pop("pending_cut_at", None)
     return rec
+
+
+def _num(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
 
 
 def valid_pending_items(items):
@@ -187,7 +193,9 @@ def derive(rec):
     return "idle" if rec.get("seen") else "done"
 
 
-_COMPARED = ("state", "reason", "waits", "agents", "main", "seen", "quiet", "relay", "pending")
+# 比べる欄（どれかが変われば記録を書き直す）。pending_cut_at（判断待ちを nq・--clear で下ろした時刻）を入れるのは、
+# 一覧が空のときに下ろしても時刻を書くため（空のまま走っている判定の結果を捨てる）。SessionStart で消す欄とは別に扱う
+_COMPARED = ("state", "reason", "waits", "agents", "main", "seen", "quiet", "relay", "pending", "pending_cut_at")
 
 
 def _finish(prev, rec, now):
@@ -263,6 +271,9 @@ def transition(prev, event, payload, now):
             return None  # 自動の compact は同じ作業の続き。今の状態を保つ
         rec = {k: v for k, v in prev.items() if k not in _COMPARED}
         rec.update(waits={}, agents={}, main=False, seen=True, quiet=False)
+        if _num(prev.get("pending_cut_at")):
+            # 下ろした時刻は会話が変わっても残す: 待ち行列に残った、下ろす前のターンの判定を開き直しのあとも捨てるため
+            rec["pending_cut_at"] = prev["pending_cut_at"]
         if payload.get("source") == "resume":
             # 判断待ちは会話の中身のもの。同じ会話を開き直したなら、まだ答えていない（SessionEnd で記録が消えたときは
             # 呼ぶ側が残しておいた一覧を _pending で渡す。startup・clear は別の会話なので持ち越さない）
@@ -326,6 +337,12 @@ def transition(prev, event, payload, now):
                 # 比べる項目には入れない: これだけで記録を書き直さない（ターンの途中の入力では残らないが、そのターンを
                 # 始めた入力の時刻が、前のターンの Stop より後なので足りる）
                 rec["human_at"] = now
+            if payload.get("_nq"):
+                # 文の最後の nq（呼ぶ側が promptsuffix.nq_kind で、打った文と見分けたもの。貼り付けの中の印では
+                # human が偽になることがあるので、human では絞らない）: 前からの一覧を下ろしてから送る（このターンの判定は空の一覧から始まる）。
+                # 下ろした時刻より前に終わったターンの判定の結果は、届いても捨てる（pending-set の _cut_after）
+                rec.pop("pending", None)
+                rec["pending_cut_at"] = now
             if human and rec.get("pending"):
                 # 人が打った = 判断待ちに答えたかもしれない。このターンの間は色を出さず、Stop のあとの判定で決め直す
                 # （通知・完了の通知・他のセッションのメッセージで始まったターンでは、人はまだ答えていないので残す）
@@ -463,7 +480,7 @@ def transition(prev, event, payload, now):
     elif event == "pending-set":
         # 判定器の新しい一覧（claude-state judge）。waits に入れないのは、Stop・入力で外れず、判定でだけ入れ替えるため
         items = payload.get("items")
-        if not valid_pending_items(items) or _cleared_meanwhile(rec, payload):
+        if not valid_pending_items(items) or _cleared_meanwhile(rec, payload) or _cut_after(rec, payload):
             return None
         old = rec.get("pending") or {}
         if not items:
@@ -483,8 +500,19 @@ def transition(prev, event, payload, now):
         p["stale"] = False
         p.pop("stale_at", None)
     elif event == "pending-clear":
-        if not rec.pop("pending", None):
+        if payload.get("cut"):
+            # 手で下ろした（claude-state pending --clear）: 一覧が空でも時刻を残し、それより前のターンの判定の結果を捨てる
+            rec.pop("pending", None)
+            rec["pending_cut_at"] = now
+        elif not rec.pop("pending", None):
             return None
+    elif event == "nq-clear":
+        # その区画で nq だけを打った（入力は hook が止め、ターンは始まらない）: 一覧を下ろすだけ。手の印・relay・
+        # 作業中かどうか・見たかどうかには触れない。記録の無いセッションに記録を作らない
+        if not prev:
+            return None
+        rec.pop("pending", None)
+        rec["pending_cut_at"] = now
     else:
         return None
     return _finish(prev, rec, now)
@@ -505,6 +533,12 @@ def _cleared_meanwhile(rec, payload):
         return False
     cur = rec.get("pending")
     return not cur or cur.get("at") != payload["base_at"]
+
+
+def _cut_after(rec, payload):
+    """判定したターン（turn_at）が、判断待ちを下ろした時刻（記録の pending_cut_at）以前に終わったか。両方が数のときだけ比べる。"""
+    cut, ta = rec.get("pending_cut_at"), payload.get("turn_at")
+    return _num(cut) and _num(ta) and ta <= cut
 
 
 def _newer_prompt(rec, payload):

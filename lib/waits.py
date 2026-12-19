@@ -1274,6 +1274,13 @@ def hook_output(event, payload, env):
         has_any = False
     if not has_any and not sp.exists():
         return None  # 台帳が空で、前に見せたものも無い（役割を kitty に聞きに行かずに帰る）
+    if event == "UserPromptSubmit":
+        try:
+            from promptsuffix import nq_only
+            if nq_only(payload):
+                return None  # nq だけの入力はモデルに届かない: 見せた印を書かずに、次の入力で渡す
+        except Exception:  # noqa: BLE001 — 見分けられなければ、ふつうに渡す
+            pass
     import relay
     role = relay.session_role(env, sid)
     if not isinstance(role, str) or not KEY_RE.match(role):

@@ -568,6 +568,20 @@ class Hooks(RelayBase):
         self.assertIn("<relay-message", r.stdout)
         self.assertEqual(self.w.inbox("b"), [])
 
+    def test_nq_only_prompt_does_not_deliver(self):
+        # nq だけの入力は claude-state が止めてモデルに届かないので、受信箱を取らない（印も残す）。次の入力で渡る。
+        # claude-state が止めないとき（CLAUDE_KITTY_STATE=off など）も同じく見送る
+        self.w.cli("a", "send", "b", "one")
+        for prompt in ("nq", " NQ "):
+            self.assertIsNone(self.w.hook("b", "UserPromptSubmit", {"session_id": "sid-b", "prompt": prompt}))
+        self.assertIsNone(R.hook_output("UserPromptSubmit", {"session_id": "sid-b", "prompt": "nq"},
+                                        dict(self.w.env("b"), CLAUDE_KITTY_STATE="off")))
+        self.assertEqual(len(self.w.inbox("b")), 1)
+        self.assertEqual(self.w.record("b", "sid-b")["state"], "waiting")
+        out = self.w.hook("b", "UserPromptSubmit", {"session_id": "sid-b", "prompt": "別の件 nq"})  # 文を送る nq では渡す
+        self.assertIn("one", out["hookSpecificOutput"]["additionalContext"])
+        self.assertEqual(len(self.w.inbox("b")), 0)
+
     def test_hook_output_comes_before_cleanup(self):
         # 印を外す片付け（kitten の待ち）は、渡す文を出したあと
         self.w.cli("a", "send", "b", "one")

@@ -200,6 +200,57 @@ class Transition(unittest.TestCase):
         self.assertNotIn("pending", transition(None, "SessionStart", {"source": "startup", "_pending": {"items": Q}}, 9))
         self.assertEqual(transition(rec, "SessionEnd", {}, 9), {"state": "end"})
 
+    def test_nq_clear(self):
+        # nq だけ: 一覧を下ろし、下ろした時刻を残す。手の印・relay・作業中かどうか・人が打った時刻には触れない
+        rec = transition(with_pending(Q + ["もう 1 つ"]), "manual-waiting", {}, 4)
+        rec = transition(rec, "relay", {}, 4)
+        rec["human_at"] = 1
+        n = transition(rec, "nq-clear", {}, 9)
+        self.assertNotIn("pending", n)
+        self.assertEqual((n["pending_cut_at"], n["main"], n["human_at"], n["state"], n["reason"]), (9, False, 1, "waiting", "manual"))
+        self.assertIn("manual", n["waits"])
+        self.assertTrue(n["relay"])
+        n = transition(with_pending(Q), "nq-clear", {}, 9)
+        self.assertEqual((n["state"], n["main"]), ("done", False))   # 待受でなくなる。作業中にもしない
+        # 一覧が空でも時刻は書く（空のまま走っている判定の結果を捨てるため）。記録の無いセッションには作らない
+        empty = transition(n, "nq-clear", {}, 12)
+        self.assertEqual(empty["pending_cut_at"], 12)
+        self.assertIsNone(transition(None, "nq-clear", {}, 9))
+
+    def test_nq_tail_clears_before_turn(self):
+        rec = transition(with_pending(Q), "manual-waiting", {}, 4)
+        n = transition(rec, "UserPromptSubmit", {"prompt": "別の件 nq", "_nq": True}, 10)
+        self.assertNotIn("pending", n)   # stale にせず下ろす
+        self.assertEqual((n["pending_cut_at"], n["human_at"], n["state"], n["main"], n["waits"]), (10, 10, "working", True, {}))
+        # 貼り付けの中に機械の印があって human が偽でも、呼ぶ側が nq と見分けたなら下ろす（件数の表示と食い違わない）
+        n = transition(with_pending(Q), "UserPromptSubmit",
+                       {"prompt": '見て\n<pasted_content id="a"><cross-session-message></pasted_content id="a">\nこれ nq', "_nq": True}, 10)
+        self.assertNotIn("pending", n)
+        self.assertEqual(n["pending_cut_at"], 10)
+
+    def test_result_before_cut_dropped(self):
+        base = transition(transition(None, "UserPromptSubmit", {}, 1), "Stop", {}, 2)
+        cut = transition(base, "nq-clear", {}, 5)
+        self.assertIsNone(transition(cut, "pending-set", {"items": Q, "turn_at": 4}, 6))   # 前の一覧が空の判定でも捨てる
+        self.assertIsNone(transition(cut, "pending-set", {"items": Q, "turn_at": 5}, 6))
+        self.assertEqual(transition(cut, "pending-set", {"items": Q, "turn_at": 7}, 8)["pending"]["items"], Q)
+        manual = transition(base, "pending-clear", {"cut": True}, 5)   # 手の --clear も同じ（一覧が空でも時刻を書く）
+        self.assertEqual(manual["pending_cut_at"], 5)
+        self.assertIsNone(transition(manual, "pending-set", {"items": Q, "turn_at": 4}, 6))
+        # 数でない時刻は比べない（捨てない）
+        for bad in ("5", True, None):
+            r = dict(cut, pending_cut_at=bad)
+            self.assertEqual(transition(r, "pending-set", {"items": Q, "turn_at": 4}, 6)["pending"]["items"], Q, bad)
+            self.assertNotIn("pending_cut_at", normalize(r), bad)
+        self.assertEqual(transition(cut, "pending-set", {"items": Q, "turn_at": "4"}, 6)["pending"]["items"], Q)
+
+    def test_session_start_keeps_cut(self):
+        cut = transition(with_pending(Q), "nq-clear", {}, 5)
+        for src in ("startup", "resume", "clear", "fork", None):
+            n = transition(dict(cut, main=True), "SessionStart", {"source": src}, 9)
+            self.assertEqual(n["pending_cut_at"], 5, src)
+            self.assertIsNone(transition(n, "pending-set", {"items": Q, "turn_at": 4}, 10), src)
+
     def test_list_shows_count(self):
         rec = dict(with_pending(Q + ["もう 1 つ"]), role="dev-a")
         rows = list_rows([rec], 100)
@@ -607,6 +658,15 @@ class Cli(unittest.TestCase):
                            env=dict(self.env, **env), timeout=20)
         self.assertEqual((r.returncode, r.stdout), (0, ""), r.stderr)
 
+    def hook_out(self, event, payload=None, **env):
+        """hook を呼び、stdout の JSON（無ければ None）を返す。"""
+        text = json.dumps(dict({"session_id": self.SID, "transcript_path": str(self.transcript)}, **(payload or {})))
+        r = subprocess.run([sys.executable, str(STATE_BIN), "hook", event], input=text, capture_output=True, text=True,
+                           env=dict(self.env, **env), timeout=20)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(r.stdout.isascii())
+        return json.loads(r.stdout) if r.stdout else None
+
     def cli(self, *args, **env):
         return subprocess.run([sys.executable, str(STATE_BIN), *args], capture_output=True, text=True,
                               env=dict(self.env, **env), timeout=30)
@@ -891,6 +951,243 @@ class Cli(unittest.TestCase):
         self.assertEqual(self.cli("judge", self.SID).returncode, 0)
         self.assertEqual(self.inputs(), [])
         self.assertIsNone(self.state())
+
+    # ---- nq ----------------------------------------------------------------------------------
+
+    def assert_block(self, out, reason):
+        self.assertEqual(out, {"decision": "block", "reason": reason,
+                               "hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "suppressOriginalPrompt": True}})
+
+    def with_two(self, manual=False):
+        """判断待ち 2 件の記録を作る（manual なら担当が手で付けた「問いを残した」も）。"""
+        self.answers([Q + ["もう 1 つ"]])
+        self.turn("色を決めたい", "トンマナ A・B・C のどれにしますか。もう 1 つ")
+        if manual:
+            self.assertEqual(self.cli("waiting").returncode, 0)
+        st = self.state()
+        self.assertEqual((st["state"], len(st["pending"]["items"])), ("waiting", 2))
+        return st
+
+    def run_in_env(self, fn):
+        old = dict(os.environ)
+        os.environ.clear()
+        os.environ.update(self.env)
+        try:
+            return fn()
+        finally:
+            os.environ.clear()
+            os.environ.update(old)
+
+    def test_nq_only_clears_without_turn(self):
+        before = self.with_two()
+        n = len(self.kcalls())
+        self.assert_block(self.hook_out("UserPromptSubmit", {"prompt": "nq"}), "判断待ちを下ろした（2 件）")
+        st = self.state()
+        self.assertNotIn("pending", st)
+        self.assertEqual((st["state"], st["main"], st.get("human_at")), ("done", False, before.get("human_at")))
+        self.assertIn(["@", "--to", "unix:/fake/kitty-1", "set-colors", "--match", "id:4", "background=#222b25"],
+                      self.kcalls()[n:])   # 待受の色が下りる
+        self.assertEqual(self.inputs()[1:], [])   # 判定は起動しない（Stop が来ない）
+
+    def test_nq_only_writes_no_message_record(self):
+        cs = load_cli()
+        payload = {"session_id": self.SID, "prompt": "nq"}
+        self.assertEqual(cs.note_records("UserPromptSubmit", payload, self.env, "done"), 0)
+        self.assertEqual(cs.nq_kind_of("UserPromptSubmit", payload, self.env), "only")
+        self.assertIsNone(cs.nq_kind_of("UserPromptSubmit", payload, dict(self.env, CLAUDE_KITTY_STATE="off")))
+        self.assertIsNone(cs.nq_kind_of("Stop", payload, self.env))
+
+    def test_nq_only_keeps_manual_and_relay(self):
+        self.with_two(manual=True)
+        cs = load_cli()
+        self.assertEqual(cs.apply("relay", {"session_id": self.SID}, self.env), "waiting")
+        self.assert_block(self.hook_out("UserPromptSubmit", {"prompt": " NQ "}), "判断待ちを下ろした（2 件）")
+        st = self.state()
+        self.assertNotIn("pending", st)
+        self.assertEqual((st["state"], st["reason"], st["main"]), ("waiting", "manual", False))
+        self.assertIn("manual", st["waits"])
+        self.assertTrue(st["relay"])
+
+    def test_nq_only_zero_and_edges(self):
+        self.hook("UserPromptSubmit", {"prompt": "x"})
+        self.hook("Stop")
+        self.wait_judge()
+        self.assert_block(self.hook_out("UserPromptSubmit", {"prompt": "nq"}), "判断待ちは無い（0 件）")
+        self.assertIsInstance(self.state()["pending_cut_at"], float)
+        self.assert_block(self.hook_out("UserPromptSubmit", {"prompt": "nq"}, KITTY_WINDOW_ID=""), "判断待ちは無い（0 件）")
+        self.assert_block(self.hook_out("UserPromptSubmit", {"prompt": "nq", "session_id": "nobody"}), "判断待ちは無い（0 件）")
+        self.assertFalse((self.sdir / "nobody.json").exists())   # 記録の無いセッションに記録を作らない
+        self.assertIsNone(self.hook_out("UserPromptSubmit", {"prompt": "nq"}, CLAUDE_KITTY_STATE="off"))
+        self.assertIsNone(self.hook_out("UserPromptSubmit", {"prompt": "nq", "agent_id": "a1"}))
+        self.assertIsNone(self.hook_out("UserPromptSubmit", {"prompt": "nq wdt"}))
+
+    def test_nq_disabled_keeps_no_cut(self):
+        self.set_conf(enabled=False)
+        self.hook("UserPromptSubmit", {"prompt": "x"})
+        self.hook("Stop")
+        self.assert_block(self.hook_out("UserPromptSubmit", {"prompt": "nq"}), "判断待ちは無い（0 件）")
+        self.assertEqual(self.hook_out("UserPromptSubmit", {"prompt": "y nq"})["systemMessage"], "判断待ちは無い（0 件）")
+        self.assertEqual(self.cli("pending", "--clear", self.SID).returncode, 0)
+        self.assertNotIn("pending_cut_at", self.state())
+
+    def test_nq_tail_clears_then_sends(self):
+        self.with_two(manual=True)
+        out = self.hook_out("UserPromptSubmit", {"prompt": "別の件です nq"})
+        self.assertEqual(out["systemMessage"], "判断待ちを下ろした（2 件）")
+        ctx = out["hookSpecificOutput"]["additionalContext"]
+        self.assertEqual(out["hookSpecificOutput"]["hookEventName"], "UserPromptSubmit")
+        for part in ("[claude-state]", "nq", "判断待ち", "聞き直さなくて", "明らかに文の一部なら"):
+            self.assertIn(part, ctx)
+        st = self.state()
+        self.assertNotIn("pending", st)
+        self.assertEqual((st["state"], st["main"], st["waits"]), ("working", True, {}))   # ふつうの入力の処理
+        # そのターンの判定は、空の一覧から始まり、新しく尋ねた問いは立つ
+        self.answers([["新しい問い"]])
+        with open(self.transcript, "a") as f:
+            f.write(user("別の件です nq") + "\n" + assistant("新しい問いです。どうしますか", mid="m-nq") + "\n")
+        self.hook("Stop", {"last_assistant_message": "新しい問いです。どうしますか"})
+        self.wait_judge()
+        self.assertIn("## 前回までの判断待ち\n（なし）", self.inputs()[-1]["msg"])
+        st = self.state()
+        self.assertEqual((st["state"], st["pending"]["items"]), ("waiting", ["新しい問い"]))
+
+    def test_nq_tail_zero_still_explains(self):
+        self.hook("UserPromptSubmit", {"prompt": "x"})
+        self.hook("Stop")
+        self.wait_judge()
+        out = self.hook_out("UserPromptSubmit", {"prompt": "見てくださいnq"})
+        self.assertEqual(out["systemMessage"], "判断待ちは無い（0 件）")
+        self.assertIn("明らかに文の一部なら", out["hookSpecificOutput"]["additionalContext"])
+        self.assertEqual(self.state()["state"], "working")
+        self.assertIsNone(self.hook_out("UserPromptSubmit", {"prompt": "見てください"}))   # nq でなければ今までどおり
+
+    def judge_with(self, during, first=None):
+        """判定の途中に during() を呼ぶ。first があれば、その一覧を前のターンで立ててから。"""
+        if first:
+            self.answers([first])
+            self.turn("色を決めたい", "トンマナ A・B・C のどれにしますか")
+        else:
+            self.hook("UserPromptSubmit", {"prompt": "x"})
+        cs = load_cli()
+        cs.start_judge({"session_id": self.SID, "transcript_path": str(self.transcript)}, self.env, "done",
+                       spawn=lambda a: None)
+        got = []
+
+        def run(argv, **kw):
+            got.append(during())
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"pending": ["判定中に出た問い"]}), "")
+        self.run_in_env(lambda: cs.cmd_judge(dict(self.env), self.SID, run=run))
+        self.assertEqual(len(got), 1)
+        return got[0]
+
+    def test_nq_during_judge_drops_result(self):
+        cases = (("only", lambda: self.hook_out("UserPromptSubmit", {"prompt": "nq"})),
+                 ("tail", lambda: self.hook_out("UserPromptSubmit", {"prompt": "y nq"})),
+                 ("clear", lambda: self.cli("pending", "--clear", self.SID).returncode))
+        fresh = False
+        for first in (None, Q):
+            for name, during in cases:
+                with self.subTest(first=first, kind=name):
+                    if fresh:   # 1 つずつ新しい置き場で（最後の分は tearDown が片付ける）
+                        self.tearDown()
+                        self.setUp()
+                    fresh = True
+                    out = self.judge_with(during, first)
+                    self.assertNotIn("pending", self.state())   # 判定の結果で立てない
+                    if name == "only" and not first:
+                        self.assert_block(out, "判断待ちは無い（0 件。判定中のターンの分も立てない）")
+                    elif name == "only":
+                        self.assert_block(out, "判断待ちを下ろした（1 件）")
+                    elif name == "clear":
+                        self.assertEqual(out, 0)
+                    else:
+                        self.assertEqual(out["systemMessage"], "判断待ちを下ろした（1 件）" if first
+                                         else "判断待ちは無い（0 件。判定中のターンの分も立てない）")
+
+    def test_queue_before_nq_skipped(self):
+        cs = load_cli()
+        self.hook("UserPromptSubmit", {"prompt": "x"})
+        cs.start_judge({"session_id": self.SID, "transcript_path": str(self.transcript)}, self.env, "done",
+                       spawn=lambda a: None)
+        self.assert_block(self.hook_out("UserPromptSubmit", {"prompt": "nq"}), "判断待ちは無い（0 件。判定中のターンの分も立てない）")
+        # 時刻が数でない entry は飛ばさない（比べで例外を出さず、待ち行列を止めない）
+        for bad in ("x", None, True):
+            P.enqueue(self.sdir, self.SID, {"transcript_path": str(self.transcript), "end": 0, "at": bad})
+        self.answers([[], [], []])
+        self.assertEqual(self.cli("judge", self.SID).returncode, 0)
+        self.assertEqual(len(self.inputs()), 3)   # nq より前の 1 件は判定器を呼ばない
+        self.assertEqual(P.queued(self.sdir, self.SID), [])
+
+    def test_cut_survives_resume(self):
+        cs = load_cli()
+        self.hook("UserPromptSubmit", {"prompt": "x"})
+        cs.start_judge({"session_id": self.SID, "transcript_path": str(self.transcript)}, self.env, "done",
+                       spawn=lambda a: None)
+        self.hook_out("UserPromptSubmit", {"prompt": "nq"})
+        self.hook("SessionStart", {"source": "resume"})
+        self.assertIn("pending_cut_at", self.state())
+        self.answers([Q])
+        self.assertEqual(self.cli("judge", self.SID).returncode, 0)
+        self.assertEqual(self.inputs(), [])
+        self.assertNotIn("pending", self.state())
+
+    def call_hook_inproc(self, cs, prompt):
+        import io
+        old_in, old_out = sys.stdin, sys.stdout
+        sys.stdin = io.StringIO(json.dumps({"session_id": self.SID, "prompt": prompt}))
+        sys.stdout = buf = io.StringIO()
+        try:
+            self.assertEqual(self.run_in_env(lambda: cs.cmd_hook("UserPromptSubmit", dict(self.env))), 0)
+        finally:
+            sys.stdin, sys.stdout = old_in, old_out
+        return json.loads(buf.getvalue()) if buf.getvalue() else None
+
+    def test_nq_only_blocks_on_busy_and_errors(self):
+        import contextlib
+        self.with_two()
+        cs = load_cli()
+
+        @contextlib.contextmanager
+        def no_lock(*a, **k):
+            yield False
+        cs.session_lock = no_lock
+        self.assert_block(self.call_hook_inproc(cs, "nq"),
+                          "判断待ちを下ろせなかった（busy）。claude-state pending --clear で下ろせる")
+        self.assertEqual(len(self.state()["pending"]["items"]), 2)   # 下ろしていない
+        out = self.call_hook_inproc(cs, "y nq")
+        self.assertTrue(out["systemMessage"].startswith("判断待ちを下ろせなかった（busy）"))
+        self.assertIn("下ろすのには失敗し", out["hookSpecificOutput"]["additionalContext"])
+        cs = load_cli()
+        cs.nq_clear = lambda *a, **k: 1 / 0
+        self.assert_block(self.call_hook_inproc(cs, "nq"),
+                          "判断待ちを下ろせなかった（error）。claude-state pending --clear で下ろせる")
+        cs = load_cli()
+        cs.nq_output = lambda *a, **k: 1 / 0
+        self.assert_block(self.call_hook_inproc(cs, "nq"),
+                          "判断待ちを下ろせなかった（error）。claude-state pending --clear で下ろせる")
+        self.assertIsNone(self.call_hook_inproc(cs, "y nq"))   # 文を送るほうは、何も出さずに送る
+        cs = load_cli()
+        cs.nq_kind_of = lambda *a, **k: 1 / 0   # 見分けるところで落ちても、nq だけなら止める
+        self.assert_block(self.call_hook_inproc(cs, " nq "),
+                          "判断待ちを下ろせなかった（error）。claude-state pending --clear で下ろせる")
+        self.assertIsNone(self.call_hook_inproc(cs, "x"))
+        self.assertIn("ZeroDivisionError", self.errors())
+
+    def test_nq_and_other_prompt_in_parallel(self):
+        self.with_two()
+        procs = []
+        for prompt in ("nq", "x", "nq", "x"):
+            text = json.dumps({"session_id": self.SID, "transcript_path": str(self.transcript), "prompt": prompt})
+            pr = subprocess.Popen([sys.executable, str(STATE_BIN), "hook", "UserPromptSubmit"], stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=self.env)
+            procs.append((pr, text))
+        for pr, text in procs:
+            pr.communicate(text, timeout=30)
+            self.assertEqual(pr.returncode, 0)
+        st = self.state()   # 壊れずに読める
+        self.assertEqual(st["session_id"], self.SID)
+        self.assertNotIn("pending", st)
+        self.assertEqual(self.errors(), "")
 
 
 if __name__ == "__main__":
