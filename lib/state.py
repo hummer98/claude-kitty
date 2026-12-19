@@ -763,6 +763,21 @@ def session_title_output(enabled, event, payload, role, result):
                       ensure_ascii=False) + "\n"
 
 
+ROSTER_SAVE_SOURCES = TITLE_SOURCES  # 起動・resume・fork（clear・compact はタブが変わらないので呼ばない）
+
+
+def roster_save_wanted(event, payload, role, result):
+    """SessionStart の hook が、名簿の自動の保存（claude-roster save --auto）を 1 回呼ぶか（副作用なし）。
+
+    役割のあるペインで、状態を記録した回（kitty の中・入れ子でない・ロックが取れた）の、本体のセッションの起動・
+    resume・fork だけ。名簿の leads（役割 → そのタブの統括）に、5 分ごとのタイマーを待たずに載せるため。"""
+    if event != "SessionStart" or result not in STATES or not isinstance(payload, dict):
+        return False
+    if payload.get("source") not in ROSTER_SAVE_SOURCES or payload.get("agent_id"):
+        return False
+    return isinstance(role, str) and bool(role)
+
+
 def is_claude_argv(argv):
     if not argv:
         return False

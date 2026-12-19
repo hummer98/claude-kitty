@@ -521,6 +521,139 @@ class Events(Base):
         self.assertIsNone(W.get_record(self.env, "k1"))
 
 
+class TabLeads(Base):
+    """回し先を、名簿の leads（役割 → その役割のいたタブの統括）から引く（lib/roster.py・waits.lead_for）。"""
+
+    def setUp(self):
+        super().setUp()
+        self.config(relay={"receivers": ["left", "dev-a", "dev-c", "lead-b"]})
+        self.alive_roles = {"main", "lead-b"}
+        self.roster({"dev-c": "lead-b", "lead-b": "lead-b", "dev-a": "main", "main": "main"})
+
+    def roster(self, leads, left="main", name="roster.json"):
+        d = self.d / "home" / ".local" / "share" / "claude-kitty"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / name).write_text(json.dumps({"version": 1, "left": left, "tabs": [], "sessions": {}, "leads": leads}))
+        return d
+
+    def test_absent_owner_goes_to_tab_lead(self):
+        self.add(when_cmd="true", role="dev-c")
+        self.check(time.time())
+        self.assertEqual(self.inbox("main"), [])
+        items = self.inbox("lead-b")
+        self.assertEqual(len(items), 1)
+        self.assertTrue(items[0]["body"].startswith("宛先 dev-c 宛て。不在（動いているセッションが無い）なので統括 lead-b へ回した"),
+                        items[0]["body"][:80])
+
+    def test_not_receiver_owner_goes_to_tab_lead(self):
+        self.roster({"dev-x": "lead-b"})
+        self.alive_roles.add("dev-x")
+        self.add(when_cmd="true", role="dev-x")
+        self.check(time.time())
+        items = self.inbox("lead-b")
+        self.assertEqual(len(items), 1)
+        self.assertIn("受け取れない（relay.receivers に dev-x が無い）ので統括 lead-b へ回した", items[0]["body"])
+        self.assertEqual(self.inbox("main"), [])
+
+    def test_expired_goes_to_owner_tab_lead(self):
+        self.alive_roles.add("dev-c")
+        now = time.time()
+        self.add(when_cmd="false", expires="1h", role="dev-c")
+        self.check(now)
+        self.check(now + 7200)
+        items = self.inbox("lead-b")
+        self.assertEqual(len(items), 1)
+        self.assertTrue(items[0]["body"].startswith("待ち k1 の期限切れ: 役割 dev-c の条件"), items[0]["body"][:60])
+        self.assertEqual(self.inbox("main"), [])
+        self.assertEqual(self.inbox("dev-c"), [])
+
+    def test_alive_owner_still_gets_own_notice(self):
+        self.alive_roles.add("dev-c")
+        self.add(when_cmd="true", role="dev-c")
+        self.check(time.time())
+        self.assertEqual(len(self.inbox("dev-c")), 1)
+        self.assertEqual(self.inbox("lead-b") + self.inbox("main"), [])
+
+    def test_tab_lead_not_receiver_falls_back_to_master(self):
+        self.config(relay={"receivers": ["left", "dev-a", "dev-c"]})
+        self.add(when_cmd="true", role="dev-c")
+        self.check(time.time())
+        items = self.inbox("main")
+        self.assertEqual(len(items), 1)
+        body = items[0]["body"]
+        self.assertTrue(body.startswith("宛先 dev-c 宛て。不在（動いているセッションが無い）なので統括へ回した"), body[:80])
+        self.assertIn("名簿の統括 lead-b は relay.receivers に無いので waits.master_role の main へ回した", body)
+
+    def test_tab_lead_absent_falls_back_to_master(self):
+        self.alive_roles = {"main"}
+        self.add(when_cmd="true", role="dev-c")
+        self.check(time.time())
+        self.assertEqual(self.inbox("lead-b"), [])
+        items = self.inbox("main")
+        self.assertEqual(len(items), 1)
+        self.assertIn("名簿の統括 lead-b は不在（動いているセッションが無い）なので waits.master_role の main へ回した",
+                      items[0]["body"])
+
+    def test_tab_lead_state_only_falls_back_to_master(self):
+        self.alive = lambda env, role: "state" if role == "lead-b" else role in {"main"}
+        self.add(when_cmd="true", role="dev-c")
+        self.check(time.time())
+        self.assertEqual(len(self.inbox("main")), 1)
+        self.assertIn("名簿の統括 lead-b はセッションは動いているが relay の起こすための記録が無いので",
+                      self.inbox("main")[0]["body"])
+
+    def test_lead_own_wait_absent_goes_to_master(self):
+        self.alive_roles = {"main"}
+        self.add(when_cmd="true", role="lead-b")
+        self.check(time.time())
+        items = self.inbox("main")
+        self.assertEqual(len(items), 1)
+        self.assertTrue(items[0]["body"].startswith("宛先 lead-b 宛て。不在（動いているセッションが無い）なので統括へ回した"))
+        self.assertNotIn("名簿の統括", items[0]["body"])
+
+    def test_left_tab_role_unchanged(self):
+        self.alive_roles = {"main"}
+        self.add(when_cmd="true", role="dev-a")
+        self.check(time.time())
+        items = self.inbox("main")
+        self.assertEqual(len(items), 1)
+        self.assertTrue(items[0]["body"].startswith("宛先 dev-a 宛て。不在（動いているセッションが無い）なので統括へ回した。"))
+
+    def test_no_roster_unchanged(self):
+        (self.d / "home" / ".local" / "share" / "claude-kitty" / "roster.json").unlink()
+        self.add(when_cmd="true", role="dev-c")
+        self.check(time.time())
+        self.assertEqual(self.inbox("lead-b"), [])
+        self.assertTrue(self.inbox("main")[0]["body"].startswith("宛先 dev-c 宛て。不在（動いているセッションが無い）なので統括へ回した。"))
+
+    def test_roster_without_leads_field_unchanged(self):
+        d = self.d / "home" / ".local" / "share" / "claude-kitty"
+        (d / "roster.json").write_text(json.dumps({"version": 1, "left": "main", "tabs": [], "sessions": {}}))
+        self.add(when_cmd="true", role="dev-c")
+        self.check(time.time())
+        self.assertEqual(self.inbox("lead-b"), [])
+        self.assertEqual(len(self.inbox("main")), 1)
+
+    def test_previous_generation_read_while_rotating(self):
+        d = self.d / "home" / ".local" / "share" / "claude-kitty"
+        (d / "roster.json").rename(d / "roster.json.1")
+        self.add(when_cmd="true", role="dev-c")
+        self.check(time.time())
+        self.assertEqual(len(self.inbox("lead-b")), 1)
+
+    def test_master_role_differs_from_left_unchanged(self):
+        # waits.master_role を view.left と別にしている: left のタブの役（表の統括 = 名簿の left）は master_role へ
+        self.config(waits={"master_role": "boss"}, relay={"receivers": ["boss", "main", "dev-c", "lead-b"]})
+        self.alive_roles = {"boss", "lead-b"}
+        self.roster({"dev-a": "main", "dev-c": "lead-b"})
+        self.add(when_cmd="true", role="dev-a", key="k1")
+        self.add(when_cmd="true", role="dev-c", key="k2")
+        self.check(time.time())
+        self.assertEqual(len(self.inbox("boss")), 1)
+        self.assertEqual(self.inbox("main"), [])
+        self.assertEqual(len(self.inbox("lead-b")), 1)
+
+
 class GhPr(Base):
     def setUp(self):
         super().setUp()

@@ -15,7 +15,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "lib"))
 from config import load_state_config  # noqa: E402
-from state import session_title_output  # noqa: E402
+from state import roster_save_wanted, session_title_output  # noqa: E402
 
 STATE_BIN = ROOT / "bin" / "claude-state"
 SID = "sess-1"
@@ -238,6 +238,113 @@ class Hook(unittest.TestCase):
         k.write_text("#!/bin/sh\nexit 1\n")
         self.assertEqual(self.hook("SessionStart", {"source": "startup"}).stdout, "")
         self.assertIsNone(self.state().get("role"))
+
+
+def load_claude_state():
+    import importlib.machinery
+    import importlib.util
+    loader = importlib.machinery.SourceFileLoader("claude_state_cli_roster", str(STATE_BIN))
+    spec = importlib.util.spec_from_loader("claude_state_cli_roster", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+class RosterSaveOnStart(unittest.TestCase):
+    """SessionStart の hook が、名簿の自動の保存（claude-roster save --auto）を背景で 1 回呼ぶ。"""
+
+    def test_wanted(self):
+        ok = {"session_id": SID, "source": "startup"}
+        self.assertTrue(roster_save_wanted("SessionStart", ok, "dev-a", "idle"))
+        for src in ("resume", "fork"):
+            self.assertTrue(roster_save_wanted("SessionStart", dict(ok, source=src), "dev-a", "working"))
+        for src in ("clear", "compact", None):
+            self.assertFalse(roster_save_wanted("SessionStart", dict(ok, source=src), "dev-a", "idle"), src)
+        self.assertFalse(roster_save_wanted("SessionStart", dict(ok, agent_id="a1"), "dev-a", "idle"))  # サブエージェント
+        for role in (None, ""):
+            self.assertFalse(roster_save_wanted("SessionStart", ok, role, "idle"))                      # 役割の無いペイン
+        for result in ("outside kitty", "nested claude", "busy", "off", None):
+            self.assertFalse(roster_save_wanted("SessionStart", ok, "dev-a", result), result)           # kitty の外など
+        self.assertFalse(roster_save_wanted("UserPromptSubmit", ok, "dev-a", "idle"))
+        self.assertFalse(roster_save_wanted("SessionStart", None, "dev-a", "idle"))
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.d = Path(self.tmp.name)
+        self.sock = self.d / f"kitty-{os.getpid()}"  # 名前の pid が生きている = 生きている kitty の socket に見える
+        self.sock.write_text("")
+        self.calls = []
+
+    def run_start(self, payload=None, result="idle", role="dev-a", **env):
+        cs = load_claude_state()
+        cs.record_role = lambda e, sid: role
+        base = {"XDG_RUNTIME_DIR": str(self.d), "KITTY_WINDOW_ID": "4", "KITTY_LISTEN_ON": f"unix:{self.sock}",
+                "HOME": str(self.d), "CLAUDE_CONFIG_DIR": "/proj/.claude", "CLAUDE_VIEW_LEFT": "x",
+                "CLAUDE_KITTY_CONFIG": "/c.json"}
+        base.update(env)
+        p = {"session_id": SID, "source": "startup"} if payload is None else payload
+        return cs.start_roster_save(p, base, result, popen=lambda argv, **kw: self.calls.append((argv, kw)))
+
+    def test_spawns_auto_save_detached_and_quiet(self):
+        self.assertTrue(self.run_start())
+        [(argv, kw)] = self.calls
+        self.assertTrue(argv[1].endswith("bin/claude-roster"))
+        self.assertEqual(argv[2:], ["save", "--auto"])  # タイマーと同じ命令（--force などは付けない）
+        self.assertTrue(kw["start_new_session"])
+        import subprocess as sp
+        self.assertEqual((kw["stdin"], kw["stdout"], kw["stderr"]), (sp.DEVNULL, sp.DEVNULL, sp.DEVNULL))
+        self.assertNotIn("CLAUDE_CONFIG_DIR", kw["env"])  # プロジェクトごとの置き場ではほかの役割が見えない
+        self.assertNotIn("CLAUDE_VIEW_LEFT", kw["env"])
+        self.assertEqual(kw["env"]["CLAUDE_KITTY_CONFIG"], "/c.json")
+
+    def test_not_spawned(self):
+        cases = [({"payload": {"session_id": SID, "source": "clear"}}, "clear"),
+                 ({"payload": {"session_id": SID, "source": "startup", "agent_id": "a1"}}, "サブエージェント"),
+                 ({"role": None}, "役割の無いペイン"),
+                 ({"result": "outside kitty"}, "kitty の外"),
+                 ({"KITTY_LISTEN_ON": "unix:/fake/kitty-1"}, "生きていない socket（試験の偽物）"),
+                 ({"KITTY_WINDOW_ID": ""}, "ペインが無い")]
+        for kw, why in cases:
+            with self.subTest(why):
+                self.calls.clear()
+                self.assertFalse(self.run_start(**kw))
+                self.assertEqual(self.calls, [])
+
+    def test_hook_saves_roster_with_leads(self):
+        # hook を通しで: 偽の kitten の ls から、背景の claude-roster が名簿（leads つき）を書く。hook の stdout は空
+        ls = [{"id": 1, "wm_class": "kitty-claude", "tabs": [
+            {"id": 1, "title": "main", "windows": [{"id": 1, "user_vars": {"role": "main"}, "foreground_processes": []}],
+             "groups": [{"id": 1, "windows": [1]}], "layout_state": {"class": "Splits", "pairs": {"one": 1}}},
+            {"id": 2, "title": "proj-b", "windows": [
+                {"id": 5, "user_vars": {"role": "lead-b"}, "foreground_processes": []},
+                {"id": 4, "user_vars": {"role": "dev-a"}, "foreground_processes": [], "is_focused": False}],
+             "groups": [{"id": 5, "windows": [5]}, {"id": 4, "windows": [4]}],
+             "layout_state": {"class": "Splits", "pairs": {"one": 5, "two": 4}}}]}]
+        k = self.d / "kitten"
+        k.write_text(f"#!{sys.executable}\nimport sys\nif 'ls' in sys.argv:\n    sys.stdout.write({json.dumps(json.dumps(ls))})\n")
+        k.chmod(0o755)
+        cfg = self.d / "config.json"
+        cfg.write_text(json.dumps({"view": {"left": "main", "leads": ["lead-b"]}}))
+        (self.d / "sessions").mkdir()
+        env = {k2: v for k2, v in os.environ.items() if not k2.startswith(("CLAUDE_", "KITTY_"))}
+        env.update(HOME=str(self.d), CLAUDE_KITTY_KITTEN=str(k), CLAUDE_KITTY_CONFIG=str(cfg),
+                   XDG_CONFIG_HOME=str(self.d), XDG_RUNTIME_DIR=str(self.d), XDG_STATE_HOME=str(self.d / "xstate"),
+                   CLAUDE_ROSTER_DIR=str(self.d / "data"), CLAUDE_SESSIONS_DIR=str(self.d / "sessions"),
+                   CLAUDE_PROJECTS_DIR=str(self.d / "projects"), CLAUDE_STATE_SKIP_NESTED_CHECK="1",
+                   KITTY_WINDOW_ID="4", KITTY_LISTEN_ON=f"unix:{self.sock}")
+        r = subprocess.run([sys.executable, str(STATE_BIN), "hook", "SessionStart"],
+                           input=json.dumps({"session_id": SID, "source": "startup", "cwd": "/w"}),
+                           capture_output=True, text=True, env=env, timeout=20)
+        self.assertEqual((r.returncode, r.stdout), (0, ""), r.stderr)
+        path = self.d / "data" / "roster.json"
+        import time
+        deadline = time.monotonic() + 20
+        while not path.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(path.exists(), "背景の claude-roster save --auto が名簿を書かない")
+        data = json.loads(path.read_text())
+        self.assertEqual(data["leads"], {"main": "main", "lead-b": "lead-b", "dev-a": "lead-b"})
 
 
 if __name__ == "__main__":

@@ -661,9 +661,29 @@ def expired_body(rec):
     ])
 
 
-def deliver(env, conf, owner, body, now=None, alive=None):
+def lead_for(env, master, receivers, role, alive=None):
+    """role の知らせを回す統括と注記（無ければ None）。名簿の leads（役割 → そのタブの統括。lib/roster.py の read_leads）
+    から引き、表に無い・統括が自分自身・名簿の left か master と同じ・relay.receivers に無い・いま動いていない
+    （role_alive が「いない」か "state"。持ち主を見るときと同じ決まり）ときは master（waits.master_role）。許可の待ちの知らせ（lib/permwatch.py）も使う。"""
+    from roster import pick_lead, read_leads
+    leads, left = read_leads(env)
+    lead, note = pick_lead(leads, left, role, master, receivers)
+    if lead == master:
+        return master, note
+    here = (alive or role_alive)(env, lead)
+    if here and here != "state":
+        return lead, None
+    why = ("セッションは動いているが relay の起こすための記録が無いので" if here == "state"
+           else "不在（動いているセッションが無い）なので")
+    return master, f"名簿の統括 {lead} は{why} waits.master_role の {master} へ回した"
+
+
+def deliver(env, conf, owner, body, now=None, alive=None, about=None):
     """知らせを owner（役割。None なら統括）の受信箱へ。持ち主が relay.receivers に無い・動いているセッションが
-    無いときは、統括へ理由を添えて回す。(届いたか, 1 行の結果)。"""
+    無いときは、統括へ理由を添えて回す。(届いたか, 1 行の結果)。
+
+    統括は、about（どの役割の知らせか。無ければ owner）のいたタブの統括（名簿の leads。lead_for）。表に無い・
+    その統括に届かないときは今までどおり waits.master_role。"""
     import relay
     from config import load_relay_config
     alive = alive or role_alive
@@ -672,19 +692,26 @@ def deliver(env, conf, owner, body, now=None, alive=None):
         rconf = load_relay_config(env)
     except ValueError as e:
         return False, f"relay の設定が読めない: {e}"
-    target, note = owner or master, None
+    target, why = owner, None
     if owner and owner != master:
         if owner not in rconf["receivers"]:
-            target, note = master, f"宛先 {owner} 宛て。受け取れない（relay.receivers に {owner} が無い）ので統括へ回した"
+            target, why = None, f"受け取れない（relay.receivers に {owner} が無い）ので"
         else:
             here = alive(env, owner)
             if here == "state":
-                target, note = master, (f"宛先 {owner} 宛て。セッションは動いているが relay の起こすための記録が無い"
-                                        "（relay の hook が無い可能性。tools/install.sh --hooks=relay）ので統括へ回した")
+                target, why = None, ("セッションは動いているが relay の起こすための記録が無い"
+                                     "（relay の hook が無い可能性。tools/install.sh --hooks=relay）ので")
             elif not here:
-                target, note = master, f"宛先 {owner} 宛て。不在（動いているセッションが無い）なので統括へ回した"
-        if note:
-            note += "。起こして渡すか、代わりに扱うかを決める。"
+                target, why = None, "不在（動いているセッションが無い）なので"
+    notes = []
+    if not target or target == master:
+        target, lead_note = lead_for(env, master, rconf["receivers"], about or owner, alive)
+        if why:
+            to = "統括" if target == master else f"統括 {target} "
+            notes.append(f"宛先 {owner} 宛て。{why}{to}へ回した。起こして渡すか、代わりに扱うかを決める。")
+        if lead_note:
+            notes.append(lead_note + "。")
+    note = "\n".join(notes) or None
     # 受け取りが断ると分かっている（設定のこと）なら receive() を呼ばない（relay のログに同じ拒否を積まない）
     if not rconf["enabled"]:
         return False, "relay.enabled が false（受け取りを止めている）"
@@ -694,7 +721,7 @@ def deliver(env, conf, owner, body, now=None, alive=None):
     text = clip_bytes(text, rconf["max_bytes"])
     data = json.dumps({"body": text, "via": VIA}, ensure_ascii=False).encode("utf-8")
     line, rc = relay.receive(env, relay.LOCAL, f"recv {target}", data, now=now, local=True)
-    return rc == 0, (f"{line}（{note}）" if note else line)
+    return rc == 0, (f"{line}（{note.replace(chr(10), ' ')}）" if note else line)
 
 
 # ---- 調べる ---------------------------------------------------------------------------------
@@ -896,7 +923,7 @@ def flush_outbox(env, conf, rec, now, alive=None, log=None):
         if _num(item.get("next_try")) and now < item["next_try"]:
             continue
         try:
-            ok, line = deliver(env, conf, item.get("owner"), item["body"], alive=alive)
+            ok, line = deliver(env, conf, item.get("owner"), item["body"], alive=alive, about=rec.get("role"))
         except Exception as e:  # noqa: BLE001 — 1 件の失敗で残りを止めない
             ok, line = False, f"{type(e).__name__}: {e}"
         line = clean(line, 300)

@@ -875,6 +875,45 @@ def check_waits(ctx, rep):
                  "claude-waits check で届け直す。受け取りの役割は relay.receivers と relay の hook（tools/install.sh --hooks=relay）")
 
 
+ROSTER_STALE_SECONDS = 3600  # 名簿の自動の保存は 5 分ごと。これより古ければ止まっている疑い
+
+
+def check_roster_leads(ctx, rep, now=None):
+    """view.leads（タブごとの統括）を使う端末だけ 1 行: 名簿の leads（役割 → そのタブの統括。待ちと許可の待ちの
+    知らせの回し先）が書かれているか。名簿が無い・欄が無い・古いと、知らせは waits.master_role へ回る。"""
+    import time
+    from config import load_view_config
+    import roster as R
+    try:
+        leads = load_view_config(ctx.env).get("leads") or []
+    except ValueError:
+        return  # 「設定」の行で NG にする
+    if not leads:
+        return  # 統括 1 つの端末には行を出さない
+    name = "名簿の統括の対応"
+    path = R.roster_path(ctx.env)
+    try:
+        data = json.loads(Path(path).read_text()) if path else None
+    except (OSError, ValueError):
+        data = None
+    fix = "claude-roster の自動の保存（claude-roster-save.timer。docs/roster.md）を入れるか、claude-roster save"
+    if not isinstance(data, dict):
+        rep.warn(name, f"view.leads があるが名簿が無い・読めない（{path}）。待ちの知らせは waits.master_role へ回る", fix)
+        return
+    if "leads" not in data:
+        rep.warn(name, "view.leads があるが名簿に leads が無い（書いた claude-roster が古い）。待ちの知らせは waits.master_role へ回る",
+                 "claude-roster save（新しい版で書き直す。自動の保存のサービスも新しい版を指しているか見る）")
+        return
+    n = len(R.clean_leads(data.get("leads")))
+    saved = data.get("saved_at")
+    age = ((time.time() if now is None else now) - saved) if isinstance(saved, (int, float)) else None
+    if age is None or age > ROSTER_STALE_SECONDS:
+        when = "保存の時刻が無い" if age is None else f"{age / 3600:.0f} 時間前の保存"
+        rep.warn(name, f"名簿の leads が古い（{when}、{n} 役割）。タブを移した役割の知らせは前の統括へ回る", fix)
+        return
+    rep.ok(name, f"{n} 役割（{age / 60:.0f} 分前の保存。不在・期限切れ・許可の待ちの知らせはその役割のいたタブの統括へ）")
+
+
 def daemon_path(ctx):
     """常駐 claude-waits run が動く PATH（読めなければ None）。Linux は systemd の user manager の環境、macOS は
     入っている plist の EnvironmentVariables（無ければ launchctl getenv PATH）。"""
@@ -1087,7 +1126,7 @@ def check_records(ctx, rep):
 
 
 CHECKS = [check_kitty, check_kitty_conf, check_runtimes, check_links, check_hooks, check_statusline, check_systemd, check_config, check_desktop,
-          check_relay, check_model_policy, check_waits, check_disk, check_permission_watch, check_bg_shells, check_agent_view, check_records]
+          check_relay, check_model_policy, check_waits, check_roster_leads, check_disk, check_permission_watch, check_bg_shells, check_agent_view, check_records]
 MARK = {"ok": "OK  ", "ng": "NG  ", "warn": "注意", "skip": "--  "}
 
 

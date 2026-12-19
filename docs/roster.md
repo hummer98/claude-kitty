@@ -95,6 +95,12 @@ systemctl --user daemon-reload && systemctl --user enable --now claude-roster-sa
 
 `restore` の間はロックを持つので、途中の半端な名簿を書かない（そのときの自動の保存は 1 回休む）。
 
+あわせて、役割のセッションの起動（`claude-state` の SessionStart の hook。source が `startup`・`resume`・`fork`）でも、
+同じ `claude-roster save --auto` を背景で 1 回呼ぶ（名簿の `leads` に、5 分を待たずに載せるため）。待たず、出力は捨てる。
+書く決まり（ロック・統括のペインが無ければ書かない・中身が同じなら世代を回さない）はタイマーと同じで、何人も同時に
+起こしたときは、ロックを取れなかった分が 1 回休む。kitty の外・役割の無いペイン・サブエージェント・`/clear`・compact では呼ばない。
+プロジェクトごとの `CLAUDE_CONFIG_DIR` と `CLAUDE_VIEW_*` は渡さない（タイマーと同じ名簿を作るため）。
+
 ## restore
 
 - 保護する窓（`view.guard`。全画面のアプリなど）が前面にあるときは何もしない（新しい kitty の窓がその上に出ないように。`--force` で実行）。

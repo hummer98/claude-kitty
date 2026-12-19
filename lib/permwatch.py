@@ -12,7 +12,10 @@ Claude Code の許可の確認（PermissionRequest・Notification の permission
 - 経過の起点: 待ち始め（at）と、そのペインにフォーカスが入った・出た最後の時刻（statewatch の Watch が知らせる）の遅い方。
   人がそのペインに触れたら時計を巻き戻すだけで、鳴らすのをやめはしない（見たのに答えずに離れた待ちを取りこぼさないため）。
   kitty の外の記録（window が無い）は at だけ。
-- 外すもの: 統括の役割の記録の待ち（統括が自分で見ている）。
+- 送り先: 待ちの役割のいたタブの統括（名簿の leads。lib/waits.py の lead_for と同じ決め方）。表に無い・その統括が
+  relay.receivers に無い・いま動いていないときは waits.master_role。届け先ごとに 1 通にまとめる。
+- 外すもの: 統括（waits.master_role）の役割の記録の待ち（統括が自分で見ている）。タブの統括自身の待ちは外さず、
+  waits.master_role へ回す（今までどおり）。
 - 送り方: relay の受け口（relay.receive の local、via "claude-state"）。受信箱に置いて会話に渡すので、統括が
   relay.receivers に入っている必要がある。送れなければ理由ごとに 1 回だけ errors.log に残し、送り直さない。
 - 本文・ログ・印のファイルに、コマンドの本文・ツールの入力・待ちの鍵を出さない（秘密が混じりうる）。
@@ -126,13 +129,15 @@ class PermWatch:
     """check(now) ごとに、minutes 分続いた許可の待ちを統括へ 1 回知らせる。touch は statewatch の Watch から呼ばれる。"""
 
     def __init__(self, env, conf, master, master_error=None, read=None, alive=None, send=None, log=None,
-                 state_file=None):
+                 state_file=None, route=None):
         from kstate import all_states, alive as kalive, state_dir
         self.env, self.conf = env, conf
         self.master, self.master_error = master, master_error
         self.read = read or (lambda: all_states(state_dir(env)))
         self.alive = alive or kalive
         self.send = send or (lambda role, text: relay_send(env, role, text))
+        # route(役割か None) → (届け先, 注記か None)。知らせる待ちがあるときだけ呼ぶ（5 秒ごとの見回りで名簿を読まない）
+        self.route = route or self._route
         self.log = log or (lambda msg: None)
         self.state_file = Path(state_file) if state_file else state_path(env)
         self.fired = self._load()
@@ -174,6 +179,35 @@ class PermWatch:
     def origin(self, w):
         t = self.touched.get((w["socket"], w["window"])) if w["window"] is not None else None
         return max(w["at"], t) if t is not None else w["at"]
+
+    # ---- 届け先 ----
+    def _route(self, role):
+        """その役割のいたタブの統括（名簿の leads）。決められなければ waits.master_role（今までどおり）。"""
+        if role is None or self.master is None:
+            return self.master, None
+        try:
+            from config import load_relay_config
+            from roster import read_leads
+            from waits import lead_for
+            if not read_leads(self.env)[0].get(role):
+                return self.master, None  # 表に無い（名簿が無い端末も）: relay の設定も読まない
+            return lead_for(self.env, self.master, load_relay_config(self.env)["receivers"], role)
+        except Exception as e:  # noqa: BLE001 — 名簿・設定が読めなくても、今までどおり統括へは知らせる
+            self._log_once("route", f"perm: 名簿の統括を引けないので waits.master_role へ回す: {type(e).__name__}: {e}")
+            return self.master, None
+
+    def _routes(self, waits):
+        """{届け先: (注記の集まり, [待ち])}（届け先の並びは、いちばん早い待ちの順）。"""
+        out, memo = {}, {}
+        for w in sorted(waits, key=lambda w: w["at"]):
+            if w["role"] not in memo:
+                memo[w["role"]] = self.route(w["role"])
+            to, note = memo[w["role"]]
+            notes, items = out.setdefault(to, ([], []))
+            if note and note not in notes:
+                notes.append(note)
+            items.append(w)
+        return out
 
     # ---- 見回り ----
     def due(self, mono):
@@ -219,21 +253,28 @@ class PermWatch:
             self._save()  # 送る前に書く（送る途中で落ちても、起動し直して同じ知らせを繰り返さない）
         if not new:
             return 0
-        text = "\n".join(line_of(w, self.conf["minutes"]) for w in sorted(new, key=lambda w: w["at"]))
-        try:
-            ok, how = self.send(self.master, text)
-        except Exception as e:  # noqa: BLE001 — 送り先の失敗で見張りを止めない
-            ok, how = False, f"{type(e).__name__}: {e}"
-        if not ok:
-            self._log_once(f"send:{how}", f"perm: 統括 {self.master} に知らせられない（送り直さない）: {how}")
-            return 0
-        return len(new)
+        sent = 0
+        for to, (notes, items) in self._routes(new).items():
+            text = "\n".join([n + "。" for n in notes] + [line_of(w, self.conf["minutes"]) for w in items])
+            try:
+                ok, how = self.send(to, text)
+            except Exception as e:  # noqa: BLE001 — 送り先の失敗で見張りを止めない
+                ok, how = False, f"{type(e).__name__}: {e}"
+            if not ok:
+                self._log_once(f"send:{to}:{how}", f"perm: 統括 {to} に知らせられない（送り直さない）: {how}")
+                continue
+            sent += len(items)
+        return sent
 
     def preview(self, now):
-        """[(役割の文, ツール, 経過の分, 知らせ済みか, サブエージェントか, 統括か)]（送らない・印を付けない。--once 用）。"""
-        rows = []
+        """[(役割の文, ツール, 経過の分, 知らせ済みか, サブエージェントか, 統括か, 届け先)]（送らない・印を付けない。
+        --once 用）。届け先は waits.master_role 以外の統括（名簿の leads から引いたもの）のときだけ名前、ほかは None。"""
+        rows, memo = [], {}
         for w in sorted(perm_waits(self.read(), self.alive), key=lambda w: w["at"]):
             master = self.master is not None and w["role"] == self.master
+            if w["role"] not in memo:
+                memo[w["role"]] = None if master else self.route(w["role"])[0]
+            to = memo[w["role"]]
             rows.append((who_text(w), w["tool"], max(0.0, now - w["at"]) / 60, w["mark"] in self.fired, w["agent"],
-                         master))
+                         master, to if to != self.master else None))
         return rows

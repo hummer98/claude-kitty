@@ -86,6 +86,18 @@ PR: https://github.com/OWNER/REPO/pull/42
 - 持ち主が「いる」のは、relay の起こすための socket の記録（relay の hook が入っていて claude が生きているセッション）があるときだけです。止まっているだけのセッションも「いる」で、起こすのは receive() の仕組みに任せます。
 - 持ち主の役割が `relay.receivers` に無い、または「いない」ときは、統括（`waits.master_role`、既定は設定ファイルの `view.left`）に「宛先 <役割> 宛て。受け取れない／不在」と添えて届けます。claude-state の記録だけがある（セッションは動いているが relay の記録が無い）ときは、受信箱に置いても渡らないので同じく統括へ回し、「relay の hook が無い可能性」と添えます（doctor の「待ちの台帳: <役割>」にも出る）。起こして渡すか代わりに扱うかは統括が決めます。
 - 期限が切れた待ちは expired にし、統括に 1 度だけ知らせます。
+- 「統括」は、持ち主の役割のいたタブの統括です（名簿の `leads`。[roster.md](roster.md#役割--その統括leads)）。1 つの端末に、プロジェクトごとのタブとその統括（`view.leads`）があるとき、別のプロジェクトの統括へ届かないように。決め方:
+
+  | 名簿の `leads` の持ち主の行 | 届け先 | 添える文 |
+  |---|---|---|
+  | 名簿が無い・行が無い | `waits.master_role` | 今までどおり |
+  | 統括が持ち主自身（統括自身の待ち） | `waits.master_role` | 今までどおり |
+  | 統括が `view.left` か `waits.master_role` と同じ | `waits.master_role` | 今までどおり（統括 1 つの端末はここ） |
+  | 統括が `relay.receivers` に無い | `waits.master_role` | 「名簿の統括 lead-b は relay.receivers に無いので waits.master_role の main へ回した。」 |
+  | 統括がいない（上の「いる」に当たらない） | `waits.master_role` | 「名簿の統括 lead-b は不在（…）なので waits.master_role の main へ回した。」 |
+  | それ以外 | その統括 | 「宛先 dev-c 宛て。不在（…）なので統括 lead-b へ回した。…」 |
+
+  名簿は claude-roster の保存（5 分ごとの自動の保存と、役割の起動時の hook）が書くので、ペインを別のタブへ移してから最長 5 分は前の統括へ回ります。名簿の自動の保存を入れていない端末では、今までどおり `waits.master_role` だけです。
 - 受信箱に置けなかった知らせ（relay の上限・設定の誤りなど）は記録の `outbox` に残し、間を倍々に伸ばして（`poll_seconds` の 2 倍から、上限 1 時間）届け直します。同じ理由の失敗はログに 1 度だけ出し、統括が `relay.receivers` に無い・`relay.enabled` が false と設定で分かるときは receive() を呼ばない（relay のログに拒否を積まない）（`claude-waits list` に「届け残り」、`claude-kitty doctor` に「待ちの台帳: 届け残り」）。
 - 知らせは `relay.max_bytes` に収まるよう切ります。
 - 受け取りの通数の上限（`relay.rate`、既定 600 秒に 30 通）は、同じ端末のセッション同士の `claude-relay send local/…` と別に数えます（受信箱のファイル名の末尾が `-local.claude-waits`。`local.` で始まる名前は相手の端末の名前に使えない）。超えた分は届け残りになり、届け直します。
