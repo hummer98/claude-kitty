@@ -17,7 +17,12 @@
     いまの側の値とみる（ステータス行の入力の JSON にはアカウントの情報が無い）。分からなければ何も書かない。
   - current: そのアカウント（表示の「いまの側」）。switched_at: current が変わったのに気づいた時刻（記録を作ったときは作った時刻）。
   - order: 初めて見た順（設定に名前の無いアカウントの「A」「B」… はこの順。入れ替わらないように残す）。
-  - メールアドレス・氏名は書かない（見分けは accountUuid だけ）。
+  - email_local（無いこともある）: {"<uuid>": "<メールアドレスの @ より前>"}。設定 statusline.account_labels に名前の無い
+    アカウントを、記号でなく名前で出すため（切り替える前のアカウントのアドレスは、記録に残さないと分からない）。
+    残すのは @ より前だけ（最初の @ から後ろ = ドメインは残さない）。氏名・組織は書かない。見分けは accountUuid だけ。
+    設定 statusline.account_email_labels が false なら書かず、次に記録を書くときに消す（write_accounts）。
+    版は上げない: 足した欄は任意で、前の版の claude-kitty は知らない欄を読まずに残す（valid_doc は欄の有無を見ない。
+    update_accounts は前の記録を写して current・order・accounts だけを変える）。
   - 切り替えのあと、まだ応答していない止まったセッションは、前のアカウントの値を送り続ける。守りを 3 つ重ねる:
     (a) 入ってきた窓が、ほかのアカウントの記録にある、まだ戻っていない窓と同じ（戻る時刻の差が SAME_WINDOW_SEC 未満）で、
         % も同じなら採らない（窓だけでは見分けられない: A の 5 時間の窓が尽きて 30 分後に B に移ると、窓が重なる）
@@ -37,6 +42,9 @@
 
 表示（render。kitty/tab_bar.py が描く）:
   - アカウントごとに「ラベル 残り時間 %」（statusline.usage_text と同じ形）。窓は設定 statusline.tabbar_window（既定 7 日）。
+  - ラベルは account_labels の名前、無ければ email_local（statusline.account_email_label_width 桁で切り、切ったら「…」）、
+    それも無い・ほかのラベルと取り違えうる（同じ @ より前が 2 つ・設定の名前や記号と同じ。大文字小文字は区別しない）なら
+    初めて見た順の記号（A・B…）。account_email_labels が false なら email_local を使わない。
   - 並びはラベルの順で固定。いまの側は明るい色（kitty の foreground）でラベルを太字、ほかは「最後に見た値」なので灰（244）。
     設定 statusline.tabbar_current が false なら見分けない（全部を明るい色、太字なし。置き場を分けて同時に何個もの
     アカウントを使う端末では「いまの側」が最後に書いたセッションの側になり、太字があちこちへ移るため）。
@@ -50,6 +58,7 @@
 """
 import json
 import math
+from collections import Counter
 import os
 import unicodedata
 from datetime import datetime
@@ -65,6 +74,9 @@ SAME_PCT = 0.05       # (a) で「% が同じ」とみる差（写しなら同�
 RESET_MARK = "reset"   # 戻る時刻を過ぎた（正確な値は次の応答まで分からないので、0% とは書かない）
 NONE_MARK = "-"        # まだ値を見ていない
 STALE_COLOR = 244      # ほかの側（最後に見た値）の灰。SGR 2（薄く）は描き方しだいで見えないので、色で指す
+EMAIL_KEY = "email_local"  # 記録の欄: {uuid: メールアドレスの @ より前}
+EMAIL_LOCAL_MAX = 64       # 記録に残す @ より前の長さの上限（RFC 5321 の local-part の上限。超えるものは残さない）
+ELLIPSIS = "\u2026"        # 切った名前の末尾
 FG = "fg"              # いまの側: kitty の foreground（タブバーの既定の前景 inactive_tab_foreground は暗い背景に溶けるため）
 
 
@@ -86,15 +98,47 @@ def _valid_uuid(u):
     return isinstance(u, str) and 0 < len(u) <= 64 and all(c in "0123456789abcdefABCDEF-" for c in u)
 
 
-def _uuid_in(path):
-    """path（.claude.json）の oauthAccount.accountUuid（小文字）。分からなければ None（例外は投げない）。"""
+def email_local(v):
+    """メールアドレス v の @ より前（最初の @ まで。前後の空白は除く）。@ が無い・空・長すぎる・制御文字などの
+    表示を崩す文字（str.isprintable でない）を含むなら None。ドメインは返さない。"""
+    if not isinstance(v, str) or "@" not in v:
+        return None
+    local = v.partition("@")[0].strip()
+    return local if _valid_local(local) else None
+
+
+def _valid_local(s):
+    return isinstance(s, str) and 0 < len(s) <= EMAIL_LOCAL_MAX and "@" not in s and s == s.strip() and s.isprintable()
+
+
+def _account_in(path):
+    """path（.claude.json）の (oauthAccount.accountUuid（小文字）, emailAddress の @ より前)。分からなければ None の組
+    （@ より前だけ分からなければ (uuid, None)。例外は投げない）。"""
     try:
         data = json.loads(Path(path).read_text())
     except (OSError, ValueError):
-        return None
+        return None, None
     oa = data.get("oauthAccount") if isinstance(data, dict) else None
     u = oa.get("accountUuid") if isinstance(oa, dict) else None
-    return u.lower() if _valid_uuid(u) else None
+    if not _valid_uuid(u):
+        return None, None
+    return u.lower(), email_local(oa.get("emailAddress"))
+
+
+def _uuid_in(path):
+    """path（.claude.json）の oauthAccount.accountUuid（小文字）。分からなければ None（例外は投げない）。"""
+    return _account_in(path)[0]
+
+
+def current_account(env):
+    """いまログインしているアカウントの (accountUuid（小文字）, メールアドレスの @ より前)。どちらも、分からなければ None。
+    @ より前は accountUuid と同じ .claude.json から読む（ほかのアカウントの名前を付けないため。置き場の選び方は account_uuid）。"""
+    sec = env.get("CLAUDE_SECURESTORAGE_CONFIG_DIR")
+    if sec:
+        got = _account_in(Path(sec) / ".claude.json")
+        if got[0]:
+            return got
+    return _account_in(claude_json_path(env))
 
 
 def account_uuid(env):
@@ -105,12 +149,7 @@ def account_uuid(env):
     CLAUDE_CONFIG_DIR 側の .claude.json の oauthAccount は前のアカウントのまま残る（2026-12-17 に claude 2.1.351 で
     1 往復させて確かめた）ので、そちらを読むと値を別のアカウントの欄に書いてしまう。無ければ今までどおり。
     """
-    sec = env.get("CLAUDE_SECURESTORAGE_CONFIG_DIR")
-    if sec:
-        u = _uuid_in(Path(sec) / ".claude.json")
-        if u:
-            return u
-    return _uuid_in(claude_json_path(env))
+    return current_account(env)[0]
 
 
 def empty_doc(now):
@@ -228,12 +267,25 @@ def drop_others_windows(rec, doc, uuid, now):
     return out or None
 
 
-def update_accounts(old, current, rec, now, responded_at=None):
+def email_locals(doc):
+    """記録の email_local のうち、正しい形のもの {uuid: @ より前}（order の順）。欄が無い・壊れていれば {}。
+    欄が壊れていても記録全体は捨てない（使用量の値は正しいので）。"""
+    got = doc.get(EMAIL_KEY) if isinstance(doc, dict) else None
+    if not isinstance(got, dict):
+        return {}
+    return {u: got[u] for u in doc.get("order", ()) if u in got and _valid_local(got[u])}
+
+
+def update_accounts(old, current, rec, now, responded_at=None, local=None, email_labels=None):
     """前の記録 old に、いまのアカウント current の値 rec（statusline.usage_record の形か None）を合わせた新しい記録。
 
     responded_at はこのセッションが最後に API の応答を受けた時刻（last_response_at。分からなければ None = いちばん弱い値
     として採る）。old が壊れている・古い形なら作り直す（switched_at は作った時刻 = 初めて動かしたとき、それより前に
-    応答したきりのセッションの値は採らない）。"""
+    応答したきりのセッションの値は採らない）。
+
+    local は current のメールアドレスの @ より前（分からなければ None = 前に残したものを使い続ける）。
+    email_labels（設定 statusline.account_email_labels）: True = local を残す、False = 残さず、前に残したものも消す、
+    None（設定が壊れていて分からない）= 前に残したものはそのまま、新しくは残さない。"""
     doc = json.loads(json.dumps(old)) if valid_doc(old) else empty_doc(now)
     if doc["current"] != current:
         if doc["current"] is not None:
@@ -252,6 +304,12 @@ def update_accounts(old, current, rec, now, responded_at=None):
         if merged is not None and (merged != before or not recent):
             entry = dict(merged, written_at=int(now))
     doc["accounts"][current] = entry  # 値がまだ無くても「いまの側」として出す（「-」）
+    names = {} if email_labels is False else email_locals(doc)
+    if email_labels is True and _valid_local(local):
+        names[current] = local
+    doc.pop(EMAIL_KEY, None)
+    if names:  # 1 つも無ければ欄ごと書かない（前の形のまま）
+        doc[EMAIL_KEY] = {u: names[u] for u in doc["order"] if u in names}
     return doc
 
 
@@ -341,11 +399,12 @@ def write_accounts(data, env, now, conf):
         path = accounts_path(env, conf)
         if path is None:
             return None
-        current = account_uuid(env)
+        current, local = current_account(env)
         if current is None:
             return None
         old = _read_old(path)
-        doc = update_accounts(old, current, usage_record(data), now, _responded_at(data))
+        doc = update_accounts(old, current, usage_record(data), now, _responded_at(data), local,
+                              conf.get("account_email_labels", True))
         if doc == old:
             return None
         write_json(path, doc)
@@ -362,7 +421,9 @@ def load_conf(env):
     try:
         return load_statusline_config(env)
     except ValueError:
-        return json.loads(json.dumps(DEFAULT_STATUSLINE))
+        conf = json.loads(json.dumps(DEFAULT_STATUSLINE))
+        conf["account_email_labels"] = None  # 止めたつもりの設定かもしれないので、@ より前は出さない（記号）
+        return conf
 
 
 def load_doc(path):
@@ -390,9 +451,36 @@ def configured_labels(doc, account_labels):
     return out
 
 
-def labels(doc, account_labels):
-    """{uuid: 表示名}。設定に名前が無ければ、初めて見た順に A, B, …"""
+def fit_width(s, width, measure=None):
+    """s が width 桁を超えるなら、width - 1 桁に収まるところで切って「…」を付ける（全角は 2 桁）。"""
+    measure = measure or text_width
+    if measure(s) <= width:
+        return s
+    out = ""
+    for ch in s:
+        if measure(out + ch) > width - measure(ELLIPSIS):
+            break
+        out += ch
+    return out + ELLIPSIS
+
+
+def email_labels(doc, account_labels, width=DEFAULT_STATUSLINE["account_email_label_width"]):
+    """{uuid: 表示名} のうち、設定に名前が無く、記録に @ より前のあるアカウントのもの（width 桁で切る）。
+    取り違えを避けるため、次のものは入れない（そのアカウントは記号に戻る）: 切ったあとの名前がほかのアカウントの
+    @ より前の名前と同じ・設定の名前と同じ・記号（A・B…、#27…）のどれかと同じ（どれも大文字小文字を区別しない）。"""
     named = configured_labels(doc, account_labels)
+    found = email_locals(doc)
+    cand = {u: fit_width(found[u], width) for u in doc["order"] if u in found and u not in named}
+    seen = Counter(v.casefold() for v in cand.values())
+    taken = {v.casefold() for v in named.values()} | {default_label(i).casefold() for i in range(len(doc["order"]))}
+    return {u: v for u, v in cand.items() if seen[v.casefold()] == 1 and v.casefold() not in taken}
+
+
+def labels(doc, account_labels, email=False, width=DEFAULT_STATUSLINE["account_email_label_width"]):
+    """{uuid: 表示名}。設定に名前が無ければ、email が真なら記録の @ より前（email_labels）、それも無ければ初めて見た順に A, B, …"""
+    named = configured_labels(doc, account_labels)
+    if email:
+        named = dict(email_labels(doc, account_labels, width), **named)
     return {u: named.get(u, default_label(i)) for i, u in enumerate(doc["order"])}
 
 
@@ -410,8 +498,10 @@ def items(doc, conf, now):
     """並べる順（ラベル順、同じラベルは初めて見た順）の [{label, current, pct, reset, state}]。
     state: "value"（% がある）/ "reset"（戻る時刻を過ぎた）/ "none"（値が無い）。"""
     window = conf.get("tabbar_window", "seven_day")
-    names = labels(doc, conf.get("account_labels"))
-    # labeled: 名前を付けたアカウントだけ（いまの側でも、名前が無ければ出さない）。記録には全部が残る
+    names = labels(doc, conf.get("account_labels"), conf.get("account_email_labels") is True,
+                   conf.get("account_email_label_width", DEFAULT_STATUSLINE["account_email_label_width"]))
+    # labeled: account_labels に名前を付けたアカウントだけ（いまの側でも、名前が無ければ出さない）。記録には全部が残る。
+    # @ より前の名前は数えない（ほぼ全部のアカウントに付くので、絞りにならない）
     shown = configured_labels(doc, conf.get("account_labels")) if conf.get("tabbar_accounts") == "labeled" else names
     out = []
     for i, u in enumerate(doc["order"]):

@@ -121,6 +121,8 @@
     "usage_warn_percent": 96,
     "usage_accounts_file": true,
     "account_labels": {},
+    "account_email_labels": true,
+    "account_email_label_width": 10,
     "tabbar_window": "seven_day",
     "tabbar_accounts": "all",
     "tabbar_current": true,

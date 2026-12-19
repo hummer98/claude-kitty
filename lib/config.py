@@ -505,7 +505,8 @@ def load_permission_watch_config(env, path=None):
 DEFAULT_STATUSLINE = {"name": False, "context": True, "context_thresholds": [200000, 400000], "context_colors": [186, 173],
                       "weekly_roles": ["left"], "weekly_thresholds": [85, 95], "weekly_colors": [208, 196],
                       "waits": True, "usage_file": True, "usage_warn_percent": 96,
-                      "usage_accounts_file": True, "account_labels": {}, "tabbar_window": "seven_day",
+                      "usage_accounts_file": True, "account_labels": {}, "account_email_labels": True,
+                      "account_email_label_width": 10, "tabbar_window": "seven_day",
                       "tabbar_accounts": "all", "tabbar_current": True,
                       "tabbar_separator": " \u2503 ", "tabbar_separator_color": 250}
 USAGE_WINDOWS = ("seven_day", "five_hour")
@@ -513,6 +514,8 @@ USAGE_WINDOWS = ("seven_day", "five_hour")
 # （置き場を分けて同時に何個ものアカウントを使う端末で、見たいものだけに絞るため）
 TABBAR_ACCOUNTS = ("all", "labeled")
 ACCOUNT_LABEL_MAX = 16  # タブバーの右の余白は狭いので、名前は短く（2 アカウントで 40 桁ほどに収めたい）
+# account_labels の無いアカウントの名前に、メールアドレスの @ より前を使うときの表示の幅（桁。全角は 2）の範囲
+ACCOUNT_EMAIL_LABEL_WIDTH = (2, 32)
 # アカウントの間の区切り。既定は太い縦線（細い │ は読みにくい）を、古い値の灰（244）と別のライトグレーで出す
 TABBAR_SEPARATOR_MAX = 8
 
@@ -533,7 +536,7 @@ def _color_steps(sl, key, lo, hi, path):
 def load_statusline_config(env, path=None):
     """claude-statusline の設定 {"name", "context", "context_thresholds", "context_colors", "weekly_roles",
     "weekly_thresholds", "weekly_colors", "waits", "usage_file", "usage_warn_percent", "usage_accounts_file", "account_labels",
-    "tabbar_window", "tabbar_accounts", "tabbar_current", "tabbar_separator", "tabbar_separator_color"} を返す（weekly_roles の "left" は view.left に置き換える。account_labels の鍵は小文字にそろえる）。
+    "account_email_labels", "account_email_label_width", "tabbar_window", "tabbar_accounts", "tabbar_current", "tabbar_separator", "tabbar_separator_color"} を返す（weekly_roles の "left" は view.left に置き換える。account_labels の鍵は小文字にそろえる）。
 
       {"statusline": {"weekly_roles": ["left", "ops"], "context_thresholds": [150000, 300000]}}
 
@@ -595,6 +598,13 @@ def load_statusline_config(env, path=None):
     lowered = [k.lower() for k in labels]
     if len(set(lowered)) != len(lowered):  # 大文字小文字だけ違う鍵は、どちらの名前か決まらない
         raise ValueError(f"{path} の statusline.account_labels に大文字小文字だけ違う鍵がある: {sorted(labels)!r}")
+    ae = sl.get("account_email_labels", DEFAULT_STATUSLINE["account_email_labels"])
+    if not isinstance(ae, bool):  # null も誤り（止めたつもりが既定の「有効」で動かないように）
+        raise ValueError(f"{path} の statusline.account_email_labels は true / false: {ae!r}")
+    aw = sl.get("account_email_label_width", DEFAULT_STATUSLINE["account_email_label_width"])
+    lo, hi = ACCOUNT_EMAIL_LABEL_WIDTH
+    if not (isinstance(aw, int) and not isinstance(aw, bool) and lo <= aw <= hi):
+        raise ValueError(f"{path} の statusline.account_email_label_width は {lo}〜{hi} の整数（桁。全角は 2）: {aw!r}")
     tw = sl.get("tabbar_window", "seven_day")
     if tw not in USAGE_WINDOWS:
         raise ValueError(f"{path} の statusline.tabbar_window は {' / '.join(USAGE_WINDOWS)}: {tw!r}")
@@ -620,7 +630,8 @@ def load_statusline_config(env, path=None):
     if not (pct_ok(wp) or (isinstance(wp, dict) and set(wp) <= set(USAGE_WINDOWS) and all(map(pct_ok, wp.values())))):
         raise ValueError(f"{path} の statusline.usage_warn_percent は 0〜100 の数か、"
                          f"{{\"seven_day\": 96, \"five_hour\": 90}} の形: {wp!r}")
-    out.update(usage_accounts_file=af, account_labels={k.lower(): v.strip() for k, v in labels.items()}, tabbar_window=tw,
+    out.update(usage_accounts_file=af, account_labels={k.lower(): v.strip() for k, v in labels.items()},
+               account_email_labels=ae, account_email_label_width=aw, tabbar_window=tw,
                tabbar_accounts=ta, tabbar_current=tc, tabbar_separator=ts, tabbar_separator_color=tsc)
     out.update(usage_warn_percent=dict(wp) if isinstance(wp, dict) else wp, usage_file=uf, name=nm, context=c, context_thresholds=ct, context_colors=cc, weekly_thresholds=wt, weekly_colors=wc, waits=wa,
                weekly_roles=list(dict.fromkeys(left if x == "left" else x for x in roles)))

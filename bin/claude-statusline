@@ -59,6 +59,8 @@ def load_conf(env):
         import json
         conf = json.loads(json.dumps(DEFAULT_STATUSLINE))
         conf["weekly_roles"] = [(env.get("CLAUDE_VIEW_LEFT") or "main") if x == "left" else x for x in conf["weekly_roles"]]
+        # 止めたつもりの設定かもしれないので、@ より前を新しく残さない（前に残したものは消さない。lib/tabusage.py）
+        conf["account_email_labels"] = None
         return conf, True
 
 
