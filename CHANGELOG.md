@@ -10,6 +10,8 @@
 
 - `claude-show` の文書の一覧: 見せた HTML を、プロジェクト（kitty のタブの統括）ごとに写しと記録として残し、`claude-show --docs` で一覧（新しい順。題・説明・出した役割・時刻）を開く。見せた HTML の元のファイルが消えると、あとから開き直せなかったため。元を消しても写しから開ける。同じ中身は 1 行で「N 回」、中身が変われば別の行（前の版も開ける）。一覧のリンクを開くと既読として覚える（Chrome の localStorage。Chrome は役割ごとなので既読も役割ごと）。見せずに載せるだけの `--record-only`、説明を 1 行添える `--summary` も足した。テストプレイ中で断られた（exit 2）・失敗した回も載せ、「見せていない」の印を付ける（1 回でも見せれば外れる）。別のタブ（別の統括）の文書は混ざらない。統括のいないタブは `view.left`、`claude-view` の作業用のタブでは記録しない。`claude-show FILE` の見せ方と終了コードは変わらない（記録は見せたあとで、失敗しても `record_error` を足すだけ）。置き場は Chrome が写さずに読める場所で、Chrome の種類で変わる（Flatpak は `~/.var/app/<ID>/claude-docs/` = Chrome のアプリのデータの中なので、Chrome をデータごと消すと写しも消える。ネイティブは `$XDG_DATA_HOME/claude-kitty/docs/`）。写しは時間では消さず、1 プロジェクトで 1 GB を超えたら知らせるだけ（要らないものは置き場のフォルダを消す）。引数の誤りは JSON の `error` と exit 1。環境変数 `CLAUDE_SHOW_DOCS_DIR` は試験用の口（[README の claude-show](README.md#文書の一覧--docs--record-only--summary)）。
 
+- タブバーの使用量: `statusline.account_labels` に名前の無いアカウントを、記号（`A`・`B`…）の代わりにメールアドレスの @ より前で出す（`user@example.com` なら `user`。既定 10 桁で切って `…`、幅は `statusline.account_email_label_width`）。どの記号がどのアカウントか覚えにくかったため。**このため、記録のファイル（`usage-accounts.json`、0600）に、ログインしたアカウントのメールアドレスの @ より前を残すようになる**（新しい欄 `email_local`。@ より後ろ・氏名・組織は残さず、ステータス行・ログにも出さない）。止めるには `"account_email_labels": false`: 名前に使わず、新しく残さず、前に残したものは次に記録を書くときに消す。設定の名前が先。@ より前が分からないアカウント（前からの記録で、まだログインし直していないもの）と、同じ @ より前・設定の名前・記号と同じになるものは記号のまま。記録の版は 4 のまま（前の版の claude-kitty は欄を読まずに残す）（[docs/statusline.md](docs/statusline.md#名前account_labels)）。
+
 ### 変更
 
 - claude-waits の不在・受け取れない・期限切れの知らせと、許可の待ちの知らせ（`permission_watch`）を、その役割のいたタブの統括へ回す。1 つの端末にプロジェクトごとのタブ（`view.leads` のタブごとの統括）があると、端末に 1 つの統括（`waits.master_role`）へ集まり、別のプロジェクトの統括へ届いていたため。対応は新しい台帳を作らず、名簿（`roster.json`）の欄 `leads`（役割 → そのタブの統括）を claude-roster の保存が書く。standby・作業用のタブに移した役割、ペインの無くなった役割・廃止した役割の行は消さずに前の統括を残す。名簿に無い・統括が自分自身か `view.left`・`relay.receivers` に無い・いま動いていないときは今までどおり `waits.master_role` へ回し、理由を 1 行添える。統括 1 つの端末・`view.leads` の無い端末・名簿の無い端末の回し先は変わらない。許可の待ちの知らせは届け先ごとに 1 通、`claude-state watch --once` の一覧に「 → 統括 …」。`claude-kitty doctor` は `view.leads` のある端末だけ「名簿の統括の対応」を 1 行出す（名簿が無い・欄が無い・古いと注意）（[docs/waits.md](docs/waits.md#届け方)、[docs/roster.md](docs/roster.md#役割--その統括leads)）。
@@ -17,6 +19,7 @@
 
 ### 上げるときに手で行うこと
 
+- タブバーの使用量を使っているなら、kitty を起動し直す（lib を kitty のプロセスに読み込んだまま使うため。設定の読み直しでは新しい名前が出ない）。メールアドレスの @ より前を記録に残したくなければ、上げる前に `statusline.account_email_labels` を `false` にする（前の版はこの項目を知らないので、上げる前に書くと前の版のステータス行が「設定の誤り」を出す。上げた直後に書けば、残るのは書くまでの間だけで、次に記録を書くときに消える）。
 - 許可の待ちの知らせを使っているなら、watch を起動し直す（`systemctl --user restart claude-state-watch.service`。macOS は launchd の `claude-kitty.state-watch`）。claude-waits の常駐（`claude-waits.service`）も起動し直す。名簿の自動の保存（タイマー）は次の回から新しい版で動く。
 
 ## [0.9.19] - 2026-12-18

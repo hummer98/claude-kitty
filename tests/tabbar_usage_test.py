@@ -143,12 +143,23 @@ class Record(Env):
         self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
 
     def test_no_personal_info_in_file(self):
+        # 止める設定: @ より前も入らない
         self.login(UA)
-        self.write(limits(10, NOW + LEFT))
-        self.write(limits(11, NOW + LEFT, transcript=self.transcript("t", UA)), now=NOW + 100)
+        off = conf(account_email_labels=False)
+        self.write(limits(10, NOW + LEFT), c=off)
+        self.write(limits(11, NOW + LEFT, transcript=self.transcript("t", UA)), now=NOW + 100, c=off)
         text = self.path.read_text()
-        for s in ("someone@example.invalid", "Someone", "Example Org", "email", "displayName", ORG, "0c0c", "s-1"):
+        for s in ("someone", "example.invalid", "Someone", "Example Org", "email", "displayName", ORG, "0c0c", "s-1"):
             self.assertNotIn(s, text)
+        # 有効（既定）: @ より前だけが入り、@ より後ろ・氏名・組織・アドレスの欄の名前は入らない
+        self.path.unlink()
+        self.write(limits(10, NOW + LEFT))
+        self.write(limits(11, NOW + LEFT, transcript=self.transcript("t", UA)), now=NOW + 200)
+        text = self.path.read_text()
+        self.assertEqual(self.read()["email_local"], {UA: "someone"})
+        for s in ("@", "example.invalid", "invalid", "Someone", "Example Org", "emailAddress", "displayName", ORG, "0c0c", "s-1"):
+            self.assertNotIn(s, text)
+        self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
 
     def test_unknown_account_writes_nothing(self):
         cases = {
@@ -600,6 +611,211 @@ class Record(Env):
         self.assertEqual(set(d["accounts"]), {UA, UB})
 
 
+class EmailLabels(Env):
+    """名前の無いアカウントに、メールアドレスの @ より前を名前として出す（記録の email_local）。アドレスは作りもの。"""
+
+    def login_as(self, uuid, email):
+        self.login(uuid, extra={"emailAddress": email} if email is not None else None)
+        if email is None:
+            f = self.home / ".claude.json"
+            d = json.loads(f.read_text())
+            d["oauthAccount"].pop("emailAddress")
+            f.write_text(json.dumps(d))
+
+    def shown(self, c=None, avail=80):
+        return TU.plain(TU.render(TU.load_doc(self.path), c or conf(), NOW, avail))
+
+    def test_local_part_only(self):
+        cases = {"user@example.com": "user", " user@example.com": "user", "first.last+tag@example.com": "first.last+tag",
+                 "a@b@example.com": "a", "@example.com": None, "user": None, "": None, None: None, 12: None,
+                 "us\ter@example.com": None, "us\u200ber@example.com": None, "x" * 65 + "@example.com": None,
+                 "x" * 64 + "@example.com": "x" * 64, "山田@example.com": "山田", "  @example.com": None}
+        for v, want in cases.items():
+            with self.subTest(v=v):
+                self.assertEqual(TU.email_local(v), want)
+
+    def test_name_shown_instead_of_letter(self):
+        self.login_as(UA, "alice@example.com")
+        self.write(limits(10, NOW + LEFT))
+        self.login_as(UB, "bob@example.com")
+        self.write(limits(20, NOW + LEFT), now=NOW + 100)
+        # 切り替える前のアカウント（A）も名前で出る
+        self.assertEqual(self.read()["email_local"], {UA: "alice", UB: "bob"})
+        self.assertEqual(self.shown(), "alice 2d4h 10% ┃ bob 2d4h 20%")
+        # 設定の名前が先
+        self.assertEqual(self.shown(conf(account_labels={"0a0a": "main"})), "bob 2d4h 20% ┃ main 2d4h 10%")
+        # labeled は設定の名前だけを数える（@ より前の名前では出さない）
+        self.assertEqual(self.shown(conf(account_labels={"0a0a": "main"}, tabbar_accounts="labeled")), "main 2d4h 10%")
+
+    def test_unknown_local_keeps_letter_and_order(self):
+        # この機能の前からの記録（email_local が無い）: 記号のまま。あとから B だけ分かっても、A は A のまま
+        d = doc(UA, (UA, 10, NOW + LEFT), (UB, 20, NOW + LEFT), (UC2, 30, NOW + LEFT))
+        self.path.parent.mkdir(parents=True)
+        self.path.write_text(json.dumps(d))
+        self.assertEqual(self.shown(), "A 2d4h 10% ┃ B 2d4h 20% ┃ C 2d4h 30%")
+        self.login_as(UB, "bob@example.com")
+        self.write(limits(21, NOW + LEFT), now=NOW + 100)
+        self.assertEqual(self.read()["order"], [UA, UB, UC2])
+        self.assertEqual(self.shown(), "A 2d4h 10% ┃ C 2d4h 30% ┃ bob 2d4h 21%")
+        # アドレスの無い .claude.json・@ の無い値・空の @ より前: 残さない（前に残したものは消さない）
+        for email in (None, "bob", "@example.com"):
+            with self.subTest(email=email):
+                self.login_as(UB, email)
+                self.write(limits(22, NOW + LEFT), now=NOW + 200)
+                self.assertEqual(self.read()["email_local"], {UB: "bob"})
+        self.login_as(UC2, "@example.com")
+        self.write(limits(31, NOW + LEFT), now=NOW + 300)
+        self.assertEqual(self.read()["email_local"], {UB: "bob"})
+
+    def test_duplicates_and_clashes_fall_back_to_letters(self):
+        d = doc(UA, (UA, 10, None), (UB, 20, None), (UC2, 30, None), (UD, 40, None))
+        d["email_local"] = {UA: "user", UB: "User", UC2: "main", UD: "dave"}
+        names = TU.labels(d, {}, email=True)
+        self.assertEqual(names, {UA: "A", UB: "B", UC2: "main", UD: "dave"})  # 同じ @ より前（大文字小文字も）は記号
+        # 設定の名前と同じなら記号（設定の名前が先に取る）
+        self.assertEqual(TU.labels(d, {"0e0e": "Main"}, email=True), {UA: "A", UB: "B", UC2: "C", UD: "Main"})
+        # 記号と同じ文字（"b" と B）も記号
+        d["email_local"] = {UA: "b"}
+        self.assertEqual(TU.labels(d, {}, email=True), {UA: "A", UB: "B", UC2: "C", UD: "D"})
+        # 切ったあとに同じになる 2 つも記号
+        d["email_local"] = {UA: "verylongname1", UB: "verylongname2", UC2: "short"}
+        self.assertEqual(TU.labels(d, {}, email=True), {UA: "A", UB: "B", UC2: "short", UD: "D"})
+        self.assertEqual(TU.labels(d, {}, email=True, width=13)[UA], "verylongname1")
+        # 切ると「…」しか残らないものは記号（全角は 2 桁なので、幅 2 では 1 文字も入らない）
+        d["email_local"] = {UA: "山田", UB: "abc"}
+        self.assertEqual(TU.labels(d, {}, email=True, width=2), {UA: "A", UB: "a…", UC2: "C", UD: "D"})
+        # 区切りの文字を含むものは記号（空白は数えない）
+        d["email_local"] = {UA: "x┃y", UB: "x y", UC2: "p|q"}
+        self.assertEqual(TU.labels(d, {}, email=True, separator=" ┃ "), {UA: "A", UB: "x y", UC2: "p|q", UD: "D"})
+        self.assertEqual(TU.labels(d, {}, email=True, separator=" | ")[UC2], "C")
+        self.assertEqual(TU.plain(TU.render(d, conf(), NOW, 80)), "A 10% ┃ D 40% ┃ p|q 30% ┃ x y 20%")
+        # 27 個目からの記号（#27…）と同じものも記号
+        many = [f"{i:08x}-0000-4000-8000-{i:012x}" for i in range(28)]
+        big = doc(many[0], *[(u, 1, None) for u in many])
+        big["email_local"] = {many[1]: "#27", many[27]: "#2"}
+        got = TU.labels(big, {}, email=True)
+        self.assertEqual((got[many[1]], got[many[26]], got[many[27]]), ("B", "#27", "#2"))
+
+    def test_long_and_wide_names_are_cut(self):
+        self.assertEqual(TU.fit_width("abcdefghij", 10), "abcdefghij")
+        self.assertEqual(TU.fit_width("abcdefghijk", 10), "abcdefghi…")
+        self.assertEqual(TU.fit_width("山田太郎五六", 10), "山田太郎…")  # 全角は 2 桁: 8 + 1
+        self.assertEqual(TU.fit_width("山田太郎五", 10), "山田太郎五")
+        self.assertEqual(TU.fit_width("a山田太郎五", 10), "a山田太郎…")
+        for s in ("abcdefghijk", "山田太郎五六", "a山田太郎五六"):
+            for w in range(2, 12):
+                with self.subTest(s=s, w=w):
+                    self.assertLessEqual(TU.text_width(TU.fit_width(s, w)), w)
+        d = doc(UA, (UA, 10, None))
+        d["email_local"] = {UA: "first.last.long"}
+        self.assertEqual(TU.plain(TU.render(d, conf(), NOW, 80)), "first.las… 10%")
+        self.assertEqual(TU.plain(TU.render(d, conf(account_email_label_width=4), NOW, 80)), "fir… 10%")
+
+    def test_disabled_hides_stops_and_removes(self):
+        self.login_as(UA, "alice@example.com")
+        self.write(limits(10, NOW + LEFT))
+        self.login_as(UB, "bob@example.com")
+        self.write(limits(20, NOW + LEFT), now=NOW + 100)
+        off = conf(account_email_labels=False)
+        # (a) 止めると、記録に残っていても出さない
+        self.assertEqual(self.shown(off), "A 2d4h 10% ┃ B 2d4h 20%")
+        # (b)(c) 次に書くときに消え、新しく書かない（値が同じでも書き直す）
+        self.assertEqual(self.write(limits(20, NOW + LEFT), now=NOW + 110, c=off), self.path)
+        self.assertNotIn("email_local", self.read())
+        for s in ("alice", "bob"):
+            self.assertNotIn(s, self.path.read_text())
+        self.login_as(UA, "alice@example.com")
+        self.write(limits(11, NOW + LEFT), now=NOW + 200, c=off)
+        self.assertNotIn("email_local", self.read())
+        self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
+        # 戻すと、ログインしている側から付く
+        self.write(limits(12, NOW + LEFT), now=NOW + 300)
+        self.assertEqual(self.read()["email_local"], {UA: "alice"})
+
+    def test_broken_config_neither_adds_nor_removes(self):
+        self.login_as(UA, "alice@example.com")
+        self.write(limits(10, NOW + LEFT))
+        self.login_as(UB, "bob@example.com")
+        self.cfg.write_text(json.dumps({"statusline": {"account_email_labels": False, "tabbar_window": "x"}}))
+        r = subprocess.run([str(BIN)], input=json.dumps(limits(20, NOW + 10 ** 7)).encode(), env=self.env,
+                           capture_output=True, timeout=20)
+        self.assertEqual(r.returncode, 0)
+        self.assertNotIn(b"alice", r.stdout)
+        self.assertNotIn(b"bob", r.stdout)
+        got = self.read()
+        self.assertEqual(got["email_local"], {UA: "alice"})  # 前のものは消さず、B は新しく残さない
+        self.assertIn(UB, got["accounts"])
+        # タブバーの側も、壊れた設定では @ より前を出さない
+        self.assertIsNone(TU.load_conf(self.env)["account_email_labels"])
+        self.assertEqual(TU.labels(got, {}, TU.load_conf(self.env)["account_email_labels"] is True), {UA: "A", UB: "B"})
+
+    def test_bad_field_is_ignored_not_rebuilt(self):
+        self.login_as(UA, "alice@example.com")
+        self.write(limits(10, NOW + LEFT))
+        for bad in ([1], "x", {UA: 3, UB: "bob"}, {UA: "a@b"}, {UA: "a\nb"}, {UA: ""}):
+            with self.subTest(bad=bad):
+                d = self.read()
+                d["email_local"] = bad
+                self.path.write_text(json.dumps(d))
+                self.assertIsNotNone(TU.load_doc(self.path))  # 記録は読める（値は捨てない）
+                self.assertEqual(TU.labels(TU.load_doc(self.path), {}, email=True), {UA: "A"})
+                self.write(limits(10, NOW + LEFT), now=NOW + 100)
+                self.assertEqual(self.read()["email_local"], {UA: "alice"})  # 書くときに直る（order に無い B は捨てる）
+                self.assertEqual(self.read()["accounts"][UA]["seven_day"], 10)
+
+    def test_old_record_is_read_and_kept(self):
+        # この機能の前の記録（版 4、email_local なし）は捨てずに使い続け、欄を足す
+        d = doc(UB, (UB, 20, NOW + LEFT), (UA, 10, NOW + LEFT))
+        d["switched_at"] = NOW - 10
+        self.path.parent.mkdir(parents=True)
+        self.path.write_text(json.dumps(d))
+        self.login_as(UA, "alice@example.com")
+        self.write(limits(11, NOW + LEFT), now=NOW)
+        got = self.read()
+        self.assertEqual((got["version"], got["order"], got["accounts"][UB]["seven_day"]), (4, [UB, UA], 20))
+        self.assertEqual(got["email_local"], {UA: "alice"})
+        # 欄の無い記録は前と同じ形（止めた設定・分からないとき）
+        self.assertEqual(set(TU.update_accounts(d, UA, None, NOW)), set(d))
+
+    def test_pure_function_default_keeps_but_does_not_add(self):
+        d = doc(UA, (UA, 10, None), (UB, 20, None))
+        d["email_local"] = {UB: "bob"}
+        self.assertEqual(TU.update_accounts(d, UA, None, NOW, local="alice")["email_local"], {UB: "bob"})
+        self.assertEqual(TU.update_accounts(d, UA, None, NOW, local="alice", email_labels=True)["email_local"],
+                         {UA: "alice", UB: "bob"})
+        self.assertNotIn("email_local", TU.update_accounts(d, UA, None, NOW, local="alice", email_labels=False))
+
+    def test_name_comes_from_the_same_file_as_uuid(self):
+        # CLAUDE_SECURESTORAGE_CONFIG_DIR の側のアカウントには、その側のアドレスの名前を付ける
+        sec = self.d / "sec"
+        self.login_as(UA, "alice@example.com")
+        self.login(UB, where=sec, extra={"emailAddress": "bob@example.com"})
+        env = dict(self.env, CLAUDE_SECURESTORAGE_CONFIG_DIR=str(sec))
+        self.assertEqual(TU.current_account(env), (UB, "bob"))
+        self.write(limits(10, NOW + LEFT), env=env)
+        self.assertEqual(self.read()["email_local"], {UB: "bob"})
+        self.assertEqual(TU.current_account(self.env), (UA, "alice"))
+
+    def test_nothing_leaks_to_line_logs_or_usage_json(self):
+        self.login_as(UA, "alice@example.com")
+        self.cfg.write_text(json.dumps({"statusline": {"weekly_roles": ["*"], "name": True}}))
+        r = subprocess.run([str(BIN)], input=json.dumps(limits(41.2, NOW + 10 ** 7, 3)).encode(), env=self.env,
+                           capture_output=True, timeout=20)
+        self.assertEqual(r.returncode, 0)
+        self.assertEqual(self.read()["email_local"], {UA: "alice"})
+        for out in (r.stdout, r.stderr):
+            self.assertNotIn(b"alice", out)
+        files = [p for p in self.d.rglob("*") if p.is_file() and p != self.path and p.name != ".claude.json"]
+        for p in files:
+            with self.subTest(p=p.name):
+                self.assertNotIn(b"alice", p.read_bytes())
+        # 書けない置き場の errors.log にも出さない
+        blocker = self.d / "file"
+        blocker.write_text("")
+        self.write(limits(30), c=conf(usage_accounts_file=str(blocker / "x.json")))
+        self.assertNotIn("alice", (self.d / "run" / "claude-statusline" / "errors.log").read_text())
+
+
 class Cli(Env):
     """claude-statusline からの書き出し。既存の行・usage.json・claude-statusline usage は変わらない。"""
 
@@ -896,6 +1112,23 @@ class Config(Env):
         self.assertEqual((c["tabbar_accounts"], c["tabbar_current"]), ("all", True))
         # 誤りは「知らない項目」ではなく、値の検査で出る
         for key, v in (("tabbar_accounts", "some"), ("tabbar_accounts", None), ("tabbar_current", "no"), ("tabbar_current", None)):
+            with self.subTest(key=key, v=v):
+                self.cfg.write_text(json.dumps({"statusline": {key: v}}))
+                with self.assertRaisesRegex(ValueError, f"statusline\\.{key} は"):
+                    load_statusline_config(self.env)
+
+    def test_account_email_label_values(self):
+        self.cfg.write_text("{}")
+        c = load_statusline_config(self.env)
+        self.assertEqual((c["account_email_labels"], c["account_email_label_width"]), (True, 10))
+        self.cfg.write_text(json.dumps({"statusline": {"account_email_labels": False, "account_email_label_width": 2}}))
+        for c in (load_statusline_config(self.env), TU.load_conf(self.env)):
+            self.assertEqual((c["account_email_labels"], c["account_email_label_width"]), (False, 2))
+        self.cfg.write_text(json.dumps({"statusline": {"account_email_label_width": 32}}))
+        self.assertEqual(load_statusline_config(self.env)["account_email_label_width"], 32)
+        for key, v in (("account_email_labels", None), ("account_email_labels", "no"), ("account_email_labels", 0),
+                       ("account_email_label_width", 1), ("account_email_label_width", 33), ("account_email_label_width", 10.0),
+                       ("account_email_label_width", True), ("account_email_label_width", None), ("account_email_label_width", "10")):
             with self.subTest(key=key, v=v):
                 self.cfg.write_text(json.dumps({"statusline": {key: v}}))
                 with self.assertRaisesRegex(ValueError, f"statusline\\.{key} は"):
