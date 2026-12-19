@@ -360,9 +360,20 @@ def tab_lead(tab, left, leads):
     1 つの kitty にプロジェクトごとのタブがあり、それぞれに統括がいる使い方のため（利用者の要望「タブごとに統括を
     持てるようにしてほしい」）。leads の役がタブに 2 つ以上いても、統括は並びの先の 1 つだけ（ほかはふつうの役）。
     """
-    if role_window(tab, left) is not None:
+    skip = overlay_ids(tab)
+    roles = {(w.get("user_vars") or {}).get("role") for w in tab.get("windows") or [] if w.get("id") not in skip}
+    return lead_of_roles(roles - {None}, left, leads)
+
+
+def lead_of_roles(roles, left, leads):
+    """役割の集まり（1 つのタブの本体のペインの役割）の統括（いなければ None）。tab_lead と名簿の leads が使う。
+
+    left がいればそれ。いなければ leads のうち left でなく、集まりにいる最初のもの。
+    """
+    roles = set(roles or ())
+    if left in roles:
         return left
-    return next((r for r in leads or () if r != left and role_window(tab, r) is not None), None)
+    return next((r for r in leads or () if r != left and r in roles), None)
 
 
 def lead_notes(leads, left):

@@ -13,6 +13,8 @@ rows は統括（left）のいるタブだけ。左の列を除いた右側を�
 state は running（claude が動いている）/ waiting（claude-wait が待っている）/ shell（claude がいない）。
 寝かせた役割（claude-roster sleep）は sleeping: true・slept_at・sleep_place（寝かせる前のタブと段組みの位置）を持ち、
 state は sleeping。ペインは無いが、どの保存でも消さず、restore では開かない（wake・名指し・--include-sleeping のときだけ）。
+leads（任意）は {役割: その役割が最後に統括のいるタブにいたときの、そのタブの統括}（統括自身も載る）。claude-waits と
+許可の待ちの知らせの回し先に使う（pick_lead）。standby・作業用のタブにいる間は前の値のまま、ペインが無くなっても消さない。
 """
 import json
 import os
@@ -22,7 +24,8 @@ import time
 
 from geometry import left_column_edge
 from parked import parked_bg_record
-from view import WORK_TAB, balance_rows, left_percent, overlay_ids, pin_rows, place_strays, read_rows, split_two
+from view import (WORK_TAB, balance_rows, left_percent, overlay_ids, pin_rows, place_strays, read_rows, split_two,
+                  tab_lead)
 
 MARK = "● "  # claude-state が待受中のペインのいるタブの題に付ける印（lib/state.py の MARK と同じ）
 
@@ -215,22 +218,27 @@ def pane_session(win, sessions_by_pid, sessions_by_sid):
 
 
 def build_roster(osw_list, sessions, left, fraction, conf_models=None, settings_fn=None, transcript_fn=None,
-                 now=0.0, ignore=(), config_dir_fn=None):
+                 now=0.0, ignore=(), config_dir_fn=None, leads=()):
     """kitten @ ls と ~/.claude/sessions/*.json（dict のリスト）から名簿を作る。
 
     fraction(tab, window_id) → (x, y, w, h)（geometry.tab_pane_fraction）。role の無いペイン・overlay・
     ignore の role・名前に区切り文字を含む role は入れない（復元できないか、claude-view で扱えないため）。
     config_dir_fn(pid) → その claude の CLAUDE_CONFIG_DIR（既定の置き場なら None）。プロジェクトごとに
     設定の置き場を分けている（direnv の .envrc など）とき、開き直すのに同じ置き場が要るので名簿に残す。
+    leads（view.leads）: タブごとの統括を view.tab_lead と同じ決め方で求め、そのタブの役割ごとに new["leads"] に書く。
+    standby と作業用のタブ（view.WORK_TAB）は、統括の役がいても「統括のいないタブ」として数えない（standby に下げた
+    統括の下に、standby の役全部が入ってしまわないように）。
     """
     settings_fn = settings_fn or (lambda cwd: None)
     transcript_fn = transcript_fn or (lambda sid: None)
     by_pid = {s.get("pid"): s for s in sessions if isinstance(s, dict) and s.get("pid")}
     by_sid = {s.get("sessionId"): s for s in sessions if isinstance(s, dict) and s.get("sessionId")}
-    tabs, entries, skipped = [], {}, []
+    tabs, entries, skipped, lead_of = [], {}, [], {}
     for osw in osw_list:
         for tab in osw.get("tabs", []):
             skip = overlay_ids(tab)
+            title = strip_mark(tab.get("title"))
+            lead = None if title in (WORK_TAB, STANDBY) else tab_lead(tab, left, leads)
             roles = []
             for w in tab.get("windows", []):
                 if w.get("id") in skip:
@@ -259,6 +267,8 @@ def build_roster(osw_list, sessions, left, fraction, conf_models=None, settings_
                 if cdir:
                     entries[role]["config_dir"] = cdir
                 roles.append(role)
+                if lead is not None:
+                    lead_of[role] = lead
             if not roles:
                 continue
             t = {"title": strip_mark(tab.get("title")), "roles": roles}
@@ -274,7 +284,7 @@ def build_roster(osw_list, sessions, left, fraction, conf_models=None, settings_
     tabs.sort(key=lambda t: 0 if "rows" in t else 1)
     dedupe_ids(entries)
     return {"version": VERSION, "saved_at": now, "left": left, "tabs": tabs, "sessions": entries,
-            "skipped": skipped}
+            "skipped": skipped, "leads": lead_of}
 
 
 UNREADABLE_LAYOUTS = ("stack", "tall")
@@ -381,13 +391,16 @@ def carry_over(new, old, now, keep_seconds, drop_absent=False):
       keep_seconds を過ぎたもの、drop_absent（手で save したとき = いまが正）のときは残さない。
     - 寝かせた role（sleeping）は、keep_seconds も drop_absent も見ずに残す（あとで wake で会話ごと戻すため）。
       ただし、その ID をいまほかの役割が開いていれば残さない（同じ ID を 2 人に持たせない。会話はそちらにある）。
+    - leads は、前の名簿の行（形の正しいもの）に、いまのタブから決まった行を上書きする。absent の期限・drop_absent・
+      寝かせたかに関係なく消さない（standby に下げた役割・ペインの無くなった役割にも、前の統括へ知らせを回すため）。
     """
+    leads = carry_leads(new.get("leads"), (old or {}).get("leads"))
     if not old or not isinstance(old.get("sessions"), dict):
         tabs = [dict(t, roles=list(t["roles"])) for t in new["tabs"]]
         sess = {k: dict(v) for k, v in new["sessions"].items()}
         _fold_work_tab(tabs, sess, None)
         _keep_saved_rows(tabs, None, new.get("left"))
-        return dict(new, tabs=tabs, sessions=sess)
+        return dict(new, tabs=tabs, sessions=sess, leads=leads)
     out = dict(new)
     sess = {k: dict(v) for k, v in new["sessions"].items()}
     _drop_fork_source_ids(sess, old["sessions"])
@@ -436,9 +449,81 @@ def carry_over(new, old, now, keep_seconds, drop_absent=False):
         # 前と同じ題のタブに置く（無ければ standby）。段組みには入れない（いまの配置を崩さない）
         # 寝ている役割は、元のタブが閉じて無くなっていても、その題のタブを名簿に作って載せる（wake で元のタブに開く）
         _side_tab(tabs, title, create=bool(prev.get("sleeping")))["roles"].append(role)
-    out["sessions"], out["tabs"] = sess, tabs
+    out["sessions"], out["tabs"], out["leads"] = sess, tabs, leads
     dedupe_ids(sess)
     return out
+
+
+def clean_leads(leads):
+    """leads の欄のうち形の正しい行（鍵も値も valid_role）だけの dict。欄が無い・形が違えば {}。
+    おかしい行は黙って落とす（名簿全体を退けない。restore のための名簿を、この欄のせいで失わないように）。"""
+    if not isinstance(leads, dict):
+        return {}
+    return {r: v for r, v in leads.items() if valid_role(r) and valid_role(v)}
+
+
+def carry_leads(new_leads, old_leads):
+    """前の名簿の leads に、いまのタブから決まった leads を上書きしたもの（消さない。片付けもしない）。"""
+    out = clean_leads(old_leads)
+    out.update(clean_leads(new_leads))
+    return out
+
+
+# ---- 役割 → 統括（claude-waits・許可の待ちの知らせの回し先） ------------------------------------
+
+def roster_dir_of(env):
+    """名簿の置き場（$CLAUDE_ROSTER_DIR → $XDG_DATA_HOME/claude-kitty → $HOME/.local/share/claude-kitty）。
+    env だけから決め、どれも無ければ None（HOME の無い試験などで、手元の本物の名簿を読まないように）。"""
+    if env.get("CLAUDE_ROSTER_DIR"):
+        return env["CLAUDE_ROSTER_DIR"]
+    if env.get("XDG_DATA_HOME"):
+        return os.path.join(env["XDG_DATA_HOME"], "claude-kitty")
+    if env.get("HOME"):
+        return os.path.join(env["HOME"], ".local", "share", "claude-kitty")
+    return None
+
+
+def roster_path(env):
+    """名簿のファイル（roster.json）のパス。置き場が決まらなければ None。"""
+    d = roster_dir_of(env)
+    return os.path.join(d, "roster.json") if d else None
+
+
+def read_leads(env):
+    """名簿の (leads の dict, 名簿の left)。読めない・無い・形が違えば ({}, None)。ロックは取らない
+    （書く側が一時ファイル → os.replace なので、半端な中身は読まない）。roster.json が無い・読めないときは、
+    1 つ前の世代（roster.json.1）を読む（世代を回す保存は、roster.json を .1 へ動かしてから書くので、その間は無い）。"""
+    path = roster_path(env)
+    if not path:
+        return {}, None
+    for p in (path, path + ".1"):
+        try:
+            with open(p, encoding="utf-8") as fh:
+                data = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        left = data.get("left") if valid_role(data.get("left")) else None
+        return clean_leads(data.get("leads")), left
+    return {}, None
+
+
+def pick_lead(leads, roster_left, role, master, receivers):
+    """role の知らせ（不在・受け取れない・期限切れ・許可の待ち）の回し先の統括と、注記（無ければ None）。副作用なし。
+
+    - role が None・leads に無い・統括が role 自身・統括が名簿の left か master と同じ → master（今までどおり。
+      統括 1 つの端末はここに入る。統括自身の待ちも今までどおり master へ）。
+    - 統括が receivers（relay.receivers）に無い → master と、その理由の注記。
+    - それ以外 → leads の統括。
+    統括がいま動いているかは見ない（呼ぶ側が見る。waits.lead_for）。
+    """
+    lead = leads.get(role) if role and isinstance(leads, dict) else None
+    if not lead or lead == role or lead == roster_left or lead == master:
+        return master, None
+    if lead not in (receivers or ()):
+        return master, f"名簿の統括 {lead} は relay.receivers に無いので waits.master_role の {master} へ回した"
+    return lead, None
 
 
 def _drop_fork_source_ids(sess, old_sessions):
