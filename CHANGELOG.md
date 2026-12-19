@@ -20,8 +20,13 @@
 - claude-waits の不在・受け取れない・期限切れの知らせと、許可の待ちの知らせ（`permission_watch`）を、その役割のいたタブの統括へ回す。1 つの端末にプロジェクトごとのタブ（`view.leads` のタブごとの統括）があると、端末に 1 つの統括（`waits.master_role`）へ集まり、別のプロジェクトの統括へ届いていたため。対応は新しい台帳を作らず、名簿（`roster.json`）の欄 `leads`（役割 → そのタブの統括）を claude-roster の保存が書く。standby・作業用のタブに移した役割、ペインの無くなった役割・廃止した役割の行は消さずに前の統括を残す。名簿に無い・統括が自分自身か `view.left`・`relay.receivers` に無い・いま動いていないときは今までどおり `waits.master_role` へ回し、理由を 1 行添える。統括 1 つの端末・`view.leads` の無い端末・名簿の無い端末の回し先は変わらない。許可の待ちの知らせは届け先ごとに 1 通、`claude-state watch --once` の一覧に「 → 統括 …」。`claude-kitty doctor` は `view.leads` のある端末だけ「名簿の統括の対応」を 1 行出す（名簿が無い・欄が無い・古いと注意）（[docs/waits.md](docs/waits.md#届け方)、[docs/roster.md](docs/roster.md#役割--その統括leads)）。
 - `claude-state` の SessionStart の hook（source が `startup`・`resume`・`fork`、役割のあるペインだけ）が、名簿の自動の保存（`claude-roster save --auto`、タイマーと同じ命令）を背景で 1 回呼ぶ。起動した役割を、5 分を待たずに名簿の `leads` に載せるため。待たず、出力も会話に足さない。hook の登録の変更は要らない。
 
+### 修正
+
+- 判断待ちの判定: ユーザーの「〜は読めますか」のような質問に答え終えたあとに添えた、「〜を教えてもらえれば、それに合わせて考えます」という申し出と、「読めるようにするには〜をお願いします」という案内を、判断待ちに数えないようにした。頼まれた作業の無いターンが判断待ちとされ、ペインが 2 日間待受中のままだったため。頼まれた作業の途中で答えが無いと進められない「教えてください」「〜してよいですか」と、選択肢を並べて決めてほしいと書いたものは、これまでどおり数える（[docs/pending.md](docs/pending.md#指示文の決まり)）。
+
 ### 上げるときに手で行うこと
 
+- 判断待ちの判定の直し: 設定の `state.pending_judge.prompt_file` で自分の指示文を使っている端末には効かない（取り込むなら `lib/pending_prompt.txt` の差分を写す）。
 - タブバーの使用量を使っているなら、kitty を起動し直す（lib を kitty のプロセスに読み込んだまま使うため。設定の読み直しでは新しい名前が出ない）。メールアドレスの @ より前を記録に残したくなければ、上げる前に `statusline.account_email_labels` を `false` にする（前の版はこの項目を知らないので、上げる前に書くと前の版のステータス行が「設定の誤り」を出す。上げた直後に書けば、残るのは書くまでの間だけで、次に記録を書くときに消える）。
 - 許可の待ちの知らせを使っているなら、watch を起動し直す（`systemctl --user restart claude-state-watch.service`。macOS は launchd の `claude-kitty.state-watch`）。claude-waits の常駐（`claude-waits.service`）も起動し直す。名簿の自動の保存（タイマー）は次の回から新しい版で動く。
 
