@@ -704,7 +704,9 @@ def deliver(env, conf, owner, body, now=None, alive=None, about=None):
             elif not here:
                 target, why = None, "不在（動いているセッションが無い）なので"
     notes = []
-    if not target or target == master:
+    # 持ち主が waits.master_role 自身なら本人へ（名簿は引かない。master_role を別の統括のタブに置いていても、
+    # 自分あての知らせが別の統括へ行かないように）。名簿の統括を引くのは、統括へ回すときだけ
+    if not target:
         target, lead_note = lead_for(env, master, rconf["receivers"], about or owner, alive)
         if why:
             to = "統括" if target == master else f"統括 {target} "

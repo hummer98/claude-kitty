@@ -351,8 +351,9 @@ ROSTER_ENV_DROP = ("CLAUDE_CONFIG_DIR", "CLAUDE_VIEW_LEFT", "CLAUDE_VIEW_RESTORE
 def start_roster_save(payload, env, result, popen=None):
     """SessionStart で、名簿の自動の保存（タイマーと同じ claude-roster save --auto）を背景で 1 回呼ぶ。待たない・出力を
     捨てる（会話に入れない）。名簿を書くのは claude-roster だけ（ロック・統括のペインが無いときに書かない決まりもそのまま）。
-    呼ばないのは: roster_save_wanted が偽（kitty の外・役割の無いペイン・サブエージェント・clear・compact など）と、
-    自分のペインの kitty が、生きている kitty の socket の中に無いとき（試験の偽の socket では本物の名簿の保存を起こさない）。"""
+    呼ばないのは: roster_save_wanted が偽（kitty の外・役割の無いペイン・サブエージェント・clear・compact など）、
+    自分のペインの kitty が、生きている kitty の socket の中に無いとき（試験の偽の socket では本物の名簿の保存を起こさない）、
+    名簿（roster.json か .1）がまだ無いとき。"""
     import subprocess
     from rundir import live_kitty_sockets
     from state import roster_save_wanted
@@ -362,6 +363,12 @@ def start_roster_save(payload, env, result, popen=None):
         return False
     p = pane(env)
     if p is None or p[1] not in live_kitty_sockets(env):
+        return False
+    # 名簿（か 1 つ前の世代）がすでにある端末だけ。名簿の自動の保存を入れていない端末で、起動のたびに名簿を作らない。
+    # 置き場は背景の claude-roster と同じ決め方（lib/roster.py の roster_path。渡す環境の置き場の変数は同じ）
+    from roster import roster_path
+    path = roster_path(env)
+    if not path or not (os.path.exists(path) or os.path.exists(path + ".1")):
         return False
     child = {k: v for k, v in env.items() if k not in ROSTER_ENV_DROP}
     (popen or subprocess.Popen)([sys.executable, str(HERE / "bin" / "claude-roster"), "save", "--auto"],

@@ -98,7 +98,7 @@ systemctl --user daemon-reload && systemctl --user enable --now claude-roster-sa
 あわせて、役割のセッションの起動（`claude-state` の SessionStart の hook。source が `startup`・`resume`・`fork`）でも、
 同じ `claude-roster save --auto` を背景で 1 回呼ぶ（名簿の `leads` に、5 分を待たずに載せるため）。待たず、出力は捨てる。
 書く決まり（ロック・統括のペインが無ければ書かない・中身が同じなら世代を回さない）はタイマーと同じで、何人も同時に
-起こしたときは、ロックを取れなかった分が 1 回休む。kitty の外・役割の無いペイン・サブエージェント・`/clear`・compact では呼ばない。
+起こしたときは、ロックを取れなかった分が 1 回休む。kitty の外・役割の無いペイン・サブエージェント・`/clear`・compact では呼ばない。名簿（`roster.json` か `.1`）がまだ無い端末（自動の保存を入れていない端末）でも呼ばない（hook のせいで名簿を作らない）。
 プロジェクトごとの `CLAUDE_CONFIG_DIR` と `CLAUDE_VIEW_*` は渡さない（タイマーと同じ名簿を作るため）。
 
 ## restore

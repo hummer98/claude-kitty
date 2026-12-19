@@ -611,6 +611,23 @@ class TabLeads(Base):
         self.assertTrue(items[0]["body"].startswith("宛先 lead-b 宛て。不在（動いているセッションが無い）なので統括へ回した"))
         self.assertNotIn("名簿の統括", items[0]["body"])
 
+    def test_master_role_own_notice_stays_with_master(self):
+        # master_role（boss）を別の統括のタブに置いていても、boss 自身あての知らせは boss へ（名簿を引かない）
+        self.config(waits={"master_role": "boss"}, relay={"receivers": ["boss", "main", "lead-b"]})
+        self.alive_roles = {"boss", "lead-b"}
+        self.roster({"boss": "lead-b", "lead-b": "lead-b"})
+        self.add(when_cmd="true", role="boss")
+        self.check(time.time())
+        items = self.inbox("boss")
+        self.assertEqual(len(items), 1)
+        self.assertFalse(items[0]["body"].startswith("宛先"))
+        self.assertEqual(self.inbox("lead-b"), [])
+        self.alive_roles = {"lead-b"}                  # boss が不在でも、今までどおり boss の受信箱へ
+        self.add(when_cmd="true", role="boss", key="k2")
+        self.check(time.time())
+        self.assertEqual(len(self.inbox("boss")), 2)
+        self.assertEqual(self.inbox("lead-b"), [])
+
     def test_left_tab_role_unchanged(self):
         self.alive_roles = {"main"}
         self.add(when_cmd="true", role="dev-a")

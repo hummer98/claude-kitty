@@ -275,6 +275,9 @@ class RosterSaveOnStart(unittest.TestCase):
         self.sock = self.d / f"kitty-{os.getpid()}"  # 名前の pid が生きている = 生きている kitty の socket に見える
         self.sock.write_text("")
         self.calls = []
+        self.rdir = self.d / ".local" / "share" / "claude-kitty"  # HOME=self.d の名簿の置き場
+        self.rdir.mkdir(parents=True)
+        (self.rdir / "roster.json").write_text("{}")
 
     def run_start(self, payload=None, result="idle", role="dev-a", **env):
         cs = load_claude_state()
@@ -311,6 +314,24 @@ class RosterSaveOnStart(unittest.TestCase):
                 self.assertFalse(self.run_start(**kw))
                 self.assertEqual(self.calls, [])
 
+    def test_not_spawned_without_roster(self):
+        # 名簿の自動の保存を入れていない端末（名簿がまだ無い）では呼ばない。1 つ前の世代だけあれば呼ぶ
+        (self.rdir / "roster.json").unlink()
+        self.assertFalse(self.run_start())
+        self.assertEqual(self.calls, [])
+        (self.rdir / "roster.json.1").write_text("{}")
+        self.assertTrue(self.run_start())
+        self.assertEqual(len(self.calls), 1)
+
+    def test_roster_dir_follows_env(self):
+        # 置き場は背景の claude-roster と同じ決め方（CLAUDE_ROSTER_DIR が先）
+        other = self.d / "other"
+        other.mkdir()
+        self.assertFalse(self.run_start(CLAUDE_ROSTER_DIR=str(other)))
+        (other / "roster.json").write_text("{}")
+        self.assertTrue(self.run_start(CLAUDE_ROSTER_DIR=str(other)))
+        self.assertEqual(self.calls[0][1]["env"]["CLAUDE_ROSTER_DIR"], str(other))
+
     def test_hook_saves_roster_with_leads(self):
         # hook を通しで: 偽の kitten の ls から、背景の claude-roster が名簿（leads つき）を書く。hook の stdout は空
         ls = [{"id": 1, "wm_class": "kitty-claude", "tabs": [
@@ -327,6 +348,8 @@ class RosterSaveOnStart(unittest.TestCase):
         cfg = self.d / "config.json"
         cfg.write_text(json.dumps({"view": {"left": "main", "leads": ["lead-b"]}}))
         (self.d / "sessions").mkdir()
+        (self.d / "data").mkdir()
+        (self.d / "data" / "roster.json.1").write_text("{}")  # 名簿の自動の保存を使っている端末（前の世代がある）
         env = {k2: v for k2, v in os.environ.items() if not k2.startswith(("CLAUDE_", "KITTY_"))}
         env.update(HOME=str(self.d), CLAUDE_KITTY_KITTEN=str(k), CLAUDE_KITTY_CONFIG=str(cfg),
                    XDG_CONFIG_HOME=str(self.d), XDG_RUNTIME_DIR=str(self.d), XDG_STATE_HOME=str(self.d / "xstate"),
@@ -337,7 +360,7 @@ class RosterSaveOnStart(unittest.TestCase):
                            input=json.dumps({"session_id": SID, "source": "startup", "cwd": "/w"}),
                            capture_output=True, text=True, env=env, timeout=20)
         self.assertEqual((r.returncode, r.stdout), (0, ""), r.stderr)
-        path = self.d / "data" / "roster.json"
+        path = self.d / "data" / "roster.json"  # .1 は読めない中身なので、保存は退けずに新しく書く
         import time
         deadline = time.monotonic() + 20
         while not path.exists() and time.monotonic() < deadline:
