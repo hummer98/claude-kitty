@@ -208,9 +208,12 @@ host が止まっても前面が残っていれば、少し待って前面も止
 
 `claude-roster sleep <役割>`:
 
-1. 統括（`view.left`）と常時表示（`view.pinned`）の役割は寝かせない（exit 3）。保護するプロセス（`view.guard`）が動いていれば止めない（exit 2）。
+1. 統括（`view.left`）と常時表示（`view.pinned`）の役割は寝かせない（exit 3。`--force` でも断る）。タブごとの統括（`view.leads` に書いた役割）も
+   同じく断る（exit 3。そのタブの知らせの回し先と並べ方の基準が無くなるので）。こちらは `--force` で寝かせる。いまどのタブの統括かは見ず、
+   `view.leads` に書いてあれば断る（`view.left` と同じ役割は `view.left` として扱う）。`--dry-run` も同じ判定で断る。
+   保護するプロセス（`view.guard`）が動いていれば止めない（exit 2）。
 2. そのペインの claude が idle であること（restart と同じ: `~/.claude/sessions` の `status` が `idle`、`claude-state get` が空・idle・done。
-   exit 3）。`--force` で idle の確認を省く。claude がいない（シェルや待っているだけの）ペインは断る。
+   exit 3）。`--force` で idle の確認を省く（1 のタブごとの統括を断るのも省く）。claude がいない（シェルや待っているだけの）ペインは断る。
 3. その claude を開いた claude-wait が続きの指示に対応していれば、`<ID>.next` に「終わる」の指示（`"action": "exit"`。
    `session_id` は null）を書く。claude-wait は claude が終わったあと、シェルに戻らずに終わる（ペインが閉じる）。
    前の版の claude-wait はこの指示を ID の形で断ってシェルに戻るだけで、同じ会話を開き直すことは無い。

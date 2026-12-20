@@ -1288,17 +1288,21 @@ def add_forked(roster, new, entry):
 
 # ---- sleep / wake ----------------------------------------------------------
 
-def sleep_refusal(role, left, pinned, entry, pane, session_json, state_word, force=False):
+def sleep_refusal(role, left, pinned, entry, pane, session_json, state_word, force=False, leads=()):
     """寝かせてよいか。だめなら理由（文字列）、よければ None。
 
     entry: その時点の名簿の項目（いまの kitty から作ったもの。ペインが無ければ前の名簿の項目）。
-    pane: pane_session() の結果（ペインが無ければ None）。force: idle の確認を省く。
+    pane: pane_session() の結果（ペインが無ければ None）。force: idle の確認と、leads を断るのを省く。
+    leads（view.leads）: タブごとの統括。そのタブの知らせの回し先と並べ方の基準が無くなるので、view.left と同じく断る。
+    ただし force で通す（view.left・view.pinned は force でも断る）。いまどのタブの統括かは見ず、書いてあれば断る。
     ペインが無い役割（absent）は、止めるものが無いので名簿に印を付けるだけ（ID があれば）。
     """
     if role == left:
         return f"{role} は統括（view.left）なので寝かせない"
     if role in (pinned or ()):
         return f"{role} は常時表示（view.pinned）なので寝かせない（設定から外してから）"
+    if role in (leads or ()) and not force:
+        return f"{role} はタブごとの統括（view.leads）なので寝かせない（--force で寝かせる）"
     if not entry:
         return f"{role} は名簿にもいまの kitty にもいない"
     if entry.get("sleeping") and pane is None:

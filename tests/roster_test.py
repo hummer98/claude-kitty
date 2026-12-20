@@ -1293,6 +1293,15 @@ class Sleep(unittest.TestCase):
         self.assertIsNone(R.sleep_refusal("a", "lead", [], e, None, None, ""))
         self.assertIn("セッション ID も無い", R.sleep_refusal("a", "lead", [], {"session_id": None}, None, None, ""))
         self.assertIn("もう寝ている", R.sleep_refusal("a", "lead", [], dict(e, sleeping=True), None, None, ""))
+        # view.leads（タブごとの統括）: view.left と同じく断る。ただし force で通す（view.left・view.pinned は force でも断る）
+        self.assertIn("タブごとの統括（view.leads）", R.sleep_refusal("a", "lead", [], e, pane, sj, "idle", leads=["a"]))
+        self.assertIn("タブごとの統括", R.sleep_refusal("a", "lead", [], e, None, None, "", leads=("b", "a")))  # ペインが無くても
+        self.assertIsNone(R.sleep_refusal("a", "lead", [], e, pane, sj, "idle", force=True, leads=["a"]))
+        self.assertIsNone(R.sleep_refusal("a", "lead", [], e, pane, sj, "idle", leads=["b"]))
+        self.assertIsNone(R.sleep_refusal("a", "lead", [], e, pane, sj, "idle", leads=[]))
+        self.assertIsNone(R.sleep_refusal("a", "lead", [], e, pane, sj, "idle", leads=None))
+        self.assertIn("統括（view.left）", R.sleep_refusal("lead", "lead", [], e, pane, sj, "idle", force=True, leads=["lead"]))
+        self.assertIn("常時表示", R.sleep_refusal("a", "lead", ["a"], e, pane, sj, "idle", force=True, leads=["a"]))
 
     def test_exit_payload(self):
         text = json.dumps(R.exit_payload(42, SID_A, 1000.0))
@@ -2743,6 +2752,60 @@ json.dump(roster.exit_payload(pid, {SID_A!r}, time.time()), open({str(self.d / '
         self.assertIn("寝かせた: a", out)
         self.assertEqual(self.lines()[-1], f"term {SID_A}")
         self.assertTrue(self.saved()["sessions"]["a"]["sleeping"])
+
+    def set_view(self, **view):
+        (self.d / "config.json").write_text(json.dumps({"view": dict({"left": "lead", "guard": []}, **view)}))
+
+    def a_pane(self):
+        p, front = self.start_pane("a", SID_A, "opus")
+        self.sleep_ls([proc(p.pid, "python3", "claude-wait", "a", SID_A),
+                       proc(front, "/bin/bash", str(self.d / "bin/claude"), "--resume", SID_A)])
+        return p
+
+    def assert_not_slept(self, p):
+        self.assertEqual(self.lines(), [f"start {SID_A} model=opus cwd={self.d / 'work'}"])  # 一度も止めていない
+        self.assertFalse([c for c in self.kcalls() if c[:1] == ["close-window"]])
+        self.assertFalse((self.d / "data/roster.json").exists())  # 名簿も書いていない
+        self.assertFalse((self.d / "rt/claude-wait" / f"{SID_A}.next").exists())
+        self.assertIsNone(p.poll())
+
+    def test_sleep_refuses_tab_lead_unless_forced(self):
+        # view.leads（タブごとの統括）は view.left と同じく exit 3 で断る。--dry-run も同じ判定。--force で通す
+        self.set_view(leads=["dev-b", "a"])
+        p = self.a_pane()
+        for extra in ((), ("--dry-run",)):
+            err = self.roster("sleep", "a", *extra, ok=(3,)).stderr
+            self.assertIn("a はタブごとの統括（view.leads）なので寝かせない（--force で寝かせる）", err)
+        self.assertIn("を止めてペイン", self.roster("sleep", "a", "--force", "--dry-run").stdout)
+        self.assert_not_slept(p)
+
+    def test_sleep_force_sleeps_tab_lead(self):
+        self.env.update(FAKE_LS_LIVE="1", FAKE_LS_AUTOCLOSE="1")
+        self.set_view(leads=["a"])
+        self.a_pane()
+        self.assertIn("寝かせた: a", self.roster("sleep", "a", "--force").stdout)
+        self.assertEqual(self.lines()[-1], f"term {SID_A}")
+        self.assertTrue(self.saved()["sessions"]["a"]["sleeping"])
+
+    def test_sleep_tab_lead_edge_configs(self):
+        # 同じ役割を 2 度書いても断る（設定で 1 つにまとまる）。空の leads・leads の無い設定では今までどおり（dry-run で通る）
+        p = self.a_pane()
+        self.set_view(leads=["a", "a"])
+        self.assertIn("タブごとの統括", self.roster("sleep", "a", "--dry-run", ok=(3,)).stderr)
+        self.set_view(leads="a")  # 文字列 1 つの形も
+        self.assertIn("タブごとの統括", self.roster("sleep", "a", "--dry-run", ok=(3,)).stderr)
+        for view in ({"leads": []}, {"leads": ["dev-b"]}, {}):
+            self.set_view(**view)
+            self.assertIn("を止めてペイン", self.roster("sleep", "a", "--dry-run").stdout)
+        # view.left と同じ役割を leads に書いても、view.left として --force でも断る（今までどおり）
+        self.set_view(leads=["lead"])
+        for extra in ((), ("--force",)):
+            err = self.roster("sleep", "lead", *extra, ok=(3,)).stderr
+            self.assertIn("lead は統括（view.left）なので寝かせない", err)
+        # 常時表示と leads の両方なら、常時表示として --force でも断る
+        self.set_view(leads=["a"], pinned=["a"])
+        self.assertIn("常時表示", self.roster("sleep", "a", "--force", ok=(3,)).stderr)
+        self.assert_not_slept(p)
 
     def test_sleep_ls_failing_keeps_roster(self):
         # claude を止めたあと kitten @ ls が失敗し続ける: 閉じたか確かめられないので、閉じず名簿も変えない
