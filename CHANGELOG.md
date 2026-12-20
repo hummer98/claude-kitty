@@ -10,6 +10,7 @@
 
 - `claude-roster sleep`: タブごとの統括（`view.leads` に書いた役割）を、統括（`view.left`）と同じく断る（exit 3。文は「タブごとの統括（view.leads）なので寝かせない」）。寝かせると、そのタブの役割への知らせの回し先と並べ方の基準が無くなるため。`--force` を付ければ今までどおり寝かせる（`view.left`・`view.pinned` は今までどおり `--force` でも断る）。`--dry-run` も同じ判定で断る。いまどのタブの統括かは見ず、`view.leads` に書いてあれば断る。`view.leads` の無い端末と、restart・reboot・wake の動きは変わらない（[docs/roster.md](docs/roster.md#sleep--wake)）。
 - 設定 `view.max_rows` の既定を `null`（上限なし）から `2` にした。設定に書いていない端末では上限が効かず、`claude-view equalize --balance` で縦 3 段・4 段のまま並び直っていたため。上げると、設定に `view.max_rows` を書いていない端末で、3 段以上の並びは次の並べ直し（`claude-view equalize --balance`。これを割り当てたキー `ctrl+shift+l` も）と復元（`claude-roster` の `restore`・`wake`・`reboot`）から 2 段になり、kitty ごと開くとき統括のいないタブも縦 1 列でなく 2 段までに組む。前の動き（上限なし）に戻すには、設定に `"max_rows": null` と明示で書く（書いていないときと `null` と書いたときを分けて読む）。整数を書いた端末の動きと、誤った値の扱いは変わらない。上限が効く場面も変わらない。
+- `claude-guard`: `allow_owner` の `same_role` の項目のプログラムを、このセッションの役割と違う役割の名前で名乗って呼ぶと、ガードが働いていなくても止める（断りの文に、このセッションの役割と正しい名乗り方）。別の役割の名前で長く動くプロセスを起動すると、起動の記録の owner がその名前になり、起動した本人の命令がどれも通らず自分で止められなくなったため。役割が分からない・名乗っていない・名乗りが役割の名前でない・自分の役割のときは今までどおり。`open_unless_owned` の占有でないゲームでも、この名乗りは止める（[docs/guard-hook.md](docs/guard-hook.md#起動した担当だけ通すallow_owner)）。
 
 ### 修正
 
