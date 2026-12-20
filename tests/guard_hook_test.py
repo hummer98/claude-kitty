@@ -1658,7 +1658,8 @@ class OpenUnlessOwned(Base):
         return gh.evaluate(data, self.env, fake_probe(process=True), now=self.NOW)
 
     FREE = ("svcctl --owner aom-b window open x", "python3 /x/svcctl.py --owner aom-b event ping",
-            "svcctl window open x", "svcctl quit", "SVCCTL_OWNER=aom-a svcctl event x")
+            "svcctl window open x", "svcctl quit", "SVCCTL_OWNER=alice svcctl event x")
+    # 別の役割の名前（s-b から aom-a）を名乗った形は、占有でないゲームでも止める（RoleMismatch）
 
     def test_default_is_unchanged(self):
         # 設定なし（と false）: 記録が無ければ今までどおり止める
@@ -2127,6 +2128,155 @@ class Coop(Base):
             self.assertIn("共同作業: probe", line, extra)
             self.assertNotIn("セーブ", line, extra)
             self.assertIsNone(self.bash("svcctl --owner probe quit"), extra)
+
+
+class RoleMismatch(Base):
+    """allow_owner（same_role）の項目のプログラムを、このセッションと別の役割の名前で名乗った呼び出しは、
+    ガードが働いていなくても止める（別の役割の名前で起動すると、起動した本人が自分で止められなくなるため）。"""
+
+    MSG = "名乗った owner probe は、このセッションの役割 probe-2 と違います"
+    WAYS = "サブコマンドより前に `--owner probe-2` を付けるか、環境変数 SVCCTL_OWNER=probe-2 を前に付けてください"
+    role = AllowOwner.role
+
+    def setUp(self):
+        super().setUp()
+        self.rec_dir = self.run_dir / "svcctl"
+        self.rec_dir.mkdir()
+        self.rec = self.rec_dir / "launched.json"
+        self.write_cfg()
+        self.argv = {4242: ["./fullscreen-app", "--x"]}
+        for name, fn in (("argv", lambda pid: self.argv.get(pid)), ("alive", lambda pid: pid in self.argv)):
+            pt = mock.patch(f"proc.{name}", side_effect=fn)
+            pt.start()
+            self.addCleanup(pt.stop)
+        self.role("s-probe", "probe")
+        self.role("s-p2", "probe-2")
+
+    def write_cfg(self, guard_extra=None, **extra):
+        g = self.default_guards()
+        ao = {"file": "$XDG_RUNTIME_DIR/svcctl/launched.json", "option": "--owner", "env": "SVCCTL_OWNER"}
+        ao.update(extra)
+        g["app-running"]["commands"] = [{"program": "^svcctl(\\.py)?$", "block": ["deploy", "quit"], "allow_owner": ao}]
+        g["app-running"]["allow_commands"] = [{"regex": "^svcctl(\\.py)? .*launch .*--dry-run"}]
+        g["app-running"].update(guard_extra or {})
+        self.write_config(g)
+
+    def launched(self, owner="probe", pid=4242, **kw):
+        self.rec.write_text(json.dumps(dict({"v": 1, "owner": owner, "pid": pid, "started_at": 1, "cmd": "launch"}, **kw)))
+
+    def run_(self, c, session="s-p2", process=False, env=None, calls=None, blocks=None):
+        data = self.hook_input("Bash", {"command": c}, session=session)
+        return gh.evaluate(data, env or self.env, fake_probe(process=process, calls=calls), blocks=blocks)
+
+    LAUNCHES = ("svcctl --owner probe launch", "python3 /x/svcctl.py --owner=probe launch",
+                "SVCCTL_OWNER=probe svcctl launch", "env SVCCTL_OWNER=probe svcctl.py launch",
+                "export SVCCTL_OWNER=probe; svcctl launch", "bash -c 'svcctl --owner probe launch'",
+                "bash -lc 'SVCCTL_OWNER=probe svcctl launch'", 'echo "$(svcctl --owner probe launch)"',
+                "cd /x && nohup svcctl --owner probe launch &", "svcctl --owner probe status",
+                "bash <<'EOF'\nsvcctl --owner probe launch\nEOF", 'T="svcctl --owner probe"; "$T" launch',
+                'S=svcctl; "$S" --owner probe launch')
+
+    def test_blocked_before_process_runs(self):
+        for c in self.LAUNCHES:
+            calls, blocks = [], []
+            r = self.run_(c, calls=calls, blocks=blocks)
+            self.assertIsNotNone(r, c)
+            self.assertIn(self.MSG, r, c)
+            self.assertIn(self.WAYS, r, c)
+            self.assertEqual(calls, [], c)                   # 働く条件は調べない（名乗りだけで決まる）
+            self.assertEqual(blocks, [("app-running", "owner")], c)
+        r = self.run_("svcctl launch", env=dict(self.env, SVCCTL_OWNER="probe"))   # hook の環境の名乗り
+        self.assertIn(self.MSG, r or "")
+        self.assertIsNone(self.run_("svcctl --owner probe-2 launch"))             # 文のとおりに名乗れば通る
+        self.assertIsNone(self.run_("SVCCTL_OWNER=probe-2 svcctl launch"))
+        self.assertIsNone(self.run_("SVCCTL_OWNER=probe svcctl --owner probe-2 launch"))   # --owner が先
+
+    def test_blocked_while_running_with_this_reason(self):
+        self.launched(owner="probe")
+        for c in ("svcctl --owner probe quit", "SVCCTL_OWNER=probe svcctl deploy", "svcctl --owner probe launch"):
+            r = self.run_(c, process=True)
+            self.assertIn(self.MSG, r or "", c)
+            self.assertNotIn("働いている間", r, c)            # 名乗りの誤りの文だけ（重ねない）
+        self.assertIsNone(self.run_("svcctl --owner probe quit", session="s-probe", process=True))   # 本人は通る
+        # ほかの理由（保護したパスへの書き込み）は今までどおり重ねて出す
+        r = self.run_(f"svcctl --owner probe quit > {self.shared_dir}/x", process=True)
+        self.assertIn(self.MSG, r or "")
+        self.assertIn("働いている間", r)
+
+    def test_not_blocked_cases(self):
+        self.role("s-blank", None)
+        for c, s in (("svcctl --owner probe launch", "s-none"),          # 役割の記録が無い
+                     ("svcctl --owner probe launch", "s-blank"),         # ペインに role が無い
+                     ("svcctl launch", "s-p2"),                          # 名乗っていない
+                     ("svcctl --owner= launch", "s-p2"),
+                     ("svcctl --owner alice launch", "s-p2"),            # 役割の名前でない（人の名前など）
+                     ("svcctl --owner probe-2 launch", "s-p2"),          # 自分の役割
+                     ("svcctl launch --owner probe", "s-p2"),            # サブコマンドの後は名乗りでない
+                     ("echo svcctl --owner probe launch", "s-p2"),       # プログラムの呼び出しでない
+                     ("svcctl --owner probe launch --help", "s-p2"),     # 使い方を見るだけ
+                     ("svcctl --owner probe launch --dry-run", "s-p2"),  # allow_commands の形
+                     ("CLAUDE_GUARD_ALLOW=app-running svcctl --owner probe launch", "s-p2")):
+            self.assertIsNone(self.run_(c, session=s), (c, s))
+        self.assertIsNone(gh.evaluate({"tool_name": "Bash", "tool_input": {"command": "svcctl --owner probe launch"},
+                                       "cwd": str(self.real_home)}, self.env, fake_probe()))    # session_id が無い
+        gh.write_state(self.env, "app-running", "allow", 10, "e2e")       # 許可の間
+        self.assertIsNone(self.run_("svcctl --owner probe launch"))
+        gh.remove_state(self.env, "app-running", "allow")
+        self.write_cfg(same_role=False)                                   # 役割を見ない設定
+        self.assertIsNone(self.run_("svcctl --owner probe launch"))
+        self.write_cfg(guard_extra={"enabled": False})                    # 無効のガード
+        self.assertIsNone(self.run_("svcctl --owner probe launch"))
+        self.write_config(self.default_guards())                          # allow_owner の無い項目
+        self.assertIsNone(self.run_("svcctl --owner probe deploy"))
+
+    def test_coop_with_names_own_role(self):
+        # 共同作業の with の担当は自分の役割の名前を名乗るので、この検査で止まらない
+        self.launched(owner="probe", coop={"with": ["probe-2"], "until": time.time() + 600})
+        self.assertIsNone(self.run_("svcctl --owner probe-2 quit", process=True))
+        self.assertIsNone(self.run_("SVCCTL_OWNER=probe-2 svcctl quit", process=True))
+        self.assertIsNone(self.run_("svcctl --owner probe quit", session="s-probe", process=True))
+
+    def test_flag_and_lock(self):
+        # 旗・ロックの間も名乗りの誤りは止める。旗は全員を止めるので、block の形には旗の理由も重ねる
+        gh.write_state(self.env, "app-running", "on", 10, "maintenance")
+        r = self.run_("svcctl --owner probe launch")
+        self.assertIn(self.MSG, r or "")
+        self.assertNotIn("働いている間", r)
+        r = self.run_("svcctl --owner probe quit")
+        self.assertIn(self.MSG, r or "")
+        self.assertIn("働いている間", r)
+        self.assertIsNotNone(self.run_("svcctl --owner probe-2 quit"))    # 名乗りが正しくても旗で止まる
+        self.assertIsNone(self.run_("svcctl --owner probe-2 launch"))
+        gh.remove_state(self.env, "app-running", "on")
+        self.assertTrue(gh.acquire(self.env, "app-running", 10, "deploy", "s-p2")[0])   # ロックの持ち主は止めない
+        self.assertIsNone(self.run_("svcctl --owner probe launch"))
+
+    def test_one_way_config(self):
+        self.write_cfg(env=None)
+        r = self.run_("svcctl --owner probe launch")
+        self.assertIn("サブコマンドより前に `--owner probe-2` を付けてください", r or "")
+        self.assertNotIn("環境変数", r)
+        self.write_cfg(option=None)
+        r = self.run_("SVCCTL_OWNER=probe svcctl launch")
+        self.assertIn("環境変数 SVCCTL_OWNER=probe-2 を前に付けてください", r or "")
+        self.assertNotIn("--owner", r)
+
+    def test_role_from_roster(self):
+        # 役割の名前は名簿からも読む（claude-state に記録の無い役割）
+        roster = self.run_dir / "roster"
+        roster.mkdir()
+        (roster / "roster.json").write_text(json.dumps({"sessions": {"other-role": {}}}))
+        env = dict(self.env, CLAUDE_ROSTER_DIR=str(roster))
+        r = self.run_("svcctl --owner other-role launch", env=env)
+        self.assertIn("名乗った owner other-role は、このセッションの役割 probe-2 と違います", r or "")
+
+    def test_open_unless_owned_still_checks_name(self):
+        # 占有でないゲーム（open_unless_owned）でも、別の役割の名前の名乗りは止める（起動の時点がこれに当たる）
+        self.write_cfg(open_unless_owned=True)
+        self.assertIn(self.MSG, self.run_("SVCCTL_OWNER=probe svcctl quit", process=True) or "")
+        self.assertIsNone(self.run_("SVCCTL_OWNER=alice svcctl quit", process=True))
+        self.assertIsNone(self.run_("svcctl quit", process=True))
+        self.assertIsNone(self.run_("SVCCTL_OWNER=probe svcctl quit", session="s-none", process=True))   # 役割が分からない
 
 
 class Robustness(Base):

@@ -36,11 +36,15 @@ PreToolUse hook（Bash / Edit / Write / NotebookEdit）から呼ぶ。判定は 
     旗・ロックの間は使わない。paths（書き込み・git）は共同作業でも止める。期限が切れた・形の誤りの印が残っている間は
     「ユーザーがいる」扱いで、owner も with も通さない（coop end でキーが消えるか、ゲームが終わって pid が違えば元に戻る）
   - allow_owner の "open_unless_owned": true（既定 false）: 「占有」（記録が生きていて、owner が役割の名前 =
-    担当の e2e）でないゲームでは、その項目の命令をだれのものでも止めない（名乗り・役割・共同作業の印を見ない）。
+    担当の e2e）でないゲームでは、その項目の命令をだれのものでも止めない（名乗り・役割・共同作業の印を見ない。
+    ただし下の「別の役割の名前の名乗り」は止める）。
     占有のゲームは上の照合のまま（coop の印は占有かどうかに使わない）。block の項目に "owner_only": true を付けた
     サブコマンドは、占有でなくても上の照合（owner と生きている共同作業の with だけ。人が起動したゲームでは with の
     ほかは止まる）。役割の名前が 1 つも読めないときは owner のある記録を占有とみなす。旗・ロックの間と、
     process の無いガードでは使わない。paths（書き込み・git）は変わらず止める
+  - 別の役割の名前の名乗り: same_role の allow_owner の項目のプログラムを、役割の名前（known_roles）で、
+    セッションの役割と違う名前を名乗って呼べば、働いていなくても止める（別の役割の名前で起動すると、起動した
+    本人が自分で止められなくなるため）。無効のガード・CLAUDE_GUARD_ALLOW・許可・allow_commands の形では止めない
 """
 import json
 import os
@@ -1516,6 +1520,17 @@ def claimed_owner(owner_spec, words, assigns, vars_, exported, value_opts):
     return None
 
 
+def owner_ways(o, who):
+    """allow_owner の名乗り方の文の部品（「…を付け」の形）。設定にある名乗り方だけ（片方しか無ければその片方）。"""
+    ways = []
+    if o["option"]:
+        # option はサブコマンドより前だけを読む（末尾に付けて、また止まる形を避ける）
+        ways.append(f"サブコマンドより前に `{o['option']} {who}` を付け")
+    if o["env"]:
+        ways.append(f"環境変数 {o['env']}={who} を前に付け")
+    return ways
+
+
 def _shell_c(args):
     """bash -c / -lc / -ec などの中身の文字列。無ければ None。"""
     for i, a in enumerate(args):
@@ -1541,8 +1556,10 @@ class Analyzer:
         self.local = set()                        # このコマンドの中で代入した変数（コマンドの位置の $T を語に分ける）
         self.allowed = set()                      # export CLAUDE_GUARD_ALLOW=... の後
         self.reasons = []
+        self.mismatches = []                      # 別の役割の名前を名乗った呼び出し（働いているかによらず止める）
         self.depth = depth
         self._paths, self._cmds = [], []          # 単純なコマンド 1 つ分の理由（書き込み / コマンドの形）
+        self._mis = []                            # 単純なコマンド 1 つ分の名乗りの誤り
 
     def path(self, word, base=None):
         return resolve(_expand(word, self.vars), base or self.cwd, self.home)
@@ -1553,6 +1570,12 @@ class Analyzer:
     def add(self, what):
         if what not in self._paths:
             self._paths.append(what)
+
+    def add_mismatches(self, sub):
+        """bash -c の中身などを読んだ子の名乗りの誤りを、このコマンドのものにする（前に付けた許可で外れるよう）。"""
+        for m in sub.mismatches:
+            if m not in self._mis:
+                self._mis.append(m)
 
     def child(self):
         """bash -c の中身・コマンド置換・ヒアドキュメントの本文を読む Analyzer（変数と cwd を引き継ぐ）。"""
@@ -1597,6 +1620,9 @@ class Analyzer:
                     for r in sub.run(self.subs[n][0]):
                         if r not in self.reasons:
                             self.reasons.append(r)
+                    for m in sub.mismatches:
+                        if m not in self.mismatches:
+                            self.mismatches.append(m)
             if SUB_LINE.fullmatch(w) or (SUB_LINE.search(w) and not SUB_LINE.sub("", w).strip()):
                 continue
             out.append(SUB_IN_WORD.sub(lambda m: self.subs[int(m.group(1))][1] if int(m.group(1)) < len(self.subs)
@@ -1626,35 +1652,42 @@ class Analyzer:
         # どちらかが止める形なら止める（S="/opt/my tools/svcctl"; "$S" deploy を見逃さない）
         alt, alt_more = _unwrap(raw, split=False)
         alt = _unmark(alt)
-        self._paths, self._cmds = [], []
+        self._paths, self._cmds, self._mis = [], [], []
         for r in redirs:
             if self.protected(r):
                 self.add(f"保護したパスへのリダイレクト（> {r}）")
-        cmds = []
+        cmds, mis = [], []
         if alt != rest and alt:
             saved = (self.cwd, dict(self.vars), set(self.allowed), set(self.exported), set(self.local))
             self.command(alt, dict(assigns, **alt_more))
             self.stdin_bodies(alt, bodies)     # "$S" <<'EOF'（S が空白入りの bash）の本文も読む
             self.cwd, self.vars, self.allowed, self.exported, self.local = saved   # 状態（cd・export）は分けた形のだけ残す
             cmds = self.allowed_cmds(alt)
-        self._cmds = []
+            mis = self.allowed_cmds(alt, self._mis)
+        self._cmds, self._mis = [], []
         if rest:
             self.command(rest, assigns)
             self.stdin_bodies(rest, bodies)
         cmds += [c for c in self.allowed_cmds(rest) if c not in cmds]
+        mis += [m for m in self.allowed_cmds(rest, self._mis) if m not in mis]
         if self.lets_through(self.allowed | allow_names(assigns.get(ALLOW_ENV))):
             return
         for r in self._paths + cmds:
             if r not in self.reasons:
                 self.reasons.append(r)
+        for m in mis:
+            if m not in self.mismatches:
+                self.mismatches.append(m)
 
-    def allowed_cmds(self, rest):
-        """いまの self._cmds から、allow_commands に当たる形の理由を外したもの。
+    def allowed_cmds(self, rest, found=None):
+        """いまの self._cmds（か found）から、allow_commands に当たる形の理由を外したもの。
 
-        allow_commands はコマンドの形の理由だけを消す（git push --dry-run > <保護したパス> は止める）。"""
-        if self._cmds and rest and any(match_entry(e, rest, abbrev=False) for e in self.guard["allow_commands"]):
+        allow_commands はコマンドの形の理由だけを消す（git push --dry-run > <保護したパス> は止める）。
+        名乗りの誤り（found に self._mis を渡す）も、例外として通す形なら同じく外す。"""
+        found = self._cmds if found is None else found
+        if found and rest and any(match_entry(e, rest, abbrev=False) for e in self.guard["allow_commands"]):
             return []
-        return list(self._cmds)
+        return list(found)
 
     def stdin_bodies(self, words, bodies):
         """bash <<'EOF' … や ssh host <<'EOF' … は、本文をコマンドとして動かす。本文を bash -c の中身と同じに読む。"""
@@ -1668,6 +1701,7 @@ class Analyzer:
                 sub = self.child()
                 for r in sub.run(self.subs[n][0]):
                     self.add(r)
+                self.add_mismatches(sub)
 
     def command(self, words, assigns):
         name = os.path.basename(words[0])
@@ -1702,9 +1736,15 @@ class Analyzer:
                 sub = self.child()
                 for r in sub.run(inner):
                     self.add(r)
+                self.add_mismatches(sub)
                 return
         for e in self.guard["commands"]:
+            mis = self.role_mismatch(e, words, assigns)
+            if mis and mis not in self._mis:
+                self._mis.append(mis)
             hit = match_entry(e, words)
+            if hit and mis and self.ctx.owner_ok:
+                continue                        # 名乗りの誤りの文だけで止める（正しく名乗れば例外の照合に進む）
             if hit and not self.owner_passes(e, words, assigns):
                 note = self.stale_coop(e) or self.owner_hint(e, words, assigns) or self.open_note(e)
                 hit = f"{hit}（{note}）" if note else hit
@@ -1740,6 +1780,27 @@ class Analyzer:
         if o["same_role"]:
             return self.ctx.role() == claimed     # 役割が分からないセッションは通さない（今までどおり止める）
         return True
+
+    def role_mismatch(self, entry, words, assigns):
+        """allow_owner（same_role）の項目のプログラムの呼び出しが、このセッションと別の役割の名前を名乗っていれば、
+        その断りの文。ガードが働いているかによらず止める（evaluate）。
+
+        別の役割の名前で起動すると、起動の記録の owner がその名前になり、same_role の照合では起動した本人の命令が
+        どれも通らなくなる（自分で止められなくなる）ため、起動の時点で止める。名乗りが役割の名前でない（人の名前など）・
+        役割が分からない・名乗っていないときは今までどおり。教えるのはこのセッション自身の役割だけ。"""
+        kind, spec = entry
+        o = spec.get("allow_owner") if kind == "program" else None
+        if not o or not o["same_role"] or not spec["program"].search(normalize(words)[0]):
+            return None
+        claimed = claimed_owner(o, words, assigns, self.vars, self.exported, spec["value_options"])
+        if not claimed:
+            return None
+        role = self.ctx.role()
+        if not role or role == claimed or claimed not in self.ctx.roles():
+            return None
+        return (f"名乗った owner {claimed} は、このセッションの役割 {role} と違います（別の役割の名前で起動したものは、"
+                f"このセッションから止められなくなるため、起動でない命令も含めて、ガードが働いていなくても止めます）。"
+                + "るか、".join(owner_ways(o, role)) + "てください")
 
     def unowned(self, o):
         """open_unless_owned の例外で、ゲームが占有でないか（True なら、owner_only の項目のほかは止めない）。
@@ -1806,13 +1867,7 @@ class Analyzer:
                 who, head = role, f"共同作業の担当に {role}（このセッションの役割）が入っています。"
             else:
                 return None
-        ways = []                                 # 設定にある名乗り方だけ（片方しか無ければその片方）
-        if o["option"]:
-            # option はサブコマンドより前だけを読む（末尾に付けて、また止まる形を避ける）
-            ways.append(f"サブコマンドより前に `{o['option']} {who}` を付け")
-        if o["env"]:
-            ways.append(f"環境変数 {o['env']}={who} を前に付け")
-        return head + "るか、".join(ways) + "れば通ります。"
+        return head + "るか、".join(owner_ways(o, who)) + "れば通ります。"
 
     def writes(self, name, args, assigns):
         if name == "git":
@@ -2262,8 +2317,10 @@ def active(guard, env, probe=Probe, now=None, assume=False, notes=None):
 
 # ---- 判定 ------------------------------------------------------------------
 
-def find_reasons(guard, tool, tool_input, cwd, env, session=None, owner_ok=True, now=None):
-    """1 つのガードについて、止める候補の理由のリスト（働いているかは見ない）。owner_ok は allow_owner を使うか。"""
+def find_reasons(guard, tool, tool_input, cwd, env, session=None, owner_ok=True, now=None, mismatches=None):
+    """1 つのガードについて、止める候補の理由のリスト（働いているかは見ない）。owner_ok は allow_owner を使うか。
+
+    mismatches（リスト）を渡せば、別の役割の名前を名乗った呼び出しの文を足す（働いているかによらず止めるもの）。"""
     if tool in FILE_TOOLS:
         roots = Roots(guard["paths"])
         p = tool_input.get(FILE_TOOLS[tool]) or tool_input.get("file_path") or tool_input.get("notebook_path")
@@ -2276,7 +2333,11 @@ def find_reasons(guard, tool, tool_input, cwd, env, session=None, owner_ok=True,
         cmd = tool_input.get("command")
         if not isinstance(cmd, str) or not cmd.strip():
             return []
-        return Analyzer(guard, cwd, env, ctx=Context(env, session, owner_ok, now)).run(cmd)
+        a = Analyzer(guard, cwd, env, ctx=Context(env, session, owner_ok, now))
+        reasons = a.run(cmd)
+        if mismatches is not None:
+            mismatches.extend(a.mismatches)
+        return reasons
     return []
 
 
@@ -2499,7 +2560,7 @@ def reason_text(guard, condition, flag_reason, reasons):
 def evaluate(data, env, probe=Probe, now=None, path=None, assume=False, blocks=None):
     """hook の入力（dict）から、止める理由（文字列）か None（通す）を返す。
 
-    blocks（リスト）を渡せば、止めたものごとに (ガードの名前, "path" | "command" | "loop") を足す（記録用）。"""
+    blocks（リスト）を渡せば、止めたものごとに (ガードの名前, "path" | "command" | "loop" | "owner") を足す（記録用）。"""
     tool = data.get("tool_name")
     tool_input = data.get("tool_input")
     if not isinstance(tool, str) or not isinstance(tool_input, dict):
@@ -2528,11 +2589,22 @@ def evaluate(data, env, probe=Probe, now=None, path=None, assume=False, blocks=N
         if session and flag and flag.get("owner") == session:
             continue                      # ロックの持ち主（デプロイしている本人）は、このガードでは止めない
         # 旗・ロックは「全員を止める」。allow_owner（起動した担当の例外）は process だけで働いているときに使う
-        reasons = find_reasons(g, tool, tool_input, cwd, env, session, owner_ok=not flag, now=now)
-        if not reasons:
+        mismatches = []
+        reasons = find_reasons(g, tool, tool_input, cwd, env, session, owner_ok=not flag, now=now,
+                               mismatches=mismatches)
+        if not reasons and not mismatches:
             continue                      # 止める候補が無ければ、働く条件も調べない（pgrep を呼ばない）
         if read_state(env, g["name"], "allow", now) or read_state(env, "all", "allow", now):
             continue                      # 許可を先に見る（許可の間は pgrep を呼ばない）
+        if mismatches:
+            # 別の役割の名前を名乗った呼び出しは、働いているかによらず止める（起動の時点で止めないと、起動した
+            # 本人が自分で止められなくなる）。働く条件は調べない
+            texts.append(f"{TAG} ガード「{g['name']}」: " + "。".join(mismatches[:3])
+                         + (" ほか" if len(mismatches) > 3 else "") + "。")
+            if blocks is not None:
+                blocks.append((g["name"], "owner"))
+        if not reasons:
+            continue
         condition, flag_reason = active(g, env, probe, now, assume)
         if not condition:
             continue
