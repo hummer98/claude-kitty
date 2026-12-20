@@ -1732,7 +1732,8 @@ class Live(unittest.TestCase):
         for name, body in (("claude", FAKE_CLAUDE), ("kitten", FAKE_KITTEN)):
             (d / "bin" / name).write_text(body)
             (d / "bin" / name).chmod(0o755)
-        (d / "config.json").write_text(json.dumps({"view": {"left": "lead", "guard": []}}))
+        # 段の数の上限は明示で外す（名簿の段組みのまま開く試験のため）。既定の 2 は max_rows の試験で見る
+        (d / "config.json").write_text(json.dumps({"view": {"left": "lead", "max_rows": None, "guard": []}}))
         self.log = d / "claude.log"
         self.klog = d / "kitten.log"
         self.env = dict(os.environ, CLAUDE_SESSIONS_DIR=str(d / "sessions"), XDG_RUNTIME_DIR=str(d / "rt"),
@@ -1891,7 +1892,7 @@ json.dump({{"waiter_pid": pid, "wait_id": {SID_A!r}, "session_id": {SID_A!r}, "c
         self.roster("save", ok=(1,))
 
     def test_save_writes_leads_with_view_leads(self):
-        (self.d / "config.json").write_text(json.dumps({"view": {"left": "lead", "guard": [], "leads": ["lead-b"]}}))
+        (self.d / "config.json").write_text(json.dumps({"view": {"left": "lead", "max_rows": None, "guard": [], "leads": ["lead-b"]}}))
         tabs = [{"id": 1, "title": "main", "windows": [win(1, "lead", []), win(2, "a", [])],
                  "groups": [{"id": 1, "windows": [1]}, {"id": 2, "windows": [2]}],
                  "layout_state": {"class": "Splits", "pairs": self.pairs([1, 2])}},
@@ -2177,9 +2178,31 @@ json.dump({{"waiter_pid": pid, "wait_id": {SID_A!r}, "session_id": {SID_A!r}, "c
         self.assertIn("並べ直す: claude-view rows 'a/b/c'", self.roster("restore", "--dry-run").stdout)
 
     def test_restore_partial_without_max_rows_keeps_three_rows(self):
+        # 明示の null は上限なし（名簿の 3 段のまま）
         self.three_row_roster()
         self.write_ls([win(1, "lead", []), win(2, "a", [])])
         self.assertIn("並べ直す: claude-view rows 'a/b/c'", self.roster("restore", "--dry-run").stdout)
+
+    def drop_max_rows(self):
+        cfg = json.loads((self.d / "config.json").read_text())
+        cfg["view"].pop("max_rows", None)
+        (self.d / "config.json").write_text(json.dumps(cfg))
+
+    def test_restore_partial_default_max_rows_is_two(self):
+        # view.max_rows を書かなければ 2: 名簿の 3 段を 2 段に切り直す
+        self.three_row_roster()
+        self.write_ls([win(1, "lead", []), win(2, "a", [])])
+        self.drop_max_rows()
+        self.assertIn("並べ直す: claude-view rows 'a,b/c'", self.roster("restore", "--dry-run").stdout)
+
+    def test_restore_new_kitty_default_max_rows_is_two(self):
+        # kitty ごと開くときも既定は 2 段: 統括のタブを 2 段に、統括のいないタブも 2 段までに組む
+        self.drop_max_rows()
+        out, text = self.launch_restore([{"title": "main", "roles": ["lead", "a", "b", "x"], "rows": [["a"], ["b"], ["x"]]},
+                                         {"title": "standby", "roles": ["c", "s1", "s2", "s3"]}])
+        self.assertIn("並べ直す: claude-view rows 'c,a/b,x'", out)
+        st = launch_shape(tab_lines(text, "standby"))
+        self.assertEqual([x[0] for x in st if isinstance(x, tuple)], ["s1", "s3", "s2"])
 
     def test_wake_cuts_to_max_rows(self):
         roster = plain_roster([{"title": "main", "roles": ["lead", "a", "b"], "rows": [["a"], ["b"]]},
@@ -2190,6 +2213,8 @@ json.dump({{"waiter_pid": pid, "wait_id": {SID_A!r}, "session_id": {SID_A!r}, "c
         self.write_stacked_ls(["a", "b"])
         self.assertIn("並べ直す: claude-view rows 'a/b/c'", self.roster("wake", "c", "--dry-run").stdout)
         self.max_rows_config()
+        self.assertIn("並べ直す: claude-view rows 'a,b/c'", self.roster("wake", "c", "--dry-run").stdout)
+        self.drop_max_rows()  # 書かなければ 2
         self.assertIn("並べ直す: claude-view rows 'a,b/c'", self.roster("wake", "c", "--dry-run").stdout)
 
     def test_restore_new_kitty_cuts_to_max_rows(self):
@@ -2289,14 +2314,14 @@ json.dump({{"waiter_pid": pid, "wait_id": {SID_A!r}, "session_id": {SID_A!r}, "c
         self.assertIn("idle でない", r.stderr)
         # 保護するプロセス（view.guard）が動いているとき
         guarded = subprocess.Popen(["sleep", "61.234"]); self.procs.append(guarded)
-        (self.d / "config.json").write_text(json.dumps({"view": {"left": "lead", "guard": ["^sleep 61\\.234"]}}))
+        (self.d / "config.json").write_text(json.dumps({"view": {"left": "lead", "max_rows": None, "guard": ["^sleep 61\\.234"]}}))
         f = self.d / "sessions" / f"{front}.json"
         f.write_text(json.dumps(dict(json.loads(f.read_text()), status="idle")))
         r = self.roster("restart", "a", ok=(2,))
         self.assertIn("保護するプロセス", r.stderr)
         guarded.kill(); guarded.wait()
         # claude-wait から開かれていない claude（親が違う）は止めない
-        (self.d / "config.json").write_text(json.dumps({"view": {"left": "lead", "guard": []}}))
+        (self.d / "config.json").write_text(json.dumps({"view": {"left": "lead", "max_rows": None, "guard": []}}))
         other = subprocess.Popen(["sleep", "60"]); self.procs.append(other)
         self.write_ls([win(1, "lead", []),
                        win(2, "a", [proc(other.pid, "python3", "claude-wait", "a", SID_A),
@@ -2439,7 +2464,7 @@ json.dump({{"waiter_pid": pid, "wait_id": {SID_A!r}, "session_id": {SID_A!r}, "c
         self.assert_untouched(host, front)
         # 保護するプロセスが動いていても、--dry-run は断らずに注意を出して計画を見せる（実行は断る）
         guarded = subprocess.Popen(["sleep", "61.345"]); self.procs.append(guarded)
-        (self.d / "config.json").write_text(json.dumps({"view": {"left": "lead", "guard": ["^sleep 61\\.345"]}}))
+        (self.d / "config.json").write_text(json.dumps({"view": {"left": "lead", "max_rows": None, "guard": ["^sleep 61\\.345"]}}))
         out = self.roster("restart", "a", "--dry-run", "--allow-bg").stdout
         self.assertIn("注意: 保護するプロセス", out)
         self.assertIn("続きは bbbbbbbb", out)
@@ -2754,7 +2779,7 @@ json.dump(roster.exit_payload(pid, {SID_A!r}, time.time()), open({str(self.d / '
         self.assertTrue(self.saved()["sessions"]["a"]["sleeping"])
 
     def set_view(self, **view):
-        (self.d / "config.json").write_text(json.dumps({"view": dict({"left": "lead", "guard": []}, **view)}))
+        (self.d / "config.json").write_text(json.dumps({"view": dict({"left": "lead", "max_rows": None, "guard": []}, **view)}))
 
     def a_pane(self):
         p, front = self.start_pane("a", SID_A, "opus")
@@ -2891,7 +2916,7 @@ json.dump(roster.exit_payload(pid, {SID_A!r}, time.time()), open({str(self.d / '
         self.assertIn("lead", self.saved()["sessions"])
 
     def test_sleep_refuses_lead_pinned_and_busy(self):
-        cfg = {"view": {"left": "lead", "guard": [], "pinned": ["b"]}}
+        cfg = {"view": {"left": "lead", "max_rows": None, "guard": [], "pinned": ["b"]}}
         (self.d / "config.json").write_text(json.dumps(cfg))
         (self.d / "status").write_text("busy")
         p, front = self.start_pane("a", SID_A, "opus")

@@ -10,7 +10,8 @@
   claude-view swap A B               A と B の位置を入れ替える（片方が standby なら、もう片方と交代）
   claude-view equalize [--balance]   いまの配置のまま等分割にそろえる。--balance は段の数を保ったまま段ごとの
                                      人数もそろえる（読む順に並べて段の数で切り直す。6/4 → 5/5、余りは上の段から）。
-                                     設定の view.max_rows があれば、段の数がそれを超えたときだけ max_rows 段に切り直す
+                                     段の数が設定の view.max_rows（書かなければ 2、null で上限なし）を超えたときだけ
+                                     max_rows 段に切り直す
   claude-view equalize [--balance] --window WINDOW_ID
                                      WINDOW_ID のペインのいるタブを並べ直し、最後に入力先をそのペインへ戻す。
                                      kitty.conf の map から `… equalize --balance --window @active-kitty-window-id`

@@ -457,10 +457,12 @@ class StackCli(unittest.TestCase):
 
     def test_right_side_insert_keeps_row_count(self):
         # 限界の記録【ソース】: 左の列の数が右側の数以上になると、kitty は右側に入れる。右側が 1 人ずつの段の
-        # 上下の分割なら新しい段になり、--balance は段の数（3）を保って切り直す（2 段には戻らない）
+        # 上下の分割なら新しい段になり、--balance は段の数（3）を保って切り直す（view.max_rows が null のとき。
+        # 既定の 2 なら 2 段に切り直す）
         self.set_state(main=(1, 2, 3), standby=(6, 7), active=2,
                        pairs={"bias": 0.5, "one": 1, "two": {"horizontal": False, "one": 2, "two": 3}})
         self.unmaximize_after_add("dev-e", "dev-f")
+        self.conf.write_text(json.dumps({"view": {"guard": [], "max_rows": None}}))
         r = self.run_view("--dry-run", "equalize", "--balance")
         self.assertEqual(r.returncode, 0, r.stderr)
         # group の並びで先の dev-f が統括の列を割り、次の dev-e は右側の 2 段の下に新しい 3 段目として入る
@@ -468,6 +470,13 @@ class StackCli(unittest.TestCase):
         self.assertIn("段の人数をそろえた: dev-a,dev-b/dev-e/dev-f", r.stdout)
         brought = [x for x in r.stdout.splitlines() if x.startswith("bring ")]
         self.assertEqual(sorted(brought), sorted(f"bring dev-{c}" for c in "abef"))  # 誰も standby に落ちない
+        # view.max_rows を書かなければ 2 段に切り直す
+        self.conf.write_text(json.dumps({"view": {"guard": []}}))
+        r = self.run_view("--dry-run", "equalize", "--balance")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("段の人数をそろえた: dev-a,dev-b/dev-e,dev-f", r.stdout)
+        brought = [x for x in r.stdout.splitlines() if x.startswith("bring ")]
+        self.assertEqual(sorted(brought), sorted(f"bring dev-{c}" for c in "abef"))
 
     def test_no_notices_when_maximized_while_waiting_for_lock(self):
         # 1 回目の ls は解除のあとの splits（統括の列にペイン・pinned が先頭でない・段が偏る）で、ロックを取ったあとの

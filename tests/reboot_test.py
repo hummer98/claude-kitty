@@ -464,7 +464,8 @@ class Live(unittest.TestCase):
         self.sock.write_text("")
 
     def config(self, view):
-        (self.d / "config.json").write_text(json.dumps({"view": dict({"left": "lead", "guard": []}, **view)}))
+        # 段の数の上限は明示で外す（名簿の段組みのまま戻す試験のため）。既定の 2 は test_dry_run_plan_cuts_rows_to_max_rows で見る
+        (self.d / "config.json").write_text(json.dumps({"view": dict({"left": "lead", "guard": [], "max_rows": None}, **view)}))
 
     def spawn(self, argv, **kw):
         p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **kw)
@@ -605,6 +606,9 @@ class Live(unittest.TestCase):
         self.config({"max_rows": 2})
         out = self.reboot("--dry-run").stdout
         self.assertIn("段組み a,x / y", out)
+        # 書かなければ既定の 2
+        (self.d / "config.json").write_text(json.dumps({"view": {"left": "lead", "guard": []}}))
+        self.assertIn("段組み a,x / y", self.reboot("--dry-run").stdout)
         self.assertIsNone(self.kitty.poll())
 
     def test_refuses_when_someone_is_busy(self):

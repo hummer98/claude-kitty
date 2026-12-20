@@ -10,6 +10,8 @@ pinned は left と同じく常時表示にする役割（右側の 1 段目の�
 （claude-view equalize --window と hot が、そのタブにいる最初のものを左の列にする。既定は空）。restore は段のリストか "a,b/c" の形の文字列。guard は前面にあったら並べ替えない窓のプロセスの
 正規表現（pgrep -f に渡す）。既定は空で、そのときは前面の窓を調べない（KWin を呼ばない）。
 playtest_guard は claude-show が「人がテストプレイ中か」を見る claude-guard のガードの名前（既定 null = 見ない）。
+max_rows は claude-view equalize --balance と claude-roster の restore・wake・reboot の段の数の上限。書かなければ 2、
+null と書けば上限なし。
 """
 import json
 import os
@@ -18,8 +20,9 @@ from pathlib import Path
 
 from view import parse_rows
 
-# 既定値は kitty/example.session に合わせる
-DEFAULT_VIEW = {"left": "main", "pinned": [], "leads": [], "restore": [["dev-a"], ["dev-b"]], "guard": [], "max_rows": None}
+# 既定値は kitty/example.session に合わせる。max_rows は書かなければ 2（設定に書かない端末で、並べ直しが縦 3 段・4 段に
+# なっていたため）。上限なしは "max_rows": null と明示で書く（load_view_config は鍵があるかで「無い」と null を分ける）
+DEFAULT_VIEW = {"left": "main", "pinned": [], "leads": [], "restore": [["dev-a"], ["dev-b"]], "guard": [], "max_rows": 2}
 
 
 def config_path(env):

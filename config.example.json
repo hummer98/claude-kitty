@@ -4,7 +4,8 @@
     "pinned": [],
     "leads": [],
     "restore": [["dev-a"], ["dev-b"]],
-    "guard": []
+    "guard": [],
+    "max_rows": 2
   },
   "state": {
     "base_background": "#232627",
