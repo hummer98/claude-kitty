@@ -6,6 +6,14 @@
 
 ## [Unreleased]
 
+### 変更
+
+- `claude-roster sleep`: タブごとの統括（`view.leads` に書いた役割）を、統括（`view.left`）と同じく断る（exit 3。文は「タブごとの統括（view.leads）なので寝かせない」）。寝かせると、そのタブの役割への知らせの回し先と並べ方の基準が無くなるため。`--force` を付ければ今までどおり寝かせる（`view.left`・`view.pinned` は今までどおり `--force` でも断る）。`--dry-run` も同じ判定で断る。いまどのタブの統括かは見ず、`view.leads` に書いてあれば断る。`view.leads` の無い端末と、restart・reboot・wake の動きは変わらない（[docs/roster.md](docs/roster.md#sleep--wake)）。
+
+### 修正
+
+- `claude-roster` の `restore`・`wake`（動いている kitty に欠けた役割を足すとき）と `fork`: 行き先のタブの題に待受中の印（`● `）が付いていても、そのタブに足すようにした。印の付いた題を別の題とみて、同じ題の新しいタブを作っていたため（たとえば `● standby` があるのに、もう 1 つ `standby` を作った）。行き先のタブは `kitten @ ls` で見つけたタブの id で当てる（前は題の正規表現）。同じ題（印を外して）のタブが複数あるときは、印の無いタブ、その中では `kitten @ ls` の順で最初のタブ。印の無いタブへの足し方は変わらない。
+
 ## [0.9.20] - 2026-12-20
 
 ### 追加

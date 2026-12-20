@@ -37,6 +37,8 @@ def strip_mark(title):
         title = title[len(MARK):]
     return title
 
+
+
 VERSION = 1
 SID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 # claude-view rows の "a,b/c" に入れるので、区切りや空白を含む名前は扱わない
@@ -47,6 +49,35 @@ SIG_KEYS = ("session_id", "cwd", "model", "name", "kind", "absent_since", "sleep
 SLEEP_KEYS = ("sleeping", "slept_at", "sleep_place")
 SHELLS = {"bash", "zsh", "sh", "dash", "fish"}  # 閉じてよいペインの前面（claude が終わってシェルだけが残った）
 NEXT_MAX_AGE = 300  # 続きの指示のファイルの有効期限（秒）。止められなかったあと、後で /exit したときに勝手に再開しないように
+
+
+def tab_matches(osw_list):
+    """動いている kitty のタブの題（印を外したもの）→ そのタブに当てる kitten @ launch の --match（id:<タブの id>）。
+
+    題の文字で当てると、印の付いたタブ（「● standby」）が見つからず、同じ題の新しいタブを作ってしまうので、
+    ls で見つけたタブの id で当てる。同じ題のタブが複数あれば、印の無いタブを先に（印を見ずに題で当てていた
+    ころと同じタブ）、その中では ls の順で最初のタブ。"""
+    out, marked = {}, {}
+    for osw in osw_list or []:
+        for tab in osw.get("tabs", []):
+            if tab.get("id") is None:
+                continue
+            raw = tab.get("title") or ""
+            title = strip_mark(raw)
+            into = out if raw == title else marked
+            into.setdefault(title, f"id:{tab['id']}")
+    for title, match in marked.items():
+        out.setdefault(title, match)
+    return out
+
+
+def launched_tab_match(stdout, tab_title):
+    """--type=tab で開いたタブに、続けて足すときの --match。kitten @ launch が出す新しいペインの id から
+    そのペインのタブ（window_id:）で当てる。id が読めなければ題で当てる（開いた直後のタブには印が無い）。"""
+    text = (stdout or "").strip()
+    if text.isdigit():
+        return f"window_id:{text}"
+    return f"title:^{re.escape(tab_title)}$"
 
 
 def valid_sid(sid):
@@ -827,17 +858,19 @@ def session_file(roster, launch, wait_cmd, header="", pinned=(), max_rows=None):
     return "\n".join(lines) + "\n"
 
 
-def launch_args(role, entry, wait_cmd, tab_title, tab_exists, command=None):
+def launch_args(role, entry, wait_cmd, tab_title, tab_match, command=None):
     """動いている kitty に 1 人足す kitten @ launch の引数（フォーカスは動かさない）。
 
+    tab_match: 足す先のタブがあればその --match（tab_matches・launched_tab_match）。無ければ None で、
+    tab_title の新しいタブを作る。
     command: ペインで動かすコマンド（argv）。省けば pane_command（claude-wait で resume）。"""
     args = ["launch", "--keep-focus", "--title", role, "--var", f"role={role}"]
     if entry.get("slot"):
         args += ["--var", f"slot={entry['slot']}"]
     if entry.get("cwd"):
         args += ["--cwd", entry["cwd"]]
-    if tab_exists:
-        args += ["--type=window", "--match", f"title:^{re.escape(tab_title)}$", "--location=hsplit"]
+    if tab_match:
+        args += ["--type=window", "--match", tab_match, "--location=hsplit"]
     else:
         args += ["--type=tab", "--tab-title", tab_title]
     return args + (list(command) if command is not None else pane_command(role, entry, wait_cmd))
@@ -1255,17 +1288,21 @@ def add_forked(roster, new, entry):
 
 # ---- sleep / wake ----------------------------------------------------------
 
-def sleep_refusal(role, left, pinned, entry, pane, session_json, state_word, force=False):
+def sleep_refusal(role, left, pinned, entry, pane, session_json, state_word, force=False, leads=()):
     """寝かせてよいか。だめなら理由（文字列）、よければ None。
 
     entry: その時点の名簿の項目（いまの kitty から作ったもの。ペインが無ければ前の名簿の項目）。
-    pane: pane_session() の結果（ペインが無ければ None）。force: idle の確認を省く。
+    pane: pane_session() の結果（ペインが無ければ None）。force: idle の確認と、leads を断るのを省く。
+    leads（view.leads）: タブごとの統括。そのタブの知らせの回し先と並べ方の基準が無くなるので、view.left と同じく断る。
+    ただし force で通す（view.left・view.pinned は force でも断る）。いまどのタブの統括かは見ず、書いてあれば断る。
     ペインが無い役割（absent）は、止めるものが無いので名簿に印を付けるだけ（ID があれば）。
     """
     if role == left:
         return f"{role} は統括（view.left）なので寝かせない"
     if role in (pinned or ()):
         return f"{role} は常時表示（view.pinned）なので寝かせない（設定から外してから）"
+    if role in (leads or ()) and not force:
+        return f"{role} はタブごとの統括（view.leads）なので寝かせない（--force で寝かせる）"
     if not entry:
         return f"{role} は名簿にもいまの kitty にもいない"
     if entry.get("sleeping") and pane is None:

@@ -6,7 +6,8 @@
                                                     名簿の役割のうち、kitty にいないものを開いて並べ直す
   claude-roster restart ROLE [--model M] [--cwd DIR] 1 人を起動し直す（idle か、何も実行せず人の返事を待っている待受中のときだけ。
                                                     保護するプロセスが動いている間はしない）
-  claude-roster sleep ROLE [--force] [--dry-run]    1 人を寝かせる（claude を止めてペインを閉じ、名簿に残す。idle のときだけ）
+  claude-roster sleep ROLE [--force] [--dry-run]    1 人を寝かせる（claude を止めてペインを閉じ、名簿に残す。idle のときだけ。
+                                                    view.left・view.pinned・view.leads の役割は断る。view.leads だけ --force で通る）
   claude-roster wake ROLE [--dry-run]               寝かせた役割を開き直し、同じ会話を resume する
   claude-roster fork SRC NEW [--cwd DIR] [--model M] [--prompt TEXT | --prompt-file FILE] [--dry-run] [--force]
                                                     SRC の会話を分けて（--fork-session）、NEW のペインで開く（SRC は idle か、restart と同じ待受中の
@@ -531,7 +532,8 @@ def restore(args, view, conf, rost):
     if not launch:
         print("欠けている役割は無い")
         return 0, launch, skipped
-    tabs = {t["title"] for osw in data for t in osw.get("tabs", [])}
+    # 題は印（「● 」）を外して比べ、タブの id で当てる（印つきのタブに当たらず、同じ題のタブを作らないように）
+    tabs = R.tab_matches(data)
     # 並べ直しが走るとき（統括とそのタブがあるとき）だけ、常時表示（view.pinned）を standby に入れて前に出す。
     # 走らないのに standby へ入れると、名簿のタブにも出ず見えなくなる
     rearrange = bool((left in present or left in launch) and main)
@@ -539,13 +541,16 @@ def restore(args, view, conf, rost):
     for role in launch:
         # 統括は名簿の統括のタブ（無ければ新しいタブ）へ。ほかは standby に入れて claude-view rows で前に出す
         title = (main["title"] or "main") if role == left and main else R.target_tab(rost, role, pins)
-        a = R.launch_args(role, rost["sessions"][role], wait_cmd, title, title in tabs)
+        a = R.launch_args(role, rost["sessions"][role], wait_cmd, title, tabs.get(title))
         print("足す: " + role + (f"（タブ {title}）"))
         if args.dry_run:
             print("  kitten @ " + " ".join(a))
-            continue
-        kitten(sock, *a)
-        tabs.add(title)
+            r = None
+        else:
+            r = kitten(sock, *a)
+        if title not in tabs:
+            # 開いたタブに、同じタブの役を続けて足す（--dry-run では新しいペインの id が無いので題で見せる）
+            tabs[title] = R.launched_tab_match(r.stdout if r else "", title)
     if rearrange and any(r in launch for row in main.get("rows", []) for r in row):
         keep = present | set(launch)
         rows = R.restore_rows(main["rows"], keep, [p for p in pins if p in keep], view.get("max_rows"))
@@ -797,8 +802,9 @@ def sid_live(sid):
 
 def cmd_sleep(args, view, conf):
     left, role = view["left"], args.role
-    if role == left or role in view["pinned"]:
-        die(R.sleep_refusal(role, left, view["pinned"], None, None, None, ""), 3)
+    leads = view.get("leads") or ()
+    if role == left or role in view["pinned"] or (role in leads and not args.force):
+        die(R.sleep_refusal(role, left, view["pinned"], None, None, None, "", force=args.force, leads=leads), 3)
     if guard_running(view["guard"]):
         if not args.dry_run:
             die("保護するプロセス（view.guard。全画面のアプリなど）が動いているので止めない", 2)
@@ -833,7 +839,7 @@ def cmd_sleep(args, view, conf):
         sj = by_sid.get(pane["session_id"])
     sid = (pane or {}).get("session_id")
     why = R.sleep_refusal(role, left, view["pinned"], entry, pane, sj,
-                          state_word(sid) if sid and not args.force else "", force=args.force)
+                          state_word(sid) if sid and not args.force else "", force=args.force, leads=leads)
     if why:
         die(why, 3)
     if pane is None:
@@ -1090,8 +1096,8 @@ def cmd_fork(args, view, conf):
         config_dir = config_dir_of(pane["front_pid"])
     claude = R.claude_for(cwd, conf.get("claude")) or "claude"
     command = R.fork_command(src_sid, new, model, prompt, config_dir, claude)
-    tabs = {t["title"] for osw in data for t in osw.get("tabs", [])}
-    a = R.launch_args(new, {"cwd": cwd}, None, R.STANDBY, R.STANDBY in tabs, command=command)
+    tabs = R.tab_matches(data)  # 印つきの「● standby」にも足す（restore と同じ当て方）
+    a = R.launch_args(new, {"cwd": cwd}, None, R.STANDBY, tabs.get(R.STANDBY), command=command)
     print(f"{new}: {src} の会話（{src_sid[:8]}）を分けて、{cwd} / モデル {model or '既定'} で開く（{src} はそのまま）")
     for name, p, what in items:
         print(f"  {name}: {p}（{what}）")
@@ -1109,7 +1115,7 @@ def cmd_fork(args, view, conf):
         more = "…" if len(lines[0]) > 60 or len(lines) > 1 else ""
         print(f"  最初の文: {lines[0][:60]}{more}（{len(prompt)} 文字、{len(lines)} 行）")
         # 文そのものは出さない（長い・改行が入る）。打つ命令では <最初の文> に置き換えて見せる
-        shown = R.launch_args(new, {"cwd": cwd}, None, R.STANDBY, R.STANDBY in tabs,
+        shown = R.launch_args(new, {"cwd": cwd}, None, R.STANDBY, tabs.get(R.STANDBY),
                               command=R.fork_command(src_sid, new, model, "<最初の文>", config_dir, claude))
     print("  kitten @ " + shlex.join(shown))
     if args.dry_run:
@@ -1982,7 +1988,7 @@ def main(argv=None):
                    help="背景セッションの host も止める（背景に移った会話は claude stop <jobId> で、実物で確認した"
                         "（2026-12、linux）。ふつうの kind=bg の SIGTERM は実物では確認していない）")
     p = sub.add_parser("sleep", parents=[common]); p.add_argument("role")
-    p.add_argument("--force", action="store_true", help="idle の確認を省く")
+    p.add_argument("--force", action="store_true", help="idle の確認と、タブごとの統括（view.leads）を断るのを省く")
     p.add_argument("--timeout", type=float, default=30.0); p.add_argument("--dry-run", action="store_true")
     p.add_argument("--allow-bg", action="store_true", help="背景セッション（kind=bg）も止める（実物では確認していない）")
     p = sub.add_parser("wake", parents=[common]); p.add_argument("role"); p.add_argument("--dry-run", action="store_true")

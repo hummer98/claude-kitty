@@ -813,14 +813,44 @@ class Plan(unittest.TestCase):
         r = self.roster()
         self.assertEqual(R.target_tab(r, "a"), "standby")  # 統括のタブの役は standby に足して claude-view で出す
         self.assertEqual(R.target_tab(r, "e"), "standby")
-        a = R.launch_args("a", r["sessions"]["a"], "w", "standby", True)
+        a = R.launch_args("a", r["sessions"]["a"], "w", "standby", "id:2")
         self.assertEqual(a[:2], ["launch", "--keep-focus"])  # 入力先を動かさない
-        self.assertIn("title:^standby$", a)
+        self.assertEqual(a[a.index("--match") + 1], "id:2")
+        self.assertIn("--type=window", a)
         self.assertEqual(a[a.index("--cwd") + 1], "/a")
-        b = R.launch_args("a", r["sessions"]["a"], "w", "new tab", False)
+        b = R.launch_args("a", r["sessions"]["a"], "w", "new tab", None)
         self.assertIn("--type=tab", b)
         self.assertEqual(b[b.index("--tab-title") + 1], "new tab")
         self.assertNotIn("--match", b)
+
+    def test_tab_matches_ignores_mark(self):
+        # claude-state が題に「● 」を付けたタブも、印を外した題で見つけて id で当てる
+        osw = [{"tabs": [{"id": 1, "title": "main"}, {"id": 2, "title": R.MARK + "standby"},
+                         {"id": 3, "title": R.MARK + R.MARK + "dev"}]}]
+        m = R.tab_matches(osw)
+        self.assertEqual(m, {"main": "id:1", "standby": "id:2", "dev": "id:3"})
+        a = R.launch_args("a", {"cwd": "/a"}, "w", "standby", m.get("standby"))
+        self.assertNotIn("--type=tab", a)
+        self.assertEqual(a[a.index("--match") + 1], "id:2")
+
+    def test_tab_matches_plain_and_duplicates(self):
+        # 印の無い題はそのまま。同じ題が複数なら印の無いタブ、その中では ls の順で最初（OS の窓をまたいでも）
+        osw = [{"tabs": [{"id": 4, "title": R.MARK + "standby"}, {"id": 5, "title": "dev"}]},
+               {"tabs": [{"id": 6, "title": "standby"}, {"id": 7, "title": "standby"}, {"id": 8, "title": "dev"}]}]
+        self.assertEqual(R.tab_matches(osw), {"standby": "id:6", "dev": "id:5"})
+        osw2 = [{"tabs": [{"id": 4, "title": R.MARK + "standby"}, {"id": 9, "title": R.MARK + "standby"}]}]
+        self.assertEqual(R.tab_matches(osw2), {"standby": "id:4"})
+        # 空・None・id の無いタブ
+        self.assertEqual(R.tab_matches(None), {})
+        self.assertEqual(R.tab_matches([]), {})
+        self.assertEqual(R.tab_matches([{"tabs": [{"title": "x"}, {"id": 1, "title": None}]}]), {"": "id:1"})
+        self.assertNotIn("standby", R.tab_matches([{"tabs": [{"id": 1, "title": "main"}]}]))
+
+    def test_launched_tab_match(self):
+        # 開いたタブへ続けて足すときは、kitten @ launch が出した新しいペインの id でそのタブに当てる
+        self.assertEqual(R.launched_tab_match("17\n", "dev"), "window_id:17")
+        self.assertEqual(R.launched_tab_match("", "a.b"), "title:^a\\.b$")
+        self.assertEqual(R.launched_tab_match(None, "dev"), "title:^dev$")
 
     def test_check_roster(self):
         r = self.roster()
@@ -1263,6 +1293,15 @@ class Sleep(unittest.TestCase):
         self.assertIsNone(R.sleep_refusal("a", "lead", [], e, None, None, ""))
         self.assertIn("セッション ID も無い", R.sleep_refusal("a", "lead", [], {"session_id": None}, None, None, ""))
         self.assertIn("もう寝ている", R.sleep_refusal("a", "lead", [], dict(e, sleeping=True), None, None, ""))
+        # view.leads（タブごとの統括）: view.left と同じく断る。ただし force で通す（view.left・view.pinned は force でも断る）
+        self.assertIn("タブごとの統括（view.leads）", R.sleep_refusal("a", "lead", [], e, pane, sj, "idle", leads=["a"]))
+        self.assertIn("タブごとの統括", R.sleep_refusal("a", "lead", [], e, None, None, "", leads=("b", "a")))  # ペインが無くても
+        self.assertIsNone(R.sleep_refusal("a", "lead", [], e, pane, sj, "idle", force=True, leads=["a"]))
+        self.assertIsNone(R.sleep_refusal("a", "lead", [], e, pane, sj, "idle", leads=["b"]))
+        self.assertIsNone(R.sleep_refusal("a", "lead", [], e, pane, sj, "idle", leads=[]))
+        self.assertIsNone(R.sleep_refusal("a", "lead", [], e, pane, sj, "idle", leads=None))
+        self.assertIn("統括（view.left）", R.sleep_refusal("lead", "lead", [], e, pane, sj, "idle", force=True, leads=["lead"]))
+        self.assertIn("常時表示", R.sleep_refusal("a", "lead", ["a"], e, pane, sj, "idle", force=True, leads=["a"]))
 
     def test_exit_payload(self):
         text = json.dumps(R.exit_payload(42, SID_A, 1000.0))
@@ -1558,10 +1597,10 @@ class Fork(unittest.TestCase):
         self.assertIsNone(R.fork_entry("a", SID_A, "b", "/c", None, None, 1.0)["model_source"])
 
     def test_launch_args_command(self):
-        a = R.launch_args("bhp", {"cwd": "/r/bhp"}, None, "standby", True, command=["bash", "-lic", "x"])
+        a = R.launch_args("dev", {"cwd": "/r/dev"}, None, "standby", "id:2", command=["bash", "-lic", "x"])
         self.assertEqual(a[-3:], ["bash", "-lic", "x"])
-        self.assertIn("title:^standby$", a)
-        b = R.launch_args("bhp", {"cwd": "/r/bhp"}, None, "standby", False, command=["bash"])
+        self.assertIn("id:2", a)
+        b = R.launch_args("dev", {"cwd": "/r/dev"}, None, "standby", None, command=["bash"])
         self.assertIn("--type=tab", b)
 
 
@@ -1644,6 +1683,8 @@ if a[:1] == ["launch"] and os.environ.get("FAKE_LAUNCH_ADDS"):
     data = json.load(open(os.environ["FAKE_LS"]))
     data[0]["tabs"][-1]["windows"].append(json.load(open(os.environ["FAKE_LAUNCH_ADDS"])))
     json.dump(data, open(os.environ["FAKE_LS"], "w"))
+if a[:1] == ["launch"] and os.environ.get("FAKE_LAUNCH_WID"):
+    print(os.environ["FAKE_LAUNCH_WID"])  # 本物の kitten @ launch と同じく、開いたペインの id を出す
 if a[:1] == ["ls"] and os.environ.get("FAKE_LS_FAIL_FILE") and os.path.exists(os.environ["FAKE_LS_FAIL_FILE"]):
     sys.exit(1)  # kitty に繋がらない
 if a[:1] == ["ls"]:
@@ -1938,6 +1979,61 @@ json.dump({{"waiter_pid": pid, "wait_id": {SID_A!r}, "session_id": {SID_A!r}, "c
         for bad in ("close-window", "close-tab", "send-text", "send-key"):
             self.assertNotIn(bad, flat)
 
+    def restore_into_standby(self, standby_title):
+        """standby タブ（題は standby_title）に役 c を戻す restore の launch の引数。"""
+        roster = {"version": 1, "saved_at": 1.0, "left": "lead",
+                  "tabs": [{"title": "main", "roles": ["lead"], "rows": []},
+                           {"title": "standby", "roles": ["d", "c"]}],
+                  "sessions": {"lead": {"session_id": SID_L, "cwd": "/l"}, "c": {"session_id": SID_C, "cwd": "/c"},
+                               "d": {"session_id": SID_A, "cwd": "/d"}}}
+        (self.d / "data/roster.json").write_text(json.dumps(roster))
+        self.write_ls([win(1, "lead", [])], [win(5, "d", [])])
+        data = json.loads((self.d / "ls.json").read_text())
+        data[0]["tabs"][1]["title"] = standby_title
+        (self.d / "ls.json").write_text(json.dumps(data))
+        out = self.roster("restore").stdout
+        calls = [json.loads(x) for x in self.klog.read_text().splitlines()]
+        launches = [c for c in calls if c[:1] == ["launch"]]
+        self.assertEqual(len(launches), 1, out)
+        return launches[0]
+
+    def test_restore_into_marked_standby_tab(self):
+        # 回帰: 待受中の印で題が「● standby」になっていても、新しい standby タブを作らず、そのタブ（id:2）へ足す
+        la = self.restore_into_standby(R.MARK + "standby")
+        self.assertEqual(la[la.index("--var") + 1], "role=c")
+        self.assertNotIn("--type=tab", la)
+        self.assertNotIn("--tab-title", la)
+        self.assertIn("--type=window", la)
+        self.assertEqual(la[la.index("--match") + 1], "id:2")
+
+    def test_restore_into_plain_standby_tab(self):
+        la = self.restore_into_standby("standby")
+        self.assertNotIn("--type=tab", la)
+        self.assertEqual(la[la.index("--match") + 1], "id:2")
+
+    def test_restore_two_into_new_tab_uses_launched_window(self):
+        # 行き先のタブが無い: 1 人目が新しいタブを作り、2 人目は 1 人目のペインの id（window_id:）でそのタブへ足す
+        roster = {"version": 1, "saved_at": 1.0, "left": "lead",
+                  "tabs": [{"title": "main", "roles": ["lead"], "rows": []}, {"title": "dev", "roles": ["c", "d"]}],
+                  "sessions": {"lead": {"session_id": SID_L, "cwd": "/l"}, "c": {"session_id": SID_C, "cwd": "/c"},
+                               "d": {"session_id": SID_A, "cwd": "/d"}}}
+        (self.d / "data/roster.json").write_text(json.dumps(roster))
+        self.write_ls([win(1, "lead", [])], [win(5, "x", [])])
+        self.env["FAKE_LAUNCH_WID"] = "42"
+        out = self.roster("restore").stdout
+        launches = [json.loads(x) for x in self.klog.read_text().splitlines() if json.loads(x)[:1] == ["launch"]]
+        self.assertEqual(len(launches), 2, out)
+        first, second = launches
+        self.assertEqual(first[first.index("--tab-title") + 1], "dev")
+        self.assertIn("--type=tab", first)
+        self.assertNotIn("--type=tab", second)
+        self.assertEqual(second[second.index("--match") + 1], "window_id:42")
+        # --dry-run でも 2 人目は同じタブに足す形で見せる（新しいタブを 2 つ作るようには見せない）
+        self.klog.unlink()
+        dry = self.roster("restore", "--dry-run").stdout
+        self.assertEqual(dry.count("--type=tab"), 1, dry)
+        self.assertIn("title:^dev$", dry)
+
     def test_restore_into_maximized_tab_only_adds(self):
         # 統括のタブが最大化中（stack）: restore が起こした役は standby に開き、claude-view rows が統括のタブへ
         # 移すだけ（並べ替え・最大化の解除はしない）。roster は終了コード 0 のまま
@@ -1960,7 +2056,7 @@ json.dump({{"waiter_pid": pid, "wait_id": {SID_A!r}, "session_id": {SID_A!r}, "c
         self.assertIn("最大化中（stack）なので並べ替えは省いた", r.stderr)
         calls = [json.loads(x) for x in self.klog.read_text().splitlines()]
         launch = next(c for c in calls if c[:1] == ["launch"])
-        self.assertIn("standby", " ".join(launch))  # 統括のタブでなく standby に開く
+        self.assertEqual(launch[launch.index("--match") + 1], "id:2")  # 統括のタブでなく standby（id 2）に開く
         after = calls[calls.index(launch) + 1:]
         self.assertIn(["detach-window", "--match", "id:7", "--target-tab", "id:1", "--stay-in-tab"], after)
         self.assertIn(["action", "--match", "id:2", "nth_window", "-1"], after)  # 最大化して見えていた a を前に戻す
@@ -2657,6 +2753,60 @@ json.dump(roster.exit_payload(pid, {SID_A!r}, time.time()), open({str(self.d / '
         self.assertEqual(self.lines()[-1], f"term {SID_A}")
         self.assertTrue(self.saved()["sessions"]["a"]["sleeping"])
 
+    def set_view(self, **view):
+        (self.d / "config.json").write_text(json.dumps({"view": dict({"left": "lead", "guard": []}, **view)}))
+
+    def a_pane(self):
+        p, front = self.start_pane("a", SID_A, "opus")
+        self.sleep_ls([proc(p.pid, "python3", "claude-wait", "a", SID_A),
+                       proc(front, "/bin/bash", str(self.d / "bin/claude"), "--resume", SID_A)])
+        return p
+
+    def assert_not_slept(self, p):
+        self.assertEqual(self.lines(), [f"start {SID_A} model=opus cwd={self.d / 'work'}"])  # 一度も止めていない
+        self.assertFalse([c for c in self.kcalls() if c[:1] == ["close-window"]])
+        self.assertFalse((self.d / "data/roster.json").exists())  # 名簿も書いていない
+        self.assertFalse((self.d / "rt/claude-wait" / f"{SID_A}.next").exists())
+        self.assertIsNone(p.poll())
+
+    def test_sleep_refuses_tab_lead_unless_forced(self):
+        # view.leads（タブごとの統括）は view.left と同じく exit 3 で断る。--dry-run も同じ判定。--force で通す
+        self.set_view(leads=["dev-b", "a"])
+        p = self.a_pane()
+        for extra in ((), ("--dry-run",)):
+            err = self.roster("sleep", "a", *extra, ok=(3,)).stderr
+            self.assertIn("a はタブごとの統括（view.leads）なので寝かせない（--force で寝かせる）", err)
+        self.assertIn("を止めてペイン", self.roster("sleep", "a", "--force", "--dry-run").stdout)
+        self.assert_not_slept(p)
+
+    def test_sleep_force_sleeps_tab_lead(self):
+        self.env.update(FAKE_LS_LIVE="1", FAKE_LS_AUTOCLOSE="1")
+        self.set_view(leads=["a"])
+        self.a_pane()
+        self.assertIn("寝かせた: a", self.roster("sleep", "a", "--force").stdout)
+        self.assertEqual(self.lines()[-1], f"term {SID_A}")
+        self.assertTrue(self.saved()["sessions"]["a"]["sleeping"])
+
+    def test_sleep_tab_lead_edge_configs(self):
+        # 同じ役割を 2 度書いても断る（設定で 1 つにまとまる）。空の leads・leads の無い設定では今までどおり（dry-run で通る）
+        p = self.a_pane()
+        self.set_view(leads=["a", "a"])
+        self.assertIn("タブごとの統括", self.roster("sleep", "a", "--dry-run", ok=(3,)).stderr)
+        self.set_view(leads="a")  # 文字列 1 つの形も
+        self.assertIn("タブごとの統括", self.roster("sleep", "a", "--dry-run", ok=(3,)).stderr)
+        for view in ({"leads": []}, {"leads": ["dev-b"]}, {}):
+            self.set_view(**view)
+            self.assertIn("を止めてペイン", self.roster("sleep", "a", "--dry-run").stdout)
+        # view.left と同じ役割を leads に書いても、view.left として --force でも断る（今までどおり）
+        self.set_view(leads=["lead"])
+        for extra in ((), ("--force",)):
+            err = self.roster("sleep", "lead", *extra, ok=(3,)).stderr
+            self.assertIn("lead は統括（view.left）なので寝かせない", err)
+        # 常時表示と leads の両方なら、常時表示として --force でも断る
+        self.set_view(leads=["a"], pinned=["a"])
+        self.assertIn("常時表示", self.roster("sleep", "a", "--force", ok=(3,)).stderr)
+        self.assert_not_slept(p)
+
     def test_sleep_ls_failing_keeps_roster(self):
         # claude を止めたあと kitten @ ls が失敗し続ける: 閉じたか確かめられないので、閉じず名簿も変えない
         fail = self.d / "ls-fail"
@@ -2868,6 +3018,18 @@ json.dump(roster.exit_payload(pid, {SID_A!r}, time.time()), open({str(self.d / '
         self.assertIn(f"--resume {sid} --fork-session -n bhp --model opus", out)  # 起動のモデルは名簿（argv）
         self.assertEqual(self.lines(), [f"start {sid} model=opus cwd={self.d / 'work'}"])  # 元は止めていない
 
+    def test_fork_into_marked_standby_tab(self):
+        # 回帰: standby タブの題に待受中の印が付いていても、新しい standby タブを作らず、そのタブへ開く
+        self.fork_setup({"autoMemoryDirectory": str(self.d / "mem/a/memory")})
+        data = json.loads((self.d / "ls.json").read_text())
+        data[0]["tabs"][1]["title"] = R.MARK + "standby"
+        (self.d / "ls.json").write_text(json.dumps(data))
+        self.roster("fork", "a", "dev2")
+        la = [c for c in self.kcalls() if c[:1] == ["launch"]]
+        self.assertEqual(len(la), 1)
+        self.assertNotIn("--type=tab", la[0])
+        self.assertEqual(la[0][la[0].index("--match") + 1], "id:2")
+
     def test_fork_creates_and_launches(self):
         sid = self.fork_setup({"autoMemoryDirectory": str(self.d / "mem/a/memory")})
         out = self.roster("fork", "a", "bhp", "--model", "haiku").stdout
@@ -2882,7 +3044,7 @@ json.dump(roster.exit_payload(pid, {SID_A!r}, time.time()), open({str(self.d / '
         la = la[0]
         self.assertEqual(la[la.index("--var") + 1], "role=bhp")
         self.assertEqual(la[la.index("--cwd") + 1], str(self.d / "bhp"))
-        self.assertEqual(la[la.index("--match") + 1], "title:^standby$")
+        self.assertEqual(la[la.index("--match") + 1], "id:2")  # standby タブの id
         self.assertIn("--keep-focus", la)
         self.assertEqual(la[-3:-1], ["bash", "-lic"])
         self.assertEqual(shlex.split(la[-1].rsplit(";", 1)[0]),
