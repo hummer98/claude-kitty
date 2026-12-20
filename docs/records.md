@@ -26,7 +26,7 @@
 ```
 
 - `guard`: 止めたガードの名前。until / while のループの中の `pgrep -f`（[guard-hook.md](guard-hook.md#待つシェル自身に一致する-pgrep--f-のループ)）は `wait-loop`。
-- `kind`: `path`（保護したパスへの書き込み。Edit / Write / NotebookEdit はいつもこれ）・`command`（`commands` の形だけで止めた）・`loop`（`wait-loop`）。Bash でパスとコマンドの形の両方に当たったら `path`。
+- `kind`: `path`（保護したパスへの書き込み。Edit / Write / NotebookEdit はいつもこれ）・`command`（`commands` の形だけで止めた）・`loop`（`wait-loop`）・`owner`（別の役割の名前を名乗った。ガードが働いていなくても残る）。Bash でパスとコマンドの形の両方に当たったら `path`。`owner` と `path` が重なったときは 2 行になる。
 - `cmd`: Bash はコマンドの頭 200 字。ファイルのツールは `<ツール名> <パス>`。
 - 1 回の呼び出しを複数のガードが止めたら、ガードごとに 1 行。
 - `claude-guard check`（手で判定するコマンド）は書かない。hook だけ。
