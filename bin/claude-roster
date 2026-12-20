@@ -531,7 +531,8 @@ def restore(args, view, conf, rost):
     if not launch:
         print("欠けている役割は無い")
         return 0, launch, skipped
-    tabs = {t["title"] for osw in data for t in osw.get("tabs", [])}
+    # 題は印（「● 」）を外して比べ、タブの id で当てる（印つきのタブに当たらず、同じ題のタブを作らないように）
+    tabs = R.tab_matches(data)
     # 並べ直しが走るとき（統括とそのタブがあるとき）だけ、常時表示（view.pinned）を standby に入れて前に出す。
     # 走らないのに standby へ入れると、名簿のタブにも出ず見えなくなる
     rearrange = bool((left in present or left in launch) and main)
@@ -539,13 +540,14 @@ def restore(args, view, conf, rost):
     for role in launch:
         # 統括は名簿の統括のタブ（無ければ新しいタブ）へ。ほかは standby に入れて claude-view rows で前に出す
         title = (main["title"] or "main") if role == left and main else R.target_tab(rost, role, pins)
-        a = R.launch_args(role, rost["sessions"][role], wait_cmd, title, title in tabs)
+        a = R.launch_args(role, rost["sessions"][role], wait_cmd, title, tabs.get(title))
         print("足す: " + role + (f"（タブ {title}）"))
         if args.dry_run:
             print("  kitten @ " + " ".join(a))
             continue
-        kitten(sock, *a)
-        tabs.add(title)
+        r = kitten(sock, *a)
+        if title not in tabs:
+            tabs[title] = R.launched_tab_match(r.stdout, title)  # 開いたタブに、同じタブの役を続けて足す
     if rearrange and any(r in launch for row in main.get("rows", []) for r in row):
         keep = present | set(launch)
         rows = R.restore_rows(main["rows"], keep, [p for p in pins if p in keep], view.get("max_rows"))
@@ -1090,8 +1092,8 @@ def cmd_fork(args, view, conf):
         config_dir = config_dir_of(pane["front_pid"])
     claude = R.claude_for(cwd, conf.get("claude")) or "claude"
     command = R.fork_command(src_sid, new, model, prompt, config_dir, claude)
-    tabs = {t["title"] for osw in data for t in osw.get("tabs", [])}
-    a = R.launch_args(new, {"cwd": cwd}, None, R.STANDBY, R.STANDBY in tabs, command=command)
+    tabs = R.tab_matches(data)  # 印つきの「● standby」にも足す（restore と同じ当て方）
+    a = R.launch_args(new, {"cwd": cwd}, None, R.STANDBY, tabs.get(R.STANDBY), command=command)
     print(f"{new}: {src} の会話（{src_sid[:8]}）を分けて、{cwd} / モデル {model or '既定'} で開く（{src} はそのまま）")
     for name, p, what in items:
         print(f"  {name}: {p}（{what}）")
@@ -1109,7 +1111,7 @@ def cmd_fork(args, view, conf):
         more = "…" if len(lines[0]) > 60 or len(lines) > 1 else ""
         print(f"  最初の文: {lines[0][:60]}{more}（{len(prompt)} 文字、{len(lines)} 行）")
         # 文そのものは出さない（長い・改行が入る）。打つ命令では <最初の文> に置き換えて見せる
-        shown = R.launch_args(new, {"cwd": cwd}, None, R.STANDBY, R.STANDBY in tabs,
+        shown = R.launch_args(new, {"cwd": cwd}, None, R.STANDBY, tabs.get(R.STANDBY),
                               command=R.fork_command(src_sid, new, model, "<最初の文>", config_dir, claude))
     print("  kitten @ " + shlex.join(shown))
     if args.dry_run:

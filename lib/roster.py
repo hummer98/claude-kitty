@@ -37,6 +37,35 @@ def strip_mark(title):
         title = title[len(MARK):]
     return title
 
+
+def tab_matches(osw_list):
+    """動いている kitty のタブの題（印を外したもの）→ そのタブに当てる kitten @ launch の --match（id:<タブの id>）。
+
+    題の文字で当てると、印の付いたタブ（「● standby」）が見つからず、同じ題の新しいタブを作ってしまうので、
+    ls で見つけたタブの id で当てる。同じ題のタブが複数あれば、印の無いタブを先に（印を見ずに題で当てていた
+    ころと同じタブ）、その中では ls の順で最初のタブ。"""
+    out, marked = {}, {}
+    for osw in osw_list or []:
+        for tab in osw.get("tabs", []):
+            if tab.get("id") is None:
+                continue
+            raw = tab.get("title") or ""
+            title = strip_mark(raw)
+            into = out if raw == title else marked
+            into.setdefault(title, f"id:{tab['id']}")
+    for title, match in marked.items():
+        out.setdefault(title, match)
+    return out
+
+
+def launched_tab_match(stdout, tab_title):
+    """--type=tab で開いたタブに、続けて足すときの --match。kitten @ launch が出す新しいペインの id から
+    そのペインのタブ（window_id:）で当てる。id が読めなければ題で当てる（開いた直後のタブには印が無い）。"""
+    text = (stdout or "").strip()
+    if text.isdigit():
+        return f"window_id:{text}"
+    return f"title:^{re.escape(tab_title)}$"
+
 VERSION = 1
 SID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 # claude-view rows の "a,b/c" に入れるので、区切りや空白を含む名前は扱わない
@@ -827,17 +856,19 @@ def session_file(roster, launch, wait_cmd, header="", pinned=(), max_rows=None):
     return "\n".join(lines) + "\n"
 
 
-def launch_args(role, entry, wait_cmd, tab_title, tab_exists, command=None):
+def launch_args(role, entry, wait_cmd, tab_title, tab_match, command=None):
     """動いている kitty に 1 人足す kitten @ launch の引数（フォーカスは動かさない）。
 
+    tab_match: 足す先のタブがあればその --match（tab_matches・launched_tab_match）。無ければ None で、
+    tab_title の新しいタブを作る。
     command: ペインで動かすコマンド（argv）。省けば pane_command（claude-wait で resume）。"""
     args = ["launch", "--keep-focus", "--title", role, "--var", f"role={role}"]
     if entry.get("slot"):
         args += ["--var", f"slot={entry['slot']}"]
     if entry.get("cwd"):
         args += ["--cwd", entry["cwd"]]
-    if tab_exists:
-        args += ["--type=window", "--match", f"title:^{re.escape(tab_title)}$", "--location=hsplit"]
+    if tab_match:
+        args += ["--type=window", "--match", tab_match, "--location=hsplit"]
     else:
         args += ["--type=tab", "--tab-title", tab_title]
     return args + (list(command) if command is not None else pane_command(role, entry, wait_cmd))
