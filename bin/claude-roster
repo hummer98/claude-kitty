@@ -544,10 +544,12 @@ def restore(args, view, conf, rost):
         print("足す: " + role + (f"（タブ {title}）"))
         if args.dry_run:
             print("  kitten @ " + " ".join(a))
-            continue
-        r = kitten(sock, *a)
+            r = None
+        else:
+            r = kitten(sock, *a)
         if title not in tabs:
-            tabs[title] = R.launched_tab_match(r.stdout, title)  # 開いたタブに、同じタブの役を続けて足す
+            # 開いたタブに、同じタブの役を続けて足す（--dry-run では新しいペインの id が無いので題で見せる）
+            tabs[title] = R.launched_tab_match(r.stdout if r else "", title)
     if rearrange and any(r in launch for row in main.get("rows", []) for r in row):
         keep = present | set(launch)
         rows = R.restore_rows(main["rows"], keep, [p for p in pins if p in keep], view.get("max_rows"))

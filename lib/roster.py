@@ -38,6 +38,19 @@ def strip_mark(title):
     return title
 
 
+
+VERSION = 1
+SID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+# claude-view rows の "a,b/c" に入れるので、区切りや空白を含む名前は扱わない
+ROLE_RE = re.compile(r"^[^\s,/'\"]+$")
+STANDBY = "standby"
+# 署名（変わったかどうか）に入れる項目。status や pid は 5 分ごとに変わるので入れない（世代が無駄に回らないように）
+SIG_KEYS = ("session_id", "cwd", "model", "name", "kind", "absent_since", "sleeping", "config_dir")
+SLEEP_KEYS = ("sleeping", "slept_at", "sleep_place")
+SHELLS = {"bash", "zsh", "sh", "dash", "fish"}  # 閉じてよいペインの前面（claude が終わってシェルだけが残った）
+NEXT_MAX_AGE = 300  # 続きの指示のファイルの有効期限（秒）。止められなかったあと、後で /exit したときに勝手に再開しないように
+
+
 def tab_matches(osw_list):
     """動いている kitty のタブの題（印を外したもの）→ そのタブに当てる kitten @ launch の --match（id:<タブの id>）。
 
@@ -65,17 +78,6 @@ def launched_tab_match(stdout, tab_title):
     if text.isdigit():
         return f"window_id:{text}"
     return f"title:^{re.escape(tab_title)}$"
-
-VERSION = 1
-SID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
-# claude-view rows の "a,b/c" に入れるので、区切りや空白を含む名前は扱わない
-ROLE_RE = re.compile(r"^[^\s,/'\"]+$")
-STANDBY = "standby"
-# 署名（変わったかどうか）に入れる項目。status や pid は 5 分ごとに変わるので入れない（世代が無駄に回らないように）
-SIG_KEYS = ("session_id", "cwd", "model", "name", "kind", "absent_since", "sleeping", "config_dir")
-SLEEP_KEYS = ("sleeping", "slept_at", "sleep_place")
-SHELLS = {"bash", "zsh", "sh", "dash", "fish"}  # 閉じてよいペインの前面（claude が終わってシェルだけが残った）
-NEXT_MAX_AGE = 300  # 続きの指示のファイルの有効期限（秒）。止められなかったあと、後で /exit したときに勝手に再開しないように
 
 
 def valid_sid(sid):

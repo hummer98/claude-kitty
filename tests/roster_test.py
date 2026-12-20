@@ -1674,6 +1674,8 @@ if a[:1] == ["launch"] and os.environ.get("FAKE_LAUNCH_ADDS"):
     data = json.load(open(os.environ["FAKE_LS"]))
     data[0]["tabs"][-1]["windows"].append(json.load(open(os.environ["FAKE_LAUNCH_ADDS"])))
     json.dump(data, open(os.environ["FAKE_LS"], "w"))
+if a[:1] == ["launch"] and os.environ.get("FAKE_LAUNCH_WID"):
+    print(os.environ["FAKE_LAUNCH_WID"])  # 本物の kitten @ launch と同じく、開いたペインの id を出す
 if a[:1] == ["ls"] and os.environ.get("FAKE_LS_FAIL_FILE") and os.path.exists(os.environ["FAKE_LS_FAIL_FILE"]):
     sys.exit(1)  # kitty に繋がらない
 if a[:1] == ["ls"]:
@@ -1999,6 +2001,29 @@ json.dump({{"waiter_pid": pid, "wait_id": {SID_A!r}, "session_id": {SID_A!r}, "c
         la = self.restore_into_standby("standby")
         self.assertNotIn("--type=tab", la)
         self.assertEqual(la[la.index("--match") + 1], "id:2")
+
+    def test_restore_two_into_new_tab_uses_launched_window(self):
+        # 行き先のタブが無い: 1 人目が新しいタブを作り、2 人目は 1 人目のペインの id（window_id:）でそのタブへ足す
+        roster = {"version": 1, "saved_at": 1.0, "left": "lead",
+                  "tabs": [{"title": "main", "roles": ["lead"], "rows": []}, {"title": "dev", "roles": ["c", "d"]}],
+                  "sessions": {"lead": {"session_id": SID_L, "cwd": "/l"}, "c": {"session_id": SID_C, "cwd": "/c"},
+                               "d": {"session_id": SID_A, "cwd": "/d"}}}
+        (self.d / "data/roster.json").write_text(json.dumps(roster))
+        self.write_ls([win(1, "lead", [])], [win(5, "x", [])])
+        self.env["FAKE_LAUNCH_WID"] = "42"
+        out = self.roster("restore").stdout
+        launches = [json.loads(x) for x in self.klog.read_text().splitlines() if json.loads(x)[:1] == ["launch"]]
+        self.assertEqual(len(launches), 2, out)
+        first, second = launches
+        self.assertEqual(first[first.index("--tab-title") + 1], "dev")
+        self.assertIn("--type=tab", first)
+        self.assertNotIn("--type=tab", second)
+        self.assertEqual(second[second.index("--match") + 1], "window_id:42")
+        # --dry-run でも 2 人目は同じタブに足す形で見せる（新しいタブを 2 つ作るようには見せない）
+        self.klog.unlink()
+        dry = self.roster("restore", "--dry-run").stdout
+        self.assertEqual(dry.count("--type=tab"), 1, dry)
+        self.assertIn("title:^dev$", dry)
 
     def test_restore_into_maximized_tab_only_adds(self):
         # 統括のタブが最大化中（stack）: restore が起こした役は standby に開き、claude-view rows が統括のタブへ
