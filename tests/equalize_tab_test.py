@@ -228,7 +228,9 @@ class TabHarness(unittest.TestCase):
                      .replace("CALLS", repr(str(self.calls))))
         k.chmod(0o755)
         self.conf = self.d / "config.json"
-        self.conf.write_text(json.dumps({"view": {"guard": [], "left": "lead"}}))
+        # 段の数の上限は明示で外す（既定の 2 では 4 段・3 段のタブの切り直しの試験にならない）。既定の 2 は
+        # test_max_rows_default_is_two で見る
+        self.conf.write_text(json.dumps({"view": {"guard": [], "left": "lead", "max_rows": None}}))
         (self.d / "run").mkdir()
         self.env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(self.d), "LANG": "C.UTF-8",
                     "CLAUDE_KITTY_KITTEN": str(k), "CLAUDE_KITTY_CONFIG": str(self.conf),
@@ -255,7 +257,7 @@ class TabHarness(unittest.TestCase):
 
     def run_view(self, *args, pinned=None, **env):
         if pinned is not None:
-            self.conf.write_text(json.dumps({"view": {"guard": [], "left": "lead", "pinned": pinned}}))
+            self.conf.write_text(json.dumps({"view": {"guard": [], "left": "lead", "pinned": pinned, "max_rows": None}}))
         return subprocess.run([sys.executable, str(VIEW), "--to", "unix:/fake.sock", *args], env=dict(self.env, **env),
                               capture_output=True, text=True, timeout=60)
 
@@ -377,11 +379,35 @@ class EqualizeTab(TabHarness):
                 r = self.run_view("--dry-run", "equalize", "--balance", *extra)
                 self.assertEqual(r.returncode, 0, r.stderr)
                 self.assertEqual(r.stdout.splitlines(), ["段の人数をそろえた: dev-a,dev-b/dev-c"] + want + tail)
-        # 設定が無ければ 3 段のまま（今までどおり）
-        self.conf.write_text(json.dumps({"view": {"guard": [], "left": "lead"}}))
+        # 明示の null なら 3 段のまま（上限なし）
+        self.conf.write_text(json.dumps({"view": {"guard": [], "left": "lead", "max_rows": None}}))
         r = self.run_view("--dry-run", "equalize", "--balance")
         self.assertEqual(r.stdout.splitlines(), [" ".join(map(str, op)) for op in plan(
             "lead", [["dev-a"], ["dev-b"], ["dev-c"]], ["lead", "dev-a", "dev-b", "dev-c"])])
+        # 書かなければ既定の 2 段に切り直す
+        self.conf.write_text(json.dumps({"view": {"guard": [], "left": "lead"}}))
+        r = self.run_view("--dry-run", "equalize", "--balance")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.splitlines(), ["段の人数をそろえた: dev-a,dev-b/dev-c"] + want)
+
+    def test_max_rows_default_is_two(self):
+        # view.max_rows を書かなければ 2: 統括のいないタブの 2/1/1/2 の 4 段を 2 段に切り直す
+        for conf in ({"view": {"guard": [], "left": "lead"}}, {"view": {"guard": [], "left": "lead", "max_rows": 2}}):
+            with self.subTest(conf=conf):
+                self.conf.write_text(json.dumps(conf))
+                r = self.run_view("--dry-run", "equalize", "--balance", "--window", "14")
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(r.stdout.splitlines()[0], "段の人数をそろえた: w-a,w-b,w-c/w-d,w-e,w-f")
+        # 設定ファイルが無いときも 2
+        self.conf.unlink()
+        r = self.run_view("--dry-run", "equalize", "--balance", "--window", "14")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.splitlines()[0], "段の人数をそろえた: w-a,w-b,w-c/w-d,w-e,w-f")
+        # --balance が無ければ既定でも段の数は変えない（効く場面は増えない）
+        self.conf.write_text(json.dumps({"view": {"guard": [], "left": "lead"}}))
+        r = self.run_view("--dry-run", "equalize", "--window", "14")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("段の人数をそろえた", r.stdout)
 
     def test_stash_goes_to_work_tab_not_standby(self):
         # standby タブ自身を並べ直すので、standby へは下げない（下げると移らず、組み直しが崩れる）
@@ -600,7 +626,7 @@ class EqualizeTab(TabHarness):
         (d / "journalctl").write_text(f"#!/bin/sh\nt=$(cat {tok}); echo \"$t {s.pid}\"; echo \"$t END\"\n")
         for n in ("qdbus", "journalctl"):
             (d / n).chmod(0o755)
-        self.conf.write_text(json.dumps({"view": {"guard": ["^sleep 34$"], "left": "lead"}}))
+        self.conf.write_text(json.dumps({"view": {"guard": ["^sleep 34$"], "left": "lead", "max_rows": None}}))
         r = self.run_view("equalize", "--balance", "--window", "14",
                           PATH=f"{d}:/usr/bin:/bin", CLAUDE_KITTY_QDBUS=str(d / "qdbus"))
         self.assertEqual(r.returncode, 2, r.stderr)
@@ -658,7 +684,7 @@ class EqualizeLeads(TabHarness):
         self.set_leads_state()
 
     def write_conf(self, leads=("proj-main", "dev-main"), pinned=None):
-        view = {"guard": [], "left": "lead", "leads": list(leads)}
+        view = {"guard": [], "left": "lead", "leads": list(leads), "max_rows": None}
         if pinned is not None:
             view["pinned"] = pinned
         self.conf.write_text(json.dumps({"view": view}))
