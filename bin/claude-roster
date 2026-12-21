@@ -12,6 +12,9 @@
   claude-roster fork SRC NEW [--cwd DIR] [--model M] [--prompt TEXT | --prompt-file FILE] [--dry-run] [--force]
                                                     SRC の会話を分けて（--fork-session）、NEW のペインで開く（SRC は idle か、restart と同じ待受中の
                                                     ときだけ。SRC には触らない）
+  claude-roster new ROLE --cwd DIR [--model M] [--prompt TEXT | --prompt-file FILE] [--json] [--dry-run] [--force]
+                                                    新しい会話の ROLE を DIR で standby に開く（claude-wait から開くので、
+                                                    すぐに restart・sleep・wake が効く。名簿に載せ、ID とペインの id を出す）
   claude-roster reboot [--wait 秒] [--force] [--dry-run] [--allow-bg]
                                                     kitty ごと起動し直す（保存 → 全員を止める → kitty を終わらせる → restore →
                                                     戻ったかを確認して知らせる。続きは切り離した作業プロセスが、呼んだ claude の
@@ -38,6 +41,7 @@ import signal
 import subprocess
 import sys
 import time
+import uuid
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent.parent
@@ -1158,6 +1162,132 @@ def cmd_fork(args, view, conf):
     return 0
 
 
+def wait_new_session(sock, role, sid, timeout):
+    """開いた ROLE のペインで、ID が sid の claude が動き出したか（sessions に生きた記録が見えれば True）。
+    0.5 秒おきに timeout 秒まで。"""
+    deadline = time.monotonic() + timeout
+    while True:
+        w = find_pane(ls(sock) or [], role)
+        if w:
+            sessions = live_sessions()
+            ps = R.pane_session(w, {s["pid"]: s for s in sessions}, {s.get("sessionId"): s for s in sessions})
+            if ps.get("state") == "running" and (ps.get("session") or {}).get("sessionId") == sid:
+                return True
+        if time.monotonic() + 0.5 > deadline:
+            return False
+        time.sleep(0.5)
+
+
+def write_prompt_file(path, text):
+    """最初の文を claude-wait に渡すファイル（本人だけ。一時ファイルから入れ替えて、半端な中身を読ませない）。"""
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as fh:
+        fh.write(text)
+    os.replace(tmp, path)
+
+
+def cmd_new(args, view, conf):
+    """新しい会話の役割を standby のタブに開く（claude-wait --new。ID はここで作る）。"""
+    role = args.role
+    out = sys.stderr if args.json else sys.stdout  # --json のとき、標準出力は最後の JSON 1 行だけ
+    if not args.cwd:
+        die("--cwd で開くフォルダを指定する")
+    prompt = fork_prompt(args)
+    if not args.dry_run and not args.force and guarded_in_front(view["guard"]):
+        die("保護する窓（view.guard）が前面にあるので開かない（--force で実行）", 2)
+    # 名簿に足し終わるまで、自動の保存に半端な名簿を書かせない。--dry-run は何も書かないので、待たず、.lock も作らない
+    lock = None if args.dry_run else roster_lock()
+    rost = load_roster()
+    sock, data = find_kitty(args.to, view["left"], (rost or {}).get("sessions", {}).keys())
+    if sock is None:
+        die("対象の kitty が無い（claude-roster restore）")
+    note_pane_config_dirs(data)
+    sessions = live_sessions()
+    by_pid = {s["pid"]: s for s in sessions}
+    by_sid = {s.get("sessionId"): s for s in sessions}
+    taken = roles_in(data) | set((rost or {}).get("sessions", {}))
+    why = R.new_refusal(role, view["left"], conf["ignore"], taken, (rost or {}).get("sessions", {}).get(role))
+    if why:
+        die(why, 3)
+    cwd = os.path.abspath(os.path.expanduser(args.cwd))
+    why = R.new_folder_refusal(cwd)
+    if why:
+        die(why, 3)
+    sid = str(uuid.uuid4())
+    busy = busy_sessions(sessions)
+    if sid in busy:  # uuid4 なので実際には起きないが、同じ ID を 2 か所で開かないことはここでも見る
+        die(f"作った ID {sid} が{busy[sid]}", 3)
+    same = R.same_cwd_roles(role, cwd, role_cwds(data, rost, by_pid, by_sid), norm=real)
+    note = R.same_cwd_note(role, cwd, same)
+    model, source = args.model, ("argv" if args.model else None)
+    if not model and conf["models"].get(role):
+        model, source = conf["models"][role], "config"
+    pentry = {"session_id": sid, "model": model}
+    claude = R.claude_for(cwd, conf.get("claude"))
+    if claude:
+        pentry["claude"] = claude
+    wait_cmd = ENV.get("CLAUDE_ROSTER_WAIT_CMD") or str(HERE / "bin/claude-wait")
+    pfile = RT / "claude-wait" / f"{sid}.prompt"
+    tabs = R.tab_matches(data)  # 印つきの「● standby」にも足す（restore と同じ当て方）
+
+    def launch_for(pf):
+        cmd = R.pane_command(role, pentry, wait_cmd, new=True, prompt_file=pf)
+        return R.launch_args(role, {"cwd": cwd}, None, R.STANDBY, tabs.get(R.STANDBY), command=cmd)
+
+    a = launch_for(str(pfile) if prompt is not None else None)
+    shown = launch_for("<最初の文のファイル>" if prompt is not None else None)
+    for line in R.new_plan_lines(role, sid, cwd, model, note, prompt, shown, args.dry_run):
+        print(line, file=out)
+    result = {"ok": True, "dry_run": bool(args.dry_run), "role": role, "session_id": sid, "window_id": None,
+              "cwd": cwd, "model": model, "tab": R.STANDBY, "confirmed": False, "roster": None, "same_cwd": same,
+              "prompt": prompt is not None, "prompt_delivered": None}
+    if args.dry_run:
+        if args.json:
+            print(json.dumps(result, ensure_ascii=False))
+        return 0
+    if prompt is not None:
+        try:
+            write_prompt_file(pfile, prompt)
+        except OSError as e:
+            die(f"最初の文のファイルを書けない: {pfile}: {e}")
+    r = kitten(sock, *a, check=False)
+    if r.returncode:
+        pfile.unlink(missing_ok=True)  # 開かなかったので、読む相手がいない
+        die(f"kitten @ launch に失敗: {r.stderr.strip()}")
+    wid = R.launched_window_id(r.stdout)
+    result["window_id"] = wid
+    if rost is not None:
+        R.add_forked(rost, role, R.new_entry(role, sid, cwd, model, source, wid))
+        write_roster(rost, conf["generations"])
+        result["roster"] = "added"
+    else:
+        result["roster"] = "none"
+    lock.close()  # 名簿は書き終えた。ID の確認を待つ間、自動の保存を止めない
+    try:
+        wait_s = float(ENV.get("CLAUDE_ROSTER_NEW_WAIT", "15"))
+    except ValueError:
+        wait_s = 15.0
+    confirmed = wait_new_session(sock, role, sid, wait_s) if wait_s > 0 else False
+    result["confirmed"] = confirmed
+    if prompt is not None:
+        # claude-wait は claude を開く直前に読んで消す。残っていれば渡っていない（あとで読ませないよう消す）
+        result["prompt_delivered"] = not pfile.exists()
+        if not result["prompt_delivered"]:
+            pfile.unlink(missing_ok=True)
+    wtext = f"window {wid}" if wid is not None else "window id は分からない"
+    print(f"開いた: {role}（{wtext}。" + ("名簿に足した）" if rost is not None
+                                          else "名簿が無いので、claude-roster save で載せる）"), file=out)
+    print(f"セッション ID: {sid}（" + ("claude の起動を確認した）" if confirmed
+                                     else f"{wait_s:.0f} 秒で見えなかった。ペインを見る）"), file=out)
+    if result["prompt_delivered"] is False:
+        print("  最初の文は渡っていない（ファイルを消した。ペインで直接送る）", file=out)
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False))
+    return 0
+
+
 def cmd_status(args, view, conf):
     rost = load_roster()
     if rost is None:
@@ -1999,6 +2129,13 @@ def main(argv=None):
     p.add_argument("--prompt", help="分けた側に最初に送る短い文"); p.add_argument("--prompt-file", help="最初に送る文のファイル")
     p.add_argument("--force", action="store_true", help="保護する窓が前面でも開く（restore と同じ）")
     p.add_argument("--dry-run", action="store_true")
+    p = sub.add_parser("new", parents=[common])
+    p.add_argument("role"); p.add_argument("--cwd", help="開くフォルダ（省けない。作らないので先に用意する）")
+    p.add_argument("--model")
+    p.add_argument("--prompt", help="最初に送る短い文"); p.add_argument("--prompt-file", help="最初に送る文のファイル")
+    p.add_argument("--json", action="store_true", help="成功したとき、標準出力に JSON 1 行（人の行は標準エラー）")
+    p.add_argument("--force", action="store_true", help="保護する窓が前面でも開く（restore と同じ）")
+    p.add_argument("--dry-run", action="store_true")
     p = sub.add_parser("reboot", parents=[common])
     p.add_argument("--wait", type=float, default=0.0,
                    help="idle でない claude がいるとき、全員の idle を待つ秒数（人の返事を待っているだけの待受中は idle に数える）")
@@ -2015,7 +2152,8 @@ def main(argv=None):
         show(rost)
         return 0
     return {"save": cmd_save, "restore": cmd_restore, "restart": cmd_restart, "status": cmd_status,
-            "sleep": cmd_sleep, "wake": cmd_wake, "fork": cmd_fork, "reboot": cmd_reboot}[args.cmd](args, view, conf)
+            "sleep": cmd_sleep, "wake": cmd_wake, "fork": cmd_fork, "new": cmd_new,
+            "reboot": cmd_reboot}[args.cmd](args, view, conf)
 
 
 if __name__ == "__main__":

@@ -11,6 +11,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -1604,6 +1605,94 @@ class Fork(unittest.TestCase):
         self.assertIn("--type=tab", b)
 
 
+class New(unittest.TestCase):
+    """claude-roster new の純粋関数。"""
+
+    def test_pane_command_new(self):
+        e = {"session_id": SID_A, "model": "opus", "config_dir": "/p/x/.config", "claude": "/h/bin/claude-wrap"}
+        cmd = R.pane_command("dev-c", e, "/bin/claude-wait", new=True, prompt_file="/rt/claude-wait/p.prompt")
+        self.assertEqual(cmd[:2], ["bash", "-lic"])
+        self.assertEqual(shlex.split(cmd[2]), ["env", "CLAUDE_CONFIG_DIR=/p/x/.config", "CLAUDE_WAIT_CLAUDE=/h/bin/claude-wrap",
+                                               "/bin/claude-wait", "dev-c", SID_A, "--model", "opus", "--new",
+                                               "--prompt-file", "/rt/claude-wait/p.prompt"])
+        self.assertEqual(shlex.split(R.pane_command("dev-c", {"session_id": SID_A}, "claude-wait", new=True)[2]),
+                         ["claude-wait", "dev-c", SID_A, "--new"])
+        # new でなければ、文のファイルを渡されても付けない（名簿から作るコマンドは今までどおり）
+        self.assertEqual(shlex.split(R.pane_command("dev-c", {"session_id": SID_A}, "claude-wait", prompt_file="/x")[2]),
+                         ["claude-wait", "dev-c", SID_A])
+
+    def test_parse_argv_new_forms(self):
+        got = R.parse_argv(["python3", "/x/claude-wait", "dev-c", SID_A, "--model", "opus", "--new",
+                            "--prompt-file", "/rt/claude-wait/p.prompt"])
+        self.assertEqual((got["tool"], got["role"], got["session_id"], got["model"]), ("claude-wait", "dev-c", SID_A, "opus"))
+        # 文のファイルが先に来ても、その値を役割や ID と取り違えない
+        got = R.parse_argv(["claude-wait", "--prompt-file", "/p", "--new", "dev-c", SID_A])
+        self.assertEqual((got["role"], got["session_id"]), ("dev-c", SID_A))
+        got = R.parse_argv(["claude-wait", "--prompt-file=/p", "dev-c", SID_A])
+        self.assertEqual((got["role"], got["session_id"]), ("dev-c", SID_A))
+        got = R.parse_argv(["/bin/bash", "/x/claude", "--session-id", SID_A, "-n", "dev-c", "--model", "haiku", "最初の文"])
+        self.assertEqual((got["tool"], got["session_id"], got["name"], got["model"]), ("claude", SID_A, "dev-c", "haiku"))
+
+    def test_refusal_table(self):
+        taken = {"dev-a", "dev-b", "dev-s"}
+        for role, entry, part in (("-x", None, "名前が使えない"), ("a b", None, "名前が使えない"), ("", None, "名前が使えない"),
+                                  ("dev_x", None, "名前が使えない"), ("lead", None, "統括"),
+                                  ("scratch", None, "roster.ignore"), ("dev-a", None, "もう使われている"),
+                                  ("dev-s", {"sleeping": True}, "claude-roster wake dev-s")):
+            with self.subTest(role=role):
+                self.assertIn(part, R.new_refusal(role, "lead", ["scratch"], taken, entry))
+        self.assertNotIn("wake", R.new_refusal("dev-b", "lead", [], taken, {"state": "absent"}))
+        self.assertIsNone(R.new_refusal("dev-c", "lead", ["scratch"], taken, None))
+        self.assertIsNone(R.new_refusal("dev-c", None, None, set(), None))
+
+    def test_folder_refusal(self):
+        with tempfile.TemporaryDirectory() as t:
+            f = Path(t) / "file"
+            f.write_text("")
+            self.assertIsNone(R.new_folder_refusal(t))
+            self.assertIn("フォルダが無い", R.new_folder_refusal(str(Path(t) / "nope")))
+            self.assertIn("フォルダが無い", R.new_folder_refusal(str(f)))
+            self.assertIn("制御文字", R.new_folder_refusal(t + "/a\nb"))
+
+    def test_same_cwd_roles(self):
+        with tempfile.TemporaryDirectory() as t:
+            real_dir = Path(t) / "shared"
+            real_dir.mkdir()
+            (Path(t) / "alias").symlink_to(real_dir)
+            others = [("dev-a", str(real_dir)), ("dev-b", str(Path(t) / "alias")), ("dev-a", str(real_dir) + "/"),
+                      ("dev-c", str(real_dir)), ("dev-d", str(Path(t) / "other")), ("dev-e", None), ("dev-f", "")]
+            got = R.same_cwd_roles("dev-c", str(real_dir), others, norm=os.path.realpath)
+            self.assertEqual(got, ["dev-a", "dev-b"])  # 自分は除く、別名もそろえる、重ねない
+            self.assertEqual(R.same_cwd_roles("dev-c", str(Path(t) / "other2"), others, norm=os.path.realpath), [])
+        self.assertIsNone(R.same_cwd_note("dev-c", "/w", []))
+        self.assertEqual(R.same_cwd_note("dev-c", "/w", ["dev-a", "dev-b"]),
+                         "注意: dev-c のフォルダ /w は dev-a・dev-b と同じ（同じフォルダの設定・メモリ・会話記録の置き場を使う）")
+
+    def test_entry_and_window_id(self):
+        e = R.new_entry("dev-c", SID_A, "/w/dev-c", "haiku", "argv", 42)
+        self.assertEqual(e, {"session_id": SID_A, "cwd": "/w/dev-c", "name": "dev-c", "kind": None, "status": None,
+                             "state": "waiting", "pid": None, "model": "haiku", "model_source": "argv", "window_id": 42,
+                             "tab": "standby"})
+        self.assertNotIn("absent_since", e)
+        self.assertIsNone(R.new_entry("dev-c", SID_A, "/w", None, "argv", None)["model_source"])
+        rost = {"version": R.VERSION, "sessions": {}, "tabs": [{"title": "main", "rows": [["lead"]], "roles": ["lead"]}]}
+        rost["sessions"]["lead"] = {"session_id": SID_L, "cwd": "/w"}
+        R.add_forked(rost, "dev-c", e)
+        R.check_roster(rost)  # 名簿の形として読める
+        self.assertIn("dev-c", next(t for t in rost["tabs"] if t["title"] == "standby")["roles"])
+        for out, want in (("42\n", 42), ("7", 7), ("", None), ("abc", None), (None, None), ("-1", None)):
+            self.assertEqual(R.launched_window_id(out), want)
+
+    def test_plan_lines(self):
+        lines = R.new_plan_lines("dev-c", SID_A, "/w", None, None, "一行目\n二行目", ["launch", "x y"], True)
+        self.assertIn(SID_A, lines[0])
+        self.assertIn("モデル 既定", lines[0])
+        self.assertIn("ID は仮", lines[0])
+        self.assertEqual(lines[1], "  最初の文: 一行目…（7 文字、2 行）")
+        self.assertEqual(lines[-1], "  kitten @ launch 'x y'")
+        self.assertEqual(len(R.new_plan_lines("dev-c", SID_A, "/w", "m", "注意: x", None, ["launch"], False)), 3)
+
+
 # ---- 実際のプロセスを使うもの（偽の claude と偽の kitten） ---------------------------
 
 FAKE_CLAUDE = r"""#!/bin/bash
@@ -1611,6 +1700,8 @@ FAKE_CLAUDE = r"""#!/bin/bash
 sid=$2; model=""
 [ "$3" = --model ] && model=$4
 echo "start $sid model=$model cwd=$PWD" >> "$FAKE_CLAUDE_LOG"
+# 全部の引数（--session-id の形と最初の文を見る試験のため）
+[ -n "$FAKE_ARGV_LOG" ] && python3 -c 'import json, sys; print(json.dumps(sys.argv[1:]))' "$@" >> "$FAKE_ARGV_LOG"
 st=$(cut -d' ' -f22 /proc/$$/stat)
 # kind と name は、ファイルがあればその中身（開き直したあとの claude だけを変える試験のため）
 kind=$(cat "$FAKE_KIND_FILE" 2>/dev/null || echo interactive); nm=$(cat "$FAKE_NAME_FILE" 2>/dev/null)
@@ -1683,6 +1774,26 @@ if a[:1] == ["launch"] and os.environ.get("FAKE_LAUNCH_ADDS"):
     data = json.load(open(os.environ["FAKE_LS"]))
     data[0]["tabs"][-1]["windows"].append(json.load(open(os.environ["FAKE_LAUNCH_ADDS"])))
     json.dump(data, open(os.environ["FAKE_LS"], "w"))
+if a[:1] == ["launch"] and os.environ.get("FAKE_LAUNCH_FAIL"):
+    print("launch failed", file=sys.stderr)
+    sys.exit(1)
+if a[:1] == ["launch"] and os.environ.get("FAKE_LAUNCH_SPAWN"):
+    # ペインの中身を本当に動かす（bash -lic '<コマンド>' の中のコマンドを、ログインシェルを通さずに起動する）。
+    # 開いたペインを、そのプロセスを前面にして ls に出す（子のプロセスは FAKE_LS_CHILDREN で前面に足す）
+    import shlex, subprocess
+    inner = shlex.split(a[-1])
+    cwd = a[a.index("--cwd") + 1]
+    role = next(x.split("=", 1)[1] for x in a if x.startswith("role="))
+    with open(os.environ["FAKE_LAUNCH_SPAWN"] + ".out", "ab") as out:
+        sp = subprocess.Popen(inner, cwd=cwd, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
+                              start_new_session=True)
+    with open(os.environ["FAKE_LAUNCH_SPAWN"], "a") as f:
+        f.write(f"{sp.pid}\n")
+    data = json.load(open(os.environ["FAKE_LS"]))
+    wid = int(os.environ.get("FAKE_LAUNCH_WID") or 90)
+    data[0]["tabs"][-1]["windows"].append({"id": wid, "title": role, "cwd": cwd, "user_vars": {"role": role},
+                                           "foreground_processes": [{"pid": sp.pid, "cmdline": inner, "cwd": cwd}]})
+    json.dump(data, open(os.environ["FAKE_LS"], "w"))
 if a[:1] == ["launch"] and os.environ.get("FAKE_LAUNCH_WID"):
     print(os.environ["FAKE_LAUNCH_WID"])  # 本物の kitten @ launch と同じく、開いたペインの id を出す
 if a[:1] == ["ls"] and os.environ.get("FAKE_LS_FAIL_FILE") and os.path.exists(os.environ["FAKE_LS_FAIL_FILE"]):
@@ -1694,6 +1805,19 @@ if a[:1] == ["ls"]:
             for t in osw["tabs"]:
                 for w in t["windows"]:
                     w["foreground_processes"] = [p for p in w.get("foreground_processes") or [] if alive(p["pid"])]
+                    if os.environ.get("FAKE_LS_CHILDREN"):
+                        # 前面のプロセスの子（claude-wait が開いた claude）も前面に出す（本物の kitty と同じに見せる）
+                        known = {p["pid"] for p in w["foreground_processes"]}
+                        for pd in os.listdir("/proc"):
+                            if not pd.isdigit() or int(pd) in known:
+                                continue
+                            try:
+                                ppid = int(open(f"/proc/{pd}/stat").read().rsplit(")", 1)[1].split()[1])
+                                if ppid in known and alive(int(pd)):
+                                    w["foreground_processes"].append({"pid": int(pd), "cwd": os.readlink(f"/proc/{pd}/cwd"),
+                                        "cmdline": open(f"/proc/{pd}/cmdline").read().split("\0")[:-1]})
+                            except (OSError, IndexError, ValueError):
+                                pass
                     if os.environ.get("FAKE_LS_REAL_CMDLINE"):
                         # exec したあとのコマンド行（claude-wait がシェルになった）を見せる
                         for p in w["foreground_processes"]:
@@ -3248,6 +3372,328 @@ json.dump(roster.exit_payload(pid, {SID_A!r}, time.time()), open({str(self.d / '
         (self.d / "empty.txt").write_text(" \n")
         self.assertIn("空", self.roster("fork", "a", "c", "--prompt-file", str(self.d / "empty.txt"), ok=(1,)).stderr)
 
+
+    # -- claude-wait --new（claude-roster new が開くペイン） --
+
+    def argv_log(self):
+        f = self.d / "argv.log"
+        return [json.loads(x) for x in f.read_text().splitlines()] if f.exists() else []
+
+    def new_prompt_file(self, sid, text):
+        wdir = self.d / "rt/claude-wait"
+        wdir.mkdir(mode=0o700, exist_ok=True)
+        pf = wdir / f"{sid}.prompt"
+        pf.write_text(text)
+        return pf
+
+    def test_wait_new_starts_session_then_resumes(self):
+        self.env["FAKE_ARGV_LOG"] = str(self.d / "argv.log")
+        pf = self.new_prompt_file(SID_A, "最初の 'ok'\n2 行目")
+        self.write_next_hook(model="haiku")
+        p = self.start_wait("dev-c", SID_A, "--model", "opus", "--new", "--prompt-file", str(pf))
+        p.wait(timeout=20)
+        claude = str(self.d / "bin/claude")
+        # 1 回目は新しい会話（-n が効く）と最初の文、2 回目（続きの指示）は今までどおり --resume で文なし
+        # （会話記録の置き場が無い試験の環境では「分からない」ので --resume に倒す）
+        self.assertEqual(self.argv_log(), [["--session-id", SID_A, "-n", "dev-c", "--model", "opus", "最初の 'ok'\n2 行目"],
+                                           ["--resume", SID_A, "--model", "haiku"]])
+        self.assertFalse(pf.exists())  # 読んだら消す（開き直しで二度送らない）
+        self.assertTrue(claude)
+
+    def test_wait_restarts_fresh_when_transcript_missing(self):
+        # 何も送らないまま止めた会話は --resume で開けないので、同じ ID を --session-id で始め直す
+        self.env["FAKE_ARGV_LOG"] = str(self.d / "argv.log")
+        (self.d / "projects/-w").mkdir(parents=True)
+        self.write_next_hook(model="haiku")
+        p = self.start_wait("dev-c", SID_A, "--new")
+        p.wait(timeout=20)
+        out = p.stdout.read().decode()
+        self.assertEqual(self.argv_log(), [["--session-id", SID_A, "-n", "dev-c"],
+                                           ["--session-id", SID_A, "-n", "dev-c", "--model", "haiku"]])
+        self.assertIn("同じ ID で新しく始めます", out)
+        self.assertIn(f"始めるには: claude-wait dev-c {SID_A}", out)  # --resume では開けないので、その案内は出さない
+        self.assertNotIn("claude --resume", out)
+        # 名簿から開く形（--new なし。wake・restore）でも同じ判定が効く
+        for f in (self.d / "hooked", self.d / "argv.log"):
+            f.unlink(missing_ok=True)
+        self.env["FAKE_ONESHOT"] = "1"
+        self.env.pop("FAKE_HOOK")
+        self.start_wait("dev-c", SID_A, "--model", "opus", "--rename").wait(timeout=20)
+        self.assertEqual(self.argv_log(), [["--session-id", SID_A, "-n", "dev-c", "--model", "opus"]])
+        # 会話記録があれば --resume（--new の最初の 1 回でも、文は渡さない）
+        (self.d / "projects/-w" / f"{SID_A}.jsonl").write_text("{}\n")
+        (self.d / "argv.log").unlink()
+        pf = self.new_prompt_file(SID_A, "x")
+        p = self.start_wait("dev-c", SID_A, "--new", "--prompt-file", str(pf))
+        p.wait(timeout=20)
+        self.assertEqual(self.argv_log(), [["--resume", SID_A]])
+        self.assertIn("最初の文は渡さずに再開する", p.stdout.read().decode())
+
+    def test_wait_new_prompt_file_edges(self):
+        self.env.update(FAKE_ARGV_LOG=str(self.d / "argv.log"), FAKE_ONESHOT="1")
+        outside = self.d / "mine.txt"
+        outside.write_text("ほかの場所の文")
+        for args, want, note in (
+                (("--new", "--prompt-file", str(outside)), ["--session-id", SID_A, "-n", "c", "ほかの場所の文"], None),
+                (("--new", "--prompt-file", str(self.d / "nope")), ["--session-id", SID_A, "-n", "c"], "読めない"),
+                (("--prompt-file", str(outside)), ["--resume", SID_A], "--new のときだけ"),
+        ):
+            with self.subTest(args=args):
+                (self.d / "argv.log").unlink(missing_ok=True)
+                p = self.start_wait("c", SID_A, *args)
+                p.wait(timeout=20)
+                out = p.stdout.read().decode()
+                self.assertEqual(self.argv_log(), [want], out)
+                if note:
+                    self.assertIn(note, out)
+        self.assertTrue(outside.exists())  # claude-wait の置き場の外のファイルは消さない
+        # - で始まる文は claude-wait でも断る（オプションと読まれないように）
+        for text in ("--model x", "  -p", " \n"):
+            with self.subTest(text=text):
+                (self.d / "argv.log").unlink(missing_ok=True)
+                pf = self.new_prompt_file(SID_A, text)
+                p = self.start_wait("c", SID_A, "--new", "--prompt-file", str(pf))
+                p.wait(timeout=20)
+                self.assertEqual(self.argv_log(), [["--session-id", SID_A, "-n", "c"]])
+                self.assertIn("文なしで開く", p.stdout.read().decode())
+                self.assertFalse(pf.exists())
+
+    def test_wait_new_interrupted_hint(self):
+        self.env["CLAUDE_WAIT_TRACE"] = "1"
+        other = subprocess.Popen([str(self.d / "bin/claude"), "--resume", SID_A], env=self.env, stdin=subprocess.DEVNULL)
+        self.procs.append(other)
+        self.wait_until(lambda: self.session_json(SID_A), what="ほかの場所の claude")
+        p = self.start_wait("dev-c", SID_A, "--model", "haiku", "--new")
+        while b"trace: live" not in p.stdout.readline():
+            pass
+        p.send_signal(signal.SIGINT)
+        out = p.stdout.read().decode()
+        p.wait(timeout=10)
+        self.assertIn(f"始めるには: claude-wait dev-c {SID_A} --new --model haiku", out)
+
+    # -- claude-roster new --
+
+    def new_setup(self, standby_title="standby", roster=True):
+        """統括と a（フォルダ work）と standby のタブ。ID の確認は待たない（偽の kitten はペインを開かない）。"""
+        self.env.update(FAKE_LAUNCH_WID="42", CLAUDE_ROSTER_NEW_WAIT="0")
+        (self.d / "dev-c").mkdir()
+        self.write_ls([win(1, "lead", []), win(2, "a", [], cwd=str(self.d / "work"))], [win(3, "s", [])])
+        if standby_title != "standby":
+            data = json.loads((self.d / "ls.json").read_text())
+            data[0]["tabs"][1]["title"] = standby_title
+            (self.d / "ls.json").write_text(json.dumps(data))
+        if roster:
+            self.roster("save")
+
+    def launches(self):
+        return [c for c in self.kcalls() if c[:1] == ["launch"]]
+
+    def test_new_dry_run_writes_nothing(self):
+        self.new_setup()
+        before, rbefore = self.snapshot(), (self.d / "data/roster.json").read_text()
+        (self.d / "data/.lock").unlink(missing_ok=True)
+        out = self.roster("new", "dev-c", "--cwd", str(self.d / "dev-c"), "--prompt", "最初の文", "--dry-run").stdout
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual((self.d / "data/roster.json").read_text(), rbefore)
+        self.assertFalse((self.d / "data/.lock").exists())
+        self.assertFalse((self.d / "rt/claude-wait").exists())
+        self.assertFalse(self.launches())
+        self.assertIn("dev-c: 新しい会話", out)
+        self.assertIn("ID は仮", out)
+        self.assertIn("最初の文: 最初の文（4 文字、1 行）", out)
+        line = next(x for x in out.splitlines() if "kitten @ launch" in x)
+        self.assertIn(" --new --prompt-file ", line)
+        self.assertIn("<最初の文のファイル>", line)
+        r = self.roster("new", "dev-c", "--cwd", str(self.d / "dev-c"), "--dry-run", "--json")
+        got = json.loads(r.stdout)
+        self.assertEqual((got["ok"], got["dry_run"], got["role"], got["prompt"]), (True, True, "dev-c", False))
+        self.assertIn("dev-c: 新しい会話", r.stderr)  # 人の行は標準エラー
+
+    def test_new_launches_into_standby_and_adds_roster(self):
+        self.new_setup()
+        r = self.roster("new", "dev-c", "--cwd", str(self.d / "dev-c"), "--model", "haiku", "--prompt", "動作の試験")
+        la = self.launches()
+        self.assertEqual(len(la), 1)
+        a = la[0]
+        self.assertEqual(a[a.index("--match") + 1], "id:2")
+        self.assertIn("--keep-focus", a)
+        self.assertIn("role=dev-c", a)
+        self.assertEqual(a[a.index("--cwd") + 1], str(self.d / "dev-c"))
+        inner = shlex.split(a[-1])
+        sid = inner[2]
+        self.assertTrue(R.valid_sid(sid))
+        pf = self.d / "rt/claude-wait" / f"{sid}.prompt"
+        self.assertEqual(inner, ["claude-wait", "dev-c", sid, "--model", "haiku", "--new", "--prompt-file", str(pf)])
+        self.assertEqual({c[0] for c in self.kcalls()}, {"ls", "launch"})  # close・send-text などを打たない
+        e = self.saved()["sessions"]["dev-c"]
+        self.assertEqual((e["session_id"], e["cwd"], e["model"], e["model_source"], e["window_id"], e["tab"]),
+                         (sid, str(self.d / "dev-c"), "haiku", "argv", 42, "standby"))
+        self.assertNotIn("absent_since", e)
+        self.assertIn("dev-c", next(t for t in self.saved()["tabs"] if t["title"] == "standby")["roles"])
+        self.assertIn(f"セッション ID: {sid}", r.stdout)
+        self.assertIn("window 42", r.stdout)
+        self.assertIn("名簿に足した", r.stdout)
+        # 確認を待たない（偽の kitten は開かない）ので、文のファイルは消して、渡っていないと出す
+        self.assertFalse(pf.exists())
+        self.assertIn("最初の文は渡っていない", r.stdout)
+        # 次の自動の save でも名簿の ID は変わらない（偽の kitten にペインが無いので absent になるだけ）
+        self.roster("save", "--auto")
+        self.assertEqual(self.saved()["sessions"]["dev-c"]["session_id"], sid)
+
+    def test_new_json(self):
+        self.new_setup()
+        r = self.roster("new", "dev-c", "--cwd", str(self.d / "dev-c"), "--prompt", "x", "--json")
+        got = json.loads(r.stdout)
+        self.assertEqual(r.stdout.count("\n"), 1)
+        self.assertEqual(set(got), {"ok", "dry_run", "role", "session_id", "window_id", "cwd", "model", "tab", "confirmed",
+                                    "roster", "same_cwd", "prompt", "prompt_delivered"})
+        self.assertEqual((got["ok"], got["dry_run"], got["window_id"], got["roster"], got["confirmed"], got["prompt"],
+                          got["prompt_delivered"], got["same_cwd"], got["model"]),
+                         (True, False, 42, "added", False, True, False, [], None))
+        self.assertEqual(self.saved()["sessions"]["dev-c"]["session_id"], got["session_id"])
+        self.assertIn("開いた: dev-c", r.stderr)
+        # 文なしなら prompt_delivered は null。window id が数字でなければ null
+        self.env["FAKE_LAUNCH_WID"] = "abc"
+        (self.d / "dev-d").mkdir()
+        got = json.loads(self.roster("new", "dev-d", "--cwd", str(self.d / "dev-d"), "--json").stdout)
+        self.assertEqual((got["window_id"], got["prompt"], got["prompt_delivered"]), (None, False, None))
+        self.assertIsNone(self.saved()["sessions"]["dev-d"]["window_id"])
+
+    def test_new_tab_forms(self):
+        self.new_setup(standby_title=R.MARK + "standby")
+        self.roster("new", "dev-c", "--cwd", str(self.d / "dev-c"))
+        a = self.launches()[0]
+        self.assertNotIn("--type=tab", a)
+        self.assertEqual(a[a.index("--match") + 1], "id:2")
+        # standby のタブが無ければ作る
+        self.write_ls([win(1, "lead", [])])
+        self.klog.unlink()
+        (self.d / "dev-d").mkdir()
+        self.roster("new", "dev-d", "--cwd", str(self.d / "dev-d"))
+        a = self.launches()[0]
+        self.assertIn("--type=tab", a)
+        self.assertEqual(a[a.index("--tab-title") + 1], "standby")
+
+    def test_new_model_from_config_and_same_cwd(self):
+        self.new_setup()
+        cfg = json.loads((self.d / "config.json").read_text())
+        cfg["roster"] = {"models": {"dev-c": "sonnet"}}
+        (self.d / "config.json").write_text(json.dumps(cfg))
+        (self.d / "alias").symlink_to(self.d / "work")
+        r = self.roster("new", "dev-c", "--cwd", str(self.d / "alias"), "--json")
+        got = json.loads(r.stdout)
+        self.assertEqual(got["same_cwd"], ["a"])  # 別名のパスでもそろえて、断らずに開く
+        self.assertIn(f"注意: dev-c のフォルダ {self.d / 'alias'} は a と同じ", r.stderr)
+        self.assertEqual(r.stderr.count("注意:"), 1)
+        self.assertEqual(got["model"], "sonnet")
+        self.assertIn("--model sonnet", self.launches()[0][-1])
+        self.assertEqual(self.saved()["sessions"]["dev-c"]["model_source"], "config")
+
+    def test_new_refusals_leave_nothing(self):
+        self.new_setup()
+        cfg = json.loads((self.d / "config.json").read_text())
+        cfg["roster"] = {"ignore": ["scratch"]}
+        (self.d / "config.json").write_text(json.dumps(cfg))
+        rost = self.saved()
+        rost["sessions"]["slept"] = {"session_id": SID_D, "cwd": str(self.d / "work"), "sleeping": True}
+        rost["sessions"]["gone"] = {"session_id": SID_C, "cwd": str(self.d / "work"), "state": "absent",
+                                    "absent_since": time.time()}
+        rost["tabs"].append({"title": "standby", "roles": ["slept", "gone"]})
+        (self.d / "data/roster.json").write_text(json.dumps(rost))
+        before = (self.d / "data/roster.json").read_text()
+        (self.d / "file").write_text("")
+        dc = str(self.d / "dev-c")
+        pf = self.d / "p.txt"
+        pf.write_text("x")
+        cases = [
+            (["x.y", "--cwd", dc], 3, "名前が使えない"), (["dev_c", "--cwd", dc], 3, "名前が使えない"),
+            (["a", "--cwd", dc], 3, "もう使われている"), (["slept", "--cwd", dc], 3, "claude-roster wake slept"),
+            (["gone", "--cwd", dc], 3, "もう使われている"), (["lead", "--cwd", dc], 3, "統括"),
+            (["scratch", "--cwd", dc], 3, "roster.ignore"), (["dev-c", "--cwd", str(self.d / "nope")], 3, "フォルダが無い"),
+            (["dev-c", "--cwd", str(self.d / "file")], 3, "フォルダが無い"),
+            (["dev-c", "--cwd", dc + "\nx"], 3, "制御文字"),
+            (["dev-c"], 1, "--cwd"), (["dev-c", "--cwd", dc, "--prompt=-x"], 1, "- で始まる"),
+            (["dev-c", "--cwd", dc, "--prompt", " "], 1, "空"),
+            (["dev-c", "--cwd", dc, "--prompt", "x", "--prompt-file", str(pf)], 1, "片方だけ"),
+            (["dev-c", "--cwd", dc, "--prompt-file", str(self.d / "nope")], 1, "読めない"),
+        ]
+        for args, code, part in cases:
+            for js in ([], ["--json"]):
+                with self.subTest(args=args, json=js):
+                    r = self.roster("new", *args, *js, "--model", "haiku", ok=(code,))
+                    self.assertIn(part, r.stderr)
+                    self.assertEqual(r.stdout, "")  # 断ったときは JSON も出さない
+        self.assertFalse(self.launches())
+        self.assertEqual((self.d / "data/roster.json").read_text(), before)
+        self.assertFalse(list((self.d / "rt").glob("claude-wait/*.prompt")))
+        # kitty が無い
+        (self.d / "rt" / f"kitty-{os.getpid()}").unlink()
+        self.assertIn("kitty が無い", self.roster("new", "dev-c", "--cwd", dc, ok=(1,)).stderr)
+        self.assertFalse(self.launches())
+
+    def test_new_launch_failure_leaves_no_prompt_file(self):
+        self.new_setup()
+        before = (self.d / "data/roster.json").read_text()
+        self.env["FAKE_LAUNCH_FAIL"] = "1"
+        r = self.roster("new", "dev-c", "--cwd", str(self.d / "dev-c"), "--prompt", "x", ok=(1,))
+        self.assertIn("launch に失敗", r.stderr)
+        self.assertFalse(list((self.d / "rt").glob("claude-wait/*.prompt")))
+        self.assertEqual((self.d / "data/roster.json").read_text(), before)
+
+    def test_new_without_roster_file(self):
+        self.new_setup(roster=False)
+        out = self.roster("new", "dev-c", "--cwd", str(self.d / "dev-c")).stdout
+        self.assertIn("名簿が無いので、claude-roster save で載せる", out)
+        self.assertFalse((self.d / "data/roster.json").exists())
+
+    def test_new_end_to_end_restart_sleep_wake(self):
+        """new で開いたペイン（本当に claude-wait と偽の claude を動かす）に、すぐ restart・sleep・wake が効く。"""
+        self.env.update(FAKE_LAUNCH_SPAWN=str(self.d / "spawned"), FAKE_LS_LIVE="1", FAKE_LS_CHILDREN="1",
+                        FAKE_LS_AUTOCLOSE="1", FAKE_ARGV_LOG=str(self.d / "argv.log"),
+                        CLAUDE_ROSTER_WAIT_CMD=str(ROOT / "bin/claude-wait"), CLAUDE_ROSTER_NEW_WAIT="10",
+                        FAKE_LAUNCH_WID="90")
+        self.addCleanup(self.kill_spawned)
+        (self.d / "projects").mkdir()  # 会話記録の置き場はあるが、この ID の記録はまだ無い（何も送っていない）
+        (self.d / "dev-c").mkdir()
+        self.write_ls([dict(win(1, "lead", []), keep=True)], [dict(win(3, "s", []), keep=True)])
+        self.roster("save")
+        r = self.roster("new", "dev-c", "--cwd", str(self.d / "dev-c"), "--model", "opus", "--prompt", "最初の文", "--json")
+        got = json.loads(r.stdout)
+        sid = got["session_id"]
+        self.assertEqual((got["confirmed"], got["prompt_delivered"], got["window_id"]), (True, True, 90), r.stderr)
+        self.assertEqual(self.argv_log(), [["--session-id", sid, "-n", "dev-c", "--model", "opus", "最初の文"]])
+        self.assertIn(f"claude の起動を確認した", r.stderr)
+        # restart: claude-wait から開いているので断らず、同じペインで同じ ID を開き直す（記録が無いので始め直す）
+        out = self.roster("restart", "dev-c", "--model", "haiku").stdout
+        self.assertIn("開き直した", out)
+        self.assertEqual(self.argv_log()[1], ["--session-id", sid, "-n", "dev-c", "--model", "haiku"])
+        # 名簿の ID は変わらない
+        self.roster("save")
+        self.assertEqual(self.saved()["sessions"]["dev-c"]["session_id"], sid)
+        # sleep → wake（wake は claude-wait の形で同じ ID を開く）
+        out = self.roster("sleep", "dev-c").stdout
+        self.assertIn("寝かせた: dev-c", out)
+        self.assertTrue(self.saved()["sessions"]["dev-c"]["sleeping"])
+        self.wait_until(lambda: not self.session_json(sid), what="寝かせた claude の終わり")
+        self.assertIn("足す: dev-c", self.roster("wake", "dev-c", "--dry-run").stdout)
+        self.klog.unlink()
+        self.roster("wake", "dev-c")
+        la = self.launches()
+        self.assertEqual(len(la), 1)
+        self.assertEqual(shlex.split(la[0][-1]), [str(ROOT / "bin/claude-wait"), "dev-c", sid, "--model", "haiku"])
+        # 起こしたあとも restart が効く
+        self.wait_until(lambda: len(self.argv_log()) >= 3, what="起こした claude の起動")
+        self.assertEqual(self.argv_log()[2], ["--session-id", sid, "-n", "dev-c", "--model", "haiku"])
+        self.assertIn("開き直した", self.roster("restart", "dev-c").stdout)
+
+    def kill_spawned(self):
+        f = self.d / "spawned"
+        if f.exists():
+            for line in f.read_text().split():
+                try:
+                    os.kill(int(line), 9)
+                except (OSError, ValueError):
+                    pass
 
 class StatusShells(unittest.TestCase):
     """claude-roster status の「背景のシェル」の行（長く続く子のシェル）。"""

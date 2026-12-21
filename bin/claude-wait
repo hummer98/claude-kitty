@@ -1,9 +1,18 @@
 #!/usr/bin/env python3
-"""usage: claude-wait <名前> <セッションID> [--model <モデル>] [--rename]
+"""usage: claude-wait <名前> <セッションID> [--model <モデル>] [--rename] [--new [--prompt-file <ファイル>]]
 
 --model を付けると、そのモデルで再開する（claude --resume <ID> --model <モデル>）。
 --rename を付けると、再開するときにセッション名を <名前> にする（claude --resume <ID> -n <名前>）。
 ただし resume では -n が効かないので、再開の前に「/rename <名前> と打ってください」と表示する。
+
+新しい会話（claude-roster new）: --new を付けると、最初の 1 回は claude --session-id <ID> -n <名前> で新しく始める。
+--prompt-file を付けると、そのファイルの中身を最初の文として渡す（読んだら消す。消すのは
+$XDG_RUNTIME_DIR/claude-wait/ の下のファイルだけ）。
+まだ何も送っていない会話は会話記録が無く、--resume で開けない。そこで開く前に毎回、会話記録
+（$CLAUDE_PROJECTS_DIR、無ければ $CLAUDE_CONFIG_DIR か ~/.claude の projects/*/<ID>.jsonl）を探し、確実に無いときは
+--resume の代わりに --session-id <ID> -n <名前> で同じ ID を始め直す（restart・wake のあとも同じ）。
+置き場を読めないとき・CLAUDE_WAIT_CLAUDE で別の claude を開くのに置き場が指定されていないときは、--resume のまま
+（会話記録のある ID に --session-id を打つと claude は断るが、その分だけ開けないので、分からないときは開く側に倒す）。
 
 待つ相手の JSON の kind が "bg"（Claude Code の daemon の中の背景セッション）なら、前面の claude を
 /exit しても終わらない。その旨と pid を表示するだけで、自動では止めない（作業中かもしれないので）。
@@ -41,6 +50,7 @@ INTERVAL = float(os.environ.get("CLAUDE_WAIT_INTERVAL", "2"))
 SESSIONS = Path(os.environ.get("CLAUDE_SESSIONS_DIR")
                 or Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "sessions")
 CLAUDE = os.environ.get("CLAUDE_WAIT_CLAUDE") or "claude"  # テスト用: 偽の claude
+SID_RE = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 NEEDED_MISSES = 3
 TRACE = bool(os.environ.get("CLAUDE_WAIT_TRACE"))  # テスト用: 判定の変化を stderr に出す（固定の sleep で待たずに済むように）
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
@@ -144,6 +154,60 @@ def wait_free(name, sid):
     return told
 
 
+def projects_dir(env=None):
+    """会話記録の置き場。分からなければ None（そのときは --resume の側に倒す）。"""
+    env = os.environ if env is None else env
+    if env.get("CLAUDE_PROJECTS_DIR"):
+        return Path(env["CLAUDE_PROJECTS_DIR"])
+    if env.get("CLAUDE_CONFIG_DIR"):
+        return Path(env["CLAUDE_CONFIG_DIR"]) / "projects"
+    if env.get("CLAUDE_SESSIONS_DIR") or env.get("CLAUDE_WAIT_CLAUDE"):
+        # sessions だけを別にした・包みのコマンドが別の置き場を使うかもしれない: 会話記録の置き場は決められない
+        return None
+    return Path.home() / ".claude" / "projects"
+
+
+def transcript_state(sid, env=None):
+    """"present"（会話記録がある）/ "absent"（確実に無い）/ "unknown"（置き場が分からない・読めない）。"""
+    d = projects_dir(env)
+    if d is None:
+        return "unknown"
+    try:
+        if not d.is_dir():
+            return "unknown"
+        return "present" if any(d.glob(f"*/{sid}.jsonl")) else "absent"
+    except OSError:
+        return "unknown"
+
+
+def start_argv(sid, name, model, rename, fresh, prompt=None):
+    """claude の argv。fresh なら --session-id で新しく始める（-n が効く）。でなければ --resume。"""
+    if fresh:
+        return ([CLAUDE, "--session-id", sid, "-n", name] + (["--model", model] if model else [])
+                + ([prompt] if prompt is not None else []))
+    return [CLAUDE, "--resume", sid] + (["--model", model] if model else []) + (["-n", name] if rename else [])
+
+
+def read_prompt(path, wdir):
+    """最初の文のファイルを読む（読めない・使えない文は注意を出して None）。wdir の下のファイルなら消す。"""
+    p = Path(path)
+    try:
+        text = p.read_text()
+    except (OSError, UnicodeDecodeError) as e:
+        print(f"注意: 最初の文のファイルを読めない（文なしで開く）: {e}", flush=True)
+        return None
+    try:
+        if p.resolve().parent == wdir.resolve():
+            p.unlink()  # 1 回だけ使う（開き直しで同じ文を二度送らない）。呼ぶ側の置いたほかの場所のファイルは消さない
+    except OSError:
+        pass
+    if not text.strip() or "\0" in text or text.lstrip().startswith("-"):
+        # - で始まる文は claude がオプションと読む。NUL はコマンド行に載らない
+        print("注意: 最初の文が空か、- で始まるか、NUL を含む（文なしで開く）", flush=True)
+        return None
+    return text
+
+
 def write_json(path, data):
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     tmp.write_text(json.dumps(data))
@@ -174,23 +238,32 @@ def main():
     if any(a in ("-h", "--help") for a in sys.argv[1:]):  # 使い方を出して終わる（シェルには入らない）
         print(__doc__.strip())
         return
-    argv, rename, model = [], False, None
+    argv, rename, model, new, prompt_file = [], False, None, False, None
     it = iter(sys.argv[1:])
     for a in it:
         if a == "--rename":
             rename = True
+        elif a == "--new":
+            new = True
         elif a == "--model":
             model = next(it, None)
         elif a.startswith("--model="):
             model = a.split("=", 1)[1]
+        elif a == "--prompt-file":
+            prompt_file = next(it, None) or ""
+        elif a.startswith("--prompt-file="):
+            prompt_file = a.split("=", 1)[1]
         else:
             argv.append(a)
-    if len(argv) != 2 or ("--model" in sys.argv[1:] and not model):
-        print("usage: claude-wait <name> <session-id> [--model <model>] [--rename]")
+    if len(argv) != 2 or ("--model" in sys.argv[1:] and not model) or prompt_file == "":
+        print("usage: claude-wait <name> <session-id> [--model <model>] [--rename] [--new [--prompt-file <file>]]")
         shell()
     name, sid = argv
     wait_id = sid  # 引数の ID（ロック・.waiter・.next の名前）。sid は開く ID で、続きの指示で変わりうる
-    if not re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", sid):
+    if prompt_file is not None and not new:
+        print(f"[{name}] 注意: --prompt-file は --new のときだけ使う（無視する）", flush=True)
+        prompt_file = None
+    if not re.fullmatch(SID_RE, sid):
         print(f"claude-wait: セッション ID の形が違う: {sid}")
         shell()
     rt = runtime_dir()
@@ -205,7 +278,11 @@ def main():
         if wait_free(name, sid):
             print("終了を確認しました。再開します…", flush=True)
     except KeyboardInterrupt:
-        print(f"\n[{name}] 待機をやめました。再開するには: claude-wait {name} {sid}")
+        if new:
+            print(f"\n[{name}] 待機をやめました。始めるには: claude-wait {name} {sid} --new"
+                  + (f" --model {model}" if model else ""))
+        else:
+            print(f"\n[{name}] 待機をやめました。再開するには: claude-wait {name} {sid}")
         lock.close()
         shell()
     # claude の Ctrl-C で自分が止まらないように、待ち受け側は SIGINT を無視し、子には既定に戻して渡す
@@ -221,11 +298,22 @@ def main():
         write_json(waiter, {"pid": os.getpid(), "start": start_time(os.getpid()), "name": name, "session_id": wait_id})
     except OSError as e:
         print(f"[{name}] 続きの指示の置き場を作れない（restart は使えない）: {e}", flush=True)
+    prompt = read_prompt(prompt_file, wdir) if prompt_file else None
+    first = True
     while True:
-        if rename:  # resume では -n で名前が変わらないので、手で打ってもらう（-n は害がないので残す）
+        st = transcript_state(sid)
+        # 新しく始めるのは、会話記録が確実に無いとき（何も送らないまま止めた会話は --resume で開けない）と、
+        # --new の最初の 1 回（ID は呼ぶ側が新しく作ったもの。置き場が分からなくても始める）
+        fresh = st == "absent" or (new and first and st != "present")
+        if not fresh and first and prompt is not None:
+            print(f"[{name}] 注意: この ID には会話記録があるので、最初の文は渡さずに再開する", flush=True)
+        if fresh and not first:
+            print(f"[{name}] まだ会話が始まっていないので、同じ ID で新しく始めます", flush=True)
+        if rename and not fresh:  # resume では -n で名前が変わらないので、手で打ってもらう（-n は害がないので残す）
             print(f"[{name}] 再開したら /rename {name} と打ってください。", flush=True)
-        subprocess.run([CLAUDE, "--resume", sid] + (["--model", model] if model else []) + (["-n", name] if rename else []),
+        subprocess.run(start_argv(sid, name, model, rename, fresh, prompt if first else None),
                        preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
+        first = False
         follow = take_next(nxt, wait_id)
         if follow and follow.get("action") == "exit":
             # claude-roster sleep: シェルに戻らずに終わる（ペインごと閉じる。会話は claude-roster wake で戻す）
@@ -262,7 +350,10 @@ def main():
     except OSError:
         pass
     lock.close()  # claude が終わるまでロックを持つ（その間に別の claude-wait が開かないように）
-    print(f"[{name}] claude が終了しました。再開するには: claude --resume {sid}")
+    if transcript_state(sid) == "absent":  # 何も送らずに終えた会話は --resume で開けない
+        print(f"[{name}] claude が終了しました（会話はまだ始まっていない）。始めるには: claude-wait {name} {sid}")
+    else:
+        print(f"[{name}] claude が終了しました。再開するには: claude --resume {sid}")
     shell()
 
 

@@ -13,6 +13,7 @@ claude-roster restart dev-a --model sonnet   # 1 人を、同じペインで開�
 claude-roster sleep dev-a          # 1 人を寝かせる（claude を止めてペインを閉じ、名簿に残す。idle のときだけ）
 claude-roster wake dev-a           # 寝かせた役割を開き直し、同じ会話を resume する
 claude-roster fork dev-a dev-b     # dev-a の会話を分けて、新しい役割 dev-b のペインで開く（dev-a はそのまま）
+claude-roster new dev-c --cwd ~/work/dev-c --model sonnet   # 新しい会話の役割 dev-c を standby に開く（すぐ restart・sleep・wake が効く）
 claude-roster reboot [--dry-run]   # kitty ごと起動し直して元に戻す（kitty の中の claude が自分で呼べる。全員が idle か、人の返事を待っているときだけ）
 claude-roster show [--from FILE]   # 名簿の中身
 ```
@@ -367,7 +368,7 @@ kitty は動いていて一部だけ欠けているときも同じ `claude-roste
    - `model`: SRC のフォルダの settings の値（`settings.local.json`、無ければ `settings.json`。保存と同じ読み方）、無ければ名簿の SRC のモデル。
      **settings.json は元のフォルダの値、起動（`--model`）は `--model` か名簿**で、2 つは違うことがある
    - `autoMemoryDirectory`: SRC の値の最後から 2 番目の要素が SRC の名前ならそこを NEW に替えたもの
-     （`~/.claude/projects/mod-keeper/memory` → `~/.claude/projects/bhp/memory`）。そうでなければ（共有のメモリなど）
+     （`~/.claude/projects/dev-a/memory` → `~/.claude/projects/dev-b/memory`）。そうでなければ（共有のメモリなど）
      `~/.claude/projects/<NEW>/memory`。そのフォルダも作る（中身は写さない）
    - `permissions.additionalDirectories`: SRC から写す。ほかの項目は写さない
    - CLAUDE.md は作らない
@@ -395,7 +396,54 @@ kitty は動いていて一部だけ欠けているときも同じ `claude-roste
 最初の文は頭の 1 行（60 字まで）と長さ・行数だけ出し、命令の中では `<最初の文>` に置き換える。
 
 NEW は claude-wait から開いていないので、そのままでは `restart` できない（断る）。一度 `sleep` して `wake` すれば claude-wait で開き直す。
+経緯の要らない新しい役割で、最初から `restart` したいなら `new` を使う。
 `-n NEW` が分岐で効かなければ（resume では効かない）、NEW のペインで `/rename NEW` と打つ（claude-roster は打たない）。
+
+## new
+
+`claude-roster new ROLE --cwd DIR [--model M] [--prompt TEXT | --prompt-file FILE] [--json] [--dry-run] [--force]`
+
+新しい会話（新しいセッション ID）の役割 ROLE を、DIR で standby のタブに開く。fork と違って元の会話は持たない。
+ペインは restore・wake と同じく claude-wait から開くので、**開いた直後から `restart`・`sleep`・`wake` が効く**。
+
+1. 断る（exit 3）: ROLE が英数字とハイフン以外（先頭は英数字。fork と同じ）・すでに使われている（kitty のペインか名簿にいる。
+   寝ている役割なら「`claude-roster wake ROLE`。新しい会話にするなら、起こしてから /clear」と案内する）・統括（`view.left`）と同じ名前
+   （統括を standby に開くと並べ方の前提が崩れる）・設定の `roster.ignore` にある（保存が名簿に載せないので）。
+   DIR が無い・フォルダでない・名前に制御文字がある（**フォルダは作らない**。CLAUDE.md や `.claude/settings.json` も先に用意しておく）。
+   作った ID がどこかで開かれている（uuid4 なので実際には起きない）。
+2. exit 1: `--cwd` が無い（呼ぶ側のいまのフォルダを既定にすると、呼んだ役割と同じフォルダで開く取り違えになるため、何を足せばよいかを
+   文で返す）・最初の文の誤り（fork と同じ規則）・kitty が無い・`kitten @ launch` の失敗。
+   保護する窓（`view.guard`）が前面にあるときは開かない（exit 2。`--force` で実行。`--dry-run` は通る）。
+3. ほかの役割（名簿か kitty にいる。寝ている役割も）と同じフォルダでも開く。そのときは注意を 1 行出す（パスは realpath でそろえる）:
+   `注意: dev-c のフォルダ /w は dev-a・dev-b と同じ（同じフォルダの設定・メモリ・会話記録の置き場を使う）`
+4. ID は new が作り（uuid4）、`kitten @ launch --keep-focus` で standby タブ（印つきの「● standby」にも当たる。無ければ作る）に
+   `bash -lic 'claude-wait ROLE ID [--model M] --new [--prompt-file F]'` を開く（`--var role=ROLE --cwd DIR`）。設定の `roster.claude` が
+   DIR に当たれば、restore と同じく `CLAUDE_WAIT_CLAUDE` で渡す。モデルは `--model`、無ければ設定の `roster.models[ROLE]`、
+   どちらも無ければ付けない（claude がフォルダの settings か既定で決める）。
+5. 開いたらすぐ名簿に足す（standby のタブ。ID を先に決めているので `session_id` も書く。`absent_since` は付けない）。名簿のファイルが
+   無ければ書かず、「claude-roster save で載せる」と出す。名簿のロックは開く前から書き終わりまで持つ。
+6. 最大 15 秒（`CLAUDE_ROSTER_NEW_WAIT`）、そのペインで ID の claude が動き出すのを待つ（`~/.claude/sessions` の記録）。
+   見えなくても exit 0（DIR が別の `CLAUDE_CONFIG_DIR` を使うと見えないことがある。次の save がペインから拾う）。
+7. 出力: 計画の行（完全な ID・フォルダ・モデル・最初の文の頭・打つ命令）、`開いた: ROLE（window N。名簿に足した）`、
+   `セッション ID: <ID>（claude の起動を確認した | N 秒で見えなかった。ペインを見る）`。
+   `--json` なら、人の行は標準エラーへ回し、成功したときだけ標準出力に JSON を 1 行:
+   `{"ok", "dry_run", "role", "session_id", "window_id", "cwd", "model", "tab", "confirmed", "roster", "same_cwd", "prompt", "prompt_delivered"}`
+   （`window_id` は `kitten @ launch` の出力が数字でなければ `null`。`roster` は `added`／`none`。`prompt_delivered` は文なしなら `null`）。
+   断り・失敗は、ほかの命令と同じく終了コードと標準エラーの文だけ。
+
+最初の 1 通: `--prompt TEXT` か `--prompt-file FILE`（fork と同じ規則）。new は文を `$XDG_RUNTIME_DIR/claude-wait/<ID>.prompt`（本人だけ）に
+写して claude-wait に渡し、claude-wait が claude を開く直前に読んで消し、`claude --session-id <ID> -n ROLE [--model M] <文>` の
+最後の引数にする（kitty と claude-wait のコマンド行に長い文を載せない。読んだら消すので、開き直しで二度送らない）。
+`kitten @ launch` が失敗したとき・待ちの間に読まれなかったときは、new がファイルを消し、「最初の文は渡っていない」と出す
+（`prompt_delivered: false`）。文は claude のコマンド行には残る（`ps` で見える。秘密を書かない）。
+
+`--dry-run` は何も書かず開かず（名簿のロック・名簿の置き場・文のファイルも作らない）、計画と打つ命令（文のファイルは
+`<最初の文のファイル>` に置き換える）を出す。ID は仮（実行のときに作り直す）。
+
+claude-wait の `--new`: 最初の 1 回だけ `--session-id` で新しく始める（`-n ROLE` もここで効く）。まだ何も送っていない会話は会話記録が
+無く `--resume` で開けないので、claude-wait は開く前に毎回会話記録を探し、確実に無いときは `--resume` の代わりに同じ ID を
+`--session-id` で始め直す（restart・sleep → wake のあとも同じ。会話記録のある ID に `--session-id` を打つと claude は断る）。
+置き場が分からない（`roster.claude` の包みで開いていて `CLAUDE_CONFIG_DIR` が無いなど）・読めないときは `--resume` のまま。
 
 ## 設定
 
@@ -421,6 +469,7 @@ reboot: `CLAUDE_ROSTER_DETACH`（`systemd-run`・`double-fork`・`none`。既定
 restart: `CLAUDE_ROSTER_CLAUDE`（背景に移った会話の host を止める `claude stop` のコマンド。既定は設定の `roster.claude`、無ければ `claude`）。
 試験用: `CLAUDE_ROSTER_RESTART_TEST_HOOK`（止める直前の確認の前に `before-recheck` で呼ぶ差し込み。本番では設定しない）、
 `CLAUDE_ROSTER_RESTART_REOPEN_WAIT`（止めたあと開き直しを待つ秒、既定 30）。
+new: `CLAUDE_ROSTER_NEW_WAIT`（開いたあと ID の claude を待つ秒、既定 15。0 で待たない）。fork: `CLAUDE_ROSTER_FORK_WAIT`（同じく 15）。
 `claude-kitty` は `CLAUDE_KITTY_CLASS`（窓のクラス。`kitty-claude` 以外のときは KWin で動かさない）と `CLAUDE_KITTY_START_AS` で、
 試験用の kitty を別に起動できる。claude-wait は `CLAUDE_WAIT_CLAUDE`（試験用の偽の claude）。
 
