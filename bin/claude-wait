@@ -14,7 +14,7 @@ $XDG_RUNTIME_DIR/claude-wait/ の下のファイルだけ）。
 置き場か、その下のフォルダのどれかを読めないとき・CLAUDE_WAIT_CLAUDE で別の claude を開くのに置き場が指定されて
 いないときは、「分からない」として --resume のまま（会話記録のある ID に --session-id を打つと claude は断るので）。
 それでも見誤って --session-id で開き、claude がすぐ（CLAUDE_WAIT_FRESH_FAIL 秒、既定 5 秒以内に）0 でない値で
-終わったら、--resume でもう一度開く（--new の最初の 1 回は除く。その ID は呼ぶ側が新しく作ったもの）。
+終わったら（シグナルで終わった値・続きの指示があるときは除く）、--resume でもう一度開く（--new の最初の 1 回は除く。その ID は呼ぶ側が新しく作ったもの）。
 
 待つ相手の JSON の kind が "bg"（Claude Code の daemon の中の背景セッション）なら、前面の claude を
 /exit しても終わらない。その旨と pid を表示するだけで、自動では止めない（作業中かもしれないので）。
@@ -341,7 +341,9 @@ def main():
         t0 = time.monotonic()
         rc = subprocess.run(start_argv(sid, name, model, rename, fresh, prompt if first else None),
                             preexec_fn=child_sigint).returncode
-        if fresh and not brand_new and rc != 0 and time.monotonic() - t0 < FRESH_FAIL:
+        # シグナルで終わった（負の値・128+N。restart・sleep が止めた）ときと、続きの指示があるときは断られたのではない
+        refused_now = 0 < rc < 128 and not nxt.exists()
+        if fresh and not brand_new and refused_now and time.monotonic() - t0 < FRESH_FAIL:
             # 記録が見えなかっただけで会話はあった（claude が「already in use」で断った形）。--resume で開き直す
             refused.add(sid)
             print(f"[{name}] 新しく始められなかったので（会話はあるかもしれない）、--resume で開き直します", flush=True)

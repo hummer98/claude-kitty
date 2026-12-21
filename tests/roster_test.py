@@ -1779,7 +1779,7 @@ printf '{"pid":%d,"sessionId":"%s","cwd":"%s","procStart":"%s","status":"%s","ki
   $$ "$sid" "$PWD" "$st" "$(cat "$FAKE_STATUS_FILE" 2>/dev/null || echo idle)" "$kind" \
   "$([ -n "$nm" ] && printf ',"name":"%s"' "$nm")" > "$CLAUDE_SESSIONS_DIR/$$.json"
 if [ -n "$FAKE_HOOK" ]; then "$FAKE_HOOK" "$sid"; fi
-if [ -n "$FAKE_ONESHOT" ]; then rm -f "$CLAUDE_SESSIONS_DIR/$$.json"; exit 0; fi
+if [ -n "$FAKE_ONESHOT" ]; then rm -f "$CLAUDE_SESSIONS_DIR/$$.json"; exit "${FAKE_EXIT_RC:-0}"; fi
 if [ -n "$FAKE_IGNORE_TERM" ]; then trap 'echo "ignored $sid" >> "$FAKE_CLAUDE_LOG"' TERM
 else trap 'rm -f "$CLAUDE_SESSIONS_DIR/$$.json"; echo "term $sid" >> "$FAKE_CLAUDE_LOG"; [ -n "$FAKE_TERM_TOUCH" ] && touch "$FAKE_TERM_TOUCH"; kill $! 2>/dev/null; exit 0' TERM; fi
 sleep 120 & while :; do wait && break; done
@@ -3523,6 +3523,24 @@ json.dump(roster.exit_payload(pid, {SID_A!r}, time.time()), open({str(self.d / '
         p.wait(timeout=20)
         self.assertEqual(self.argv_log(), [["--session-id", SID_A, "-n", "dev-c"]])
 
+    def test_wait_fresh_stopped_by_signal_or_next_is_not_refusal(self):
+        # 始め直した直後に restart・sleep で止められた（シグナルの終わり方・.next がある）のを「断られた」と取り違えない
+        for rc, want_resume in (("143", False), ("1", True)):
+            with self.subTest(rc=rc):
+                for f in (self.d / "hooked", self.d / "argv.log"):
+                    f.unlink(missing_ok=True)
+                self.env.update(FAKE_ARGV_LOG=str(self.d / "argv.log"), FAKE_EXIT_RC=rc)
+                (self.d / "projects/-w").mkdir(parents=True, exist_ok=True)
+                self.write_next_hook(model="haiku")  # 1 回目の claude の間に .next を置き、すぐ終わる
+                p = self.start_wait("dev-c", SID_A)
+                p.wait(timeout=20)
+                want = [["--session-id", SID_A, "-n", "dev-c"], ["--session-id", SID_A, "-n", "dev-c", "--model", "haiku"]]
+                # 1 回目は .next があるので開き直さない。2 回目（.next なし）は 143 ならシグナルとみて開き直さない、
+                # 1 なら断られたとみて --resume で開き直す
+                if want_resume:
+                    want.append(["--resume", SID_A, "--model", "haiku"])
+                self.assertEqual(self.argv_log(), want, p.stdout.read().decode())
+
     def test_wait_new_prompt_file_edges(self):
         self.env.update(FAKE_ARGV_LOG=str(self.d / "argv.log"), FAKE_ONESHOT="1")
         outside = self.d / "mine.txt"
@@ -3564,6 +3582,8 @@ json.dump(roster.exit_payload(pid, {SID_A!r}, time.time()), open({str(self.d / '
         out = p.stdout.read().decode()
         p.wait(timeout=10)
         self.assertIn(f"始めるには: claude-wait dev-c {SID_A} --new --model haiku", out)
+        other.terminate()  # SIGTERM なら偽の claude が自分の sleep も止める（kill -9 だと孫が残る）
+        other.wait(timeout=10)
 
     # -- claude-roster new --
 
@@ -3790,13 +3810,16 @@ json.dump(roster.exit_payload(pid, {SID_A!r}, time.time()), open({str(self.d / '
         self.wait_until(lambda: len(self.argv_log()) >= 3, what="起こした claude の起動")
         self.assertEqual(self.argv_log()[2], ["--session-id", sid, "-n", "dev-c", "--model", "haiku"])
         self.assertIn("開き直した", self.roster("restart", "dev-c").stdout)
+        self.kill_spawned()
 
     def kill_spawned(self):
+        """偽の kitten が動かしたペインの中身を、プロセスグループごと止める（claude-wait・偽の claude・その sleep）。
+        グループは偽の kitten が start_new_session で作ったもの（pid = グループの id）なので、ほかには当たらない。"""
         f = self.d / "spawned"
         if f.exists():
             for line in f.read_text().split():
                 try:
-                    os.kill(int(line), 9)
+                    os.killpg(int(line), signal.SIGKILL)
                 except (OSError, ValueError):
                     pass
 
