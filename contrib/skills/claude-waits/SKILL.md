@@ -34,6 +34,9 @@ claude-waits add usage-5h --repeat --when-cmd 'claude-statusline usage --over 90
 
 # 時刻（繰り返し）。期限は never を明示するか、期限を書く
 claude-waits add morning --at 09:00 --days mon-fri --expires never --why "…" --then "…"
+# 毎時 15 分・30 分ごと（5 分〜24 時間）。止まっていた間の分は戻ったときに 1 回にまとめて届く。もっと短い用は --when-cmd
+claude-waits add patrol --at '*:15' --days mon-fri --expires never --why "…" --then "…"
+claude-waits add tidy --interval 30m --expires never --why "…" --then "…"
 # 会話の文脈が要らない定例は claude -p で自己完結に動かし、結果だけを受け取る
 claude-waits add digest --at 07:30 --prompt-file ~/notes/digest-prompt.md --cwd ~/work --expires never --why "…" --then "…"
 ```

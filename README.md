@@ -351,12 +351,13 @@ PR のレビュー・返事・CI の終わりや毎朝の定例を、セッシ�
 ```sh
 claude-waits add pr-42 --gh-pr OWNER/REPO#42 --expires 3d --why "PR 42 のレビューを待つ" --then "読んで直し、push して返信する"
 claude-waits add morning --at 09:00 --days mon-fri --expires never --why "…" --then "…"
+claude-waits add patrol --at '*:15' --expires never --why "…" --then "…"      # 毎時 15 分（--interval 30m で 30 分ごと）
 claude-waits add nightly --cloud ROUTINE_ID --desc "夜のまとめ（/schedule）" --why "…" --expires never
 claude-waits list / done KEY / rm KEY
 ```
 
 - 台帳は `$XDG_STATE_HOME/claude-kitty/waits/<キー>.json`（1 件 1 ファイル、同じキーは上書き）。持ち主は役割（セッション ID でない）。
-- 常駐 `claude-waits run`（`tools/install.sh --systemd` / `--launchd`）が出来事（`--when-cmd`・`--gh-pr`）と時刻（`--at`）を調べ、成立したら relay の `receive()`（同じ端末の `local` 送り）で持ち主の受信箱へ。不在・`relay.receivers` に無い役割の分と期限切れは統括へ。時刻は止まっていた間の分を 1 回だけ後追い（既定 12 時間の窓）。`--prompt-file` なら `claude -p` で動かして結果を届ける。
+- 常駐 `claude-waits run`（`tools/install.sh --systemd` / `--launchd`）が出来事（`--when-cmd`・`--gh-pr`）と時刻（`--at HH:MM`・毎時 `--at '*:MM'`・`--interval`）を調べ、成立したら relay の `receive()`（同じ端末の `local` 送り）で持ち主の受信箱へ。不在・`relay.receivers` に無い役割の分と期限切れは統括へ（毎時・`--interval` は、不在の分は見送り、`claude -p` も動かさない。設定の誤りは記録ごとに 1 回だけ統括へ）。時刻は止まっていた間の分を 1 回だけ後追い（毎日の待ちは既定 12 時間の窓。毎時・`--interval` は窓なしで 1 回にまとめる）。`--prompt-file` なら `claude -p` で動かして結果を届ける。
 - `tools/install.sh --hooks=waits` の hook が、その役割の登録中の待ちを SessionStart と、台帳が変わったときの UserPromptSubmit で見せる。ステータス行に `wait: N`。
 - `/schedule`（クラウド）との振り分けは skill（`contrib/skills/claude-waits/SKILL.md`）の決まりで AI が決め、クラウドに回したものも `--cloud` で台帳に残す。
 

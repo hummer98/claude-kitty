@@ -23,6 +23,7 @@ import contextlib
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import signal
@@ -116,7 +117,10 @@ def now_iso(t):
 
 def when_ja(t):
     """台帳の一覧・知らせに出す日時（手元の時刻。年は今年なら省く）。"""
-    d = datetime.fromtimestamp(t)
+    try:
+        d = datetime.fromtimestamp(t)
+    except (OverflowError, OSError, ValueError):
+        return "?"  # 手で直した記録の扱えない日時でも、一覧と知らせを止めない
     return d.strftime("%m/%d %H:%M") if d.year == datetime.now().year else d.strftime("%Y/%m/%d %H:%M")
 
 
@@ -227,6 +231,140 @@ def prev_occurrence(now, h, m, days):
     raise ValueError("予定の曜日が無い")
 
 
+# ---- 毎時（--at '*:MM'）・N 分ごと（--interval） -------------------------------------------------------
+#
+# どちらも kind は at のまま（発火・後追い・--prompt-file・一覧・hook の扱いを毎日の待ちと共有するため）。cond の形:
+#   毎日 HH:MM  {"h": 9, "m": 0, "at": "09:00", "days": [...]}
+#   毎時 :MM    {"h": None, "m": 15, "at": "*:15", "days": [...]}
+#   N 分ごと    {"interval": 1800, "anchor": 登録の時刻, "at": "30 分ごと", "days": [...]}
+# 毎時は h を null にし、N 分ごとは h・m を持たない: 古い版の valid_record は h が整数であることを見るので、
+# 新しい形の記録を「読めない記録」として飛ばす（版を戻しても check が落ちない）。
+
+MIN_INTERVAL = 5 * 60                 # 届くたびにセッションが 1 ターン動く。常駐の poll より短い間隔は守れない
+MAX_INTERVAL = 24 * 3600              # それより長いものは --at HH:MM（曜日つき）で書ける
+PROMPT_MIN_INTERVAL = 30 * 60         # claude -p の上限（既定 30 分）より短いと、動いている間に過ぎた回が見送られ続け、予定どおりに動かないため
+SCAN_DAYS = 8                         # 曜日で絞った予定を探す範囲（週に 1 度の曜日でも見つかる長さ）
+
+
+def parse_hourly(text):
+    """--at '*:MM' を分（0〜59）にする。'*:MM' の形でなければ None（HH:MM として読む）。"""
+    t = str(text).strip()
+    if not t.startswith("*"):
+        return None
+    m = re.fullmatch(r"\*:([0-5]?[0-9])", t)
+    if not m:
+        raise Usage(f"--at の毎時は *:MM（*:00〜*:59）: {text!r}")
+    return int(m.group(1))
+
+
+def parse_interval(text):
+    """--interval を秒（整数）にする。下限 5 分・上限 24 時間。"""
+    sec = parse_duration(text)
+    if sec < MIN_INTERVAL:
+        raise Usage(f"--interval は {MIN_INTERVAL // 60} 分以上: {text!r}（もっと短い用は --when-cmd の出来事にする）")
+    if sec > MAX_INTERVAL:
+        raise Usage(f"--interval は {MAX_INTERVAL // 3600} 時間まで: {text!r}（それより長いものは --at HH:MM と --days）")
+    return int(round(sec))
+
+
+def interval_ja(sec):
+    sec = int(sec)
+    return f"{sec // 3600} 時間ごと" if sec % 3600 == 0 else f"{sec // 60} 分ごと" if sec % 60 == 0 else f"{sec} 秒ごと"
+
+
+def sched_kind(c):
+    """cond の形: "interval"（N 分ごと）・"hourly"（毎時）・"daily"（毎日 HH:MM）。"""
+    if "interval" in c:
+        return "interval"
+    return "hourly" if c.get("h") is None else "daily"
+
+
+def is_periodic(rec):
+    """毎時・N 分ごとの待ちか（後追い・届け残り・持ち主の不在の扱いが毎日の待ちと違う）。"""
+    return rec.get("kind") == "at" and sched_kind(rec.get("cond") or {}) != "daily"
+
+
+def period_of(c):
+    k = sched_kind(c)
+    return float(c["interval"]) if k == "interval" else 3600.0 if k == "hourly" else 86400.0
+
+
+def _hour_slot(now, m, step):
+    """手元の時刻で、now の時の MM 分から step 時間ずらした予定（夏時間は Python に任せる）。"""
+    base = datetime.fromtimestamp(now).replace(minute=0, second=0, microsecond=0, fold=0)
+    d = base + timedelta(hours=step)
+    return datetime(d.year, d.month, d.day, d.hour, m).timestamp(), d.weekday()
+
+
+def _interval_k(now, c):
+    """anchor + k*D <= now となる最大の k（刻みで回さず割り算で出す。浮動小数の端は前後で直す）。"""
+    a, D = float(c["anchor"]), float(c["interval"])
+    k = int((now - a) // D)
+    while a + (k + 1) * D <= now:
+        k += 1
+    while a + k * D > now:
+        k -= 1
+    return k
+
+
+def next_for(now, c):
+    """now より後の、いちばん近い予定の時刻（3 つの形をここで分ける）。"""
+    k = sched_kind(c)
+    days = c.get("days") or list(range(7))
+    if k == "daily":
+        return next_occurrence(now, c["h"], c["m"], days)
+    if k == "hourly":
+        for i in range(0, SCAN_DAYS * 24 + 2):
+            t, wd = _hour_slot(now, c["m"], i)
+            if t > now and wd in days:
+                return t
+        raise ValueError("予定の曜日が無い")
+    a, D = float(c["anchor"]), float(c["interval"])
+    j = max(_interval_k(now, c) + 1, 1)  # 最初の回は登録から D 後
+    for i in range(0, int(SCAN_DAYS * 86400 // D) + 2):
+        t = a + (j + i) * D
+        if datetime.fromtimestamp(t).weekday() in days:
+            return t
+    raise ValueError("予定の曜日が無い")
+
+
+def prev_for(now, c, all_days=False):
+    """now 以前の、いちばん近い予定の時刻。all_days なら曜日で絞らない。無ければ None（N 分ごとの最初の回より前）。"""
+    k = sched_kind(c)
+    days = list(range(7)) if all_days else (c.get("days") or list(range(7)))
+    if k == "daily":
+        return prev_occurrence(now, c["h"], c["m"], days)
+    if k == "hourly":
+        for i in range(0, SCAN_DAYS * 24 + 2):
+            t, wd = _hour_slot(now, c["m"], -i)
+            if t <= now and wd in days:
+                return t
+        return None
+    a, D = float(c["anchor"]), float(c["interval"])
+    j = _interval_k(now, c)
+    for i in range(0, int(SCAN_DAYS * 86400 // D) + 2):
+        if j - i < 1:
+            return None
+        t = a + (j - i) * D
+        if datetime.fromtimestamp(t).weekday() in days:
+            return t
+    return None
+
+
+COUNT_MAX = 999
+
+
+def count_between(t0, t1, c):
+    """t0 から t1 まで（両端を含む）の、曜日の中の予定の数（まとめた回数の表示用。COUNT_MAX で止める）。"""
+    n, t = 0, t0 - 1
+    while n < COUNT_MAX:
+        t = next_for(t, c) if t < t1 else None
+        if t is None or t > t1:
+            break
+        n += 1
+    return n
+
+
 def parse_pr(text):
     """https://github.com/OWNER/REPO/pull/N か OWNER/REPO#N を (owner/repo, N) にする。"""
     t = str(text).strip()
@@ -297,6 +435,15 @@ def _int(v):
     return isinstance(v, int) and not isinstance(v, bool)
 
 
+TIME_MAX = 32503680000.0              # 3000 年。これより先・NaN・inf は datetime に渡せず、poll のたびに落ちるため
+
+
+def _time_ok(v):
+    """毎時・N 分ごとの記録の日時（anchor・next_at・missed_since）が扱える数か（有限で 0〜TIME_MAX）。"""
+    # 大小を先に比べる: float に直せない大きさの整数（10**400 など）は math.isfinite が OverflowError を出すため
+    return _num(v) and 0 <= v <= TIME_MAX and math.isfinite(v)
+
+
 def valid_record(rec, stem):
     """台帳の 1 件の形が正しいか。手で直した・古い・壊れた記録で check が途中で落ちないよう、使う型を全部見る。"""
     if not (isinstance(rec, dict) and rec.get("key") == stem and isinstance(rec.get("role"), str) and KEY_RE.match(rec["role"])
@@ -334,9 +481,19 @@ def valid_record(rec, stem):
                 and isinstance(c.get("base", {}), dict))
     if k == "at":
         days = c.get("days")
-        return (_int(c.get("h")) and 0 <= c["h"] <= 23 and _int(c.get("m")) and 0 <= c["m"] <= 59
-                and isinstance(days, list) and days and all(_int(d) and 0 <= d <= 6 for d in days)
-                and (rec.get("next_at") is None or _num(rec.get("next_at"))))
+        if not (isinstance(days, list) and days and all(_int(d) and 0 <= d <= 6 for d in days)
+                and (rec.get("next_at") is None or _num(rec.get("next_at")))
+                and (rec.get("missed_since") is None or _num(rec.get("missed_since")))):
+            return False
+        def periodic_times():  # 毎時・interval の枝の中だけで見る（毎日の記録の検査は前のまま）
+            return all(rec.get(x) is None or _time_ok(rec[x]) for x in ("next_at", "missed_since"))
+        if "interval" in c:  # N 分ごと: 刻みの割り算と曜日の探索が回りきるよう、間隔の範囲と日時の範囲を見る
+            return (_num(c.get("interval")) and MIN_INTERVAL <= c["interval"] <= MAX_INTERVAL
+                    and _time_ok(c.get("anchor")) and periodic_times() and c.get("h") is None and c.get("m") is None)
+        m_ok = _int(c.get("m")) and 0 <= c["m"] <= 59
+        if c.get("h") is None and "h" in c:  # 毎時
+            return m_ok and periodic_times()
+        return _int(c.get("h")) and 0 <= c["h"] <= 23 and m_ok
     return isinstance(c.get("routine"), str)
 
 
@@ -346,7 +503,11 @@ def load_record(path):
         rec = json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, ValueError, UnicodeDecodeError):
         return None
-    if not valid_record(rec, Path(path).stem):
+    try:
+        ok = valid_record(rec, Path(path).stem)
+    except Exception:  # noqa: BLE001 — 検査で落ちる形の記録も「読めない記録」にする（1 件で check・一覧を止めない）
+        ok = False
+    if not ok:
         return None
     rec.setdefault("outbox", [])
     return rec
@@ -440,7 +601,10 @@ def build_record(env, key, now, role, why, then, kind, cond, expires_text, promp
            "expires": expires, "status": "active", "rev": uuid.uuid4().hex[:12], "created_at": now_iso(now), "t": now,
            "outbox": [], "fired": 0}
     if kind == "at":
-        rec["next_at"] = next_occurrence(now, cond["h"], cond["m"], cond["days"])
+        if action["kind"] == "prompt" and "interval" in cond and cond["interval"] < PROMPT_MIN_INTERVAL:
+            raise Usage(f"--prompt-file と組む --interval は {PROMPT_MIN_INTERVAL // 60} 分以上"
+                        "（claude -p の上限より短いと、動いている間に過ぎた回が見送られ続けるため）")
+        rec["next_at"] = next_for(now, cond)
     return rec
 
 
@@ -501,7 +665,8 @@ def gh_counts(env, repo, number, conf=None, run=run_group):
 
 
 def add(env, key, now=None, role=None, why=None, then=None, when_cmd=None, every=None, gh_pr=None, at=None,
-        days=None, cloud=None, desc=None, expires=None, prompt_file=None, cwd=None, repeat=False, run=run_group):
+        days=None, cloud=None, desc=None, expires=None, prompt_file=None, cwd=None, repeat=False, run=run_group,
+        interval=None):
     """登録する（同じキーは上書き）。(記録, 上書きしたか)。誤りは Usage、gh の失敗は OSError。"""
     from config import load_waits_config
     now = time.time() if now is None else now
@@ -509,17 +674,17 @@ def add(env, key, now=None, role=None, why=None, then=None, when_cmd=None, every
         conf = load_waits_config(env)
     except ValueError as e:
         raise Usage(str(e))
-    picked = [x for x in (when_cmd, gh_pr, at, cloud) if x]
+    picked = [x for x in (when_cmd, gh_pr, at, interval, cloud) if x]
     if len(picked) != 1:
-        raise Usage("条件は --when-cmd・--gh-pr・--at・--cloud のどれか 1 つ")
-    if days and not at:
-        raise Usage("--days は --at と一緒に")
+        raise Usage("条件は --when-cmd・--gh-pr・--at・--interval・--cloud のどれか 1 つ")
+    if days and not (at or interval):
+        raise Usage("--days は --at か --interval と一緒に")
     if every and not (when_cmd or gh_pr):
         raise Usage("--every は --when-cmd・--gh-pr と一緒に")
     if desc and not cloud:
         raise Usage("--desc は --cloud と一緒に")
     if repeat and not when_cmd:
-        raise Usage("--repeat は --when-cmd と一緒に（--gh-pr・--at・--cloud には付けられない）")
+        raise Usage("--repeat は --when-cmd と一緒に（--gh-pr・--at・--interval・--cloud には付けられない）")
     role = role or own_role(env)
     if not role:
         raise Usage("役割が分からない（kitty の外・claude-state の記録が無い）。--role で持ち主の役割を書く")
@@ -535,8 +700,15 @@ def add(env, key, now=None, role=None, why=None, then=None, when_cmd=None, every
         repo, number = parse_pr(gh_pr)
         kind, cond = "gh_pr", {"repo": repo, "number": number, "every": ev}
     elif at:
-        h, m = parse_hhmm(at)
-        kind, cond = "at", {"h": h, "m": m, "at": f"{h:02d}:{m:02d}", "days": parse_days(days)}
+        hm = parse_hourly(at)
+        if hm is not None:
+            kind, cond = "at", {"h": None, "m": hm, "at": f"*:{hm:02d}", "days": parse_days(days)}
+        else:
+            h, m = parse_hhmm(at)
+            kind, cond = "at", {"h": h, "m": m, "at": f"{h:02d}:{m:02d}", "days": parse_days(days)}
+    elif interval:
+        sec = parse_interval(interval)
+        kind, cond = "at", {"interval": sec, "anchor": now, "at": interval_ja(sec), "days": parse_days(days)}
     else:
         if not KEY_RE.match(str(cloud)):
             raise Usage(f"--cloud はルーティンの ID: {cloud!r}")
@@ -554,6 +726,20 @@ def add(env, key, now=None, role=None, why=None, then=None, when_cmd=None, every
             rec["outbox"] = list(old["outbox"])
         if old and old.get("running"):
             rec["running"] = old["running"]  # 動いている claude -p の結果も、登録し直しのあとで届ける
+        if old and old.get("role") == role and isinstance(old.get("misroute_told"), str):
+            rec["misroute_told"] = old["misroute_told"]  # 登録し直すたびに統括へ同じ設定の誤りを知らせ直さない
+        oc = (old or {}).get("cond") or {}
+        if (kind == "at" and "interval" in cond and old and old.get("kind") == "at" and old.get("status") == "active"
+                and "interval" in oc and oc["interval"] == cond["interval"] and oc.get("days") == cond["days"]):
+            # 起動のたびに add し直すセッションで、anchor が毎回ずれて一度も届かなくなるのを防ぐ
+            cond["anchor"] = oc["anchor"]
+            for k in ("next_at", "missed_since"):
+                if _num(old.get(k)):
+                    rec[k] = old[k]
+        elif (kind == "at" and cond.get("h") is None and "interval" not in cond and old and old.get("kind") == "at"
+              and old.get("status") == "active" and "h" in oc and oc.get("h") is None and "interval" not in oc
+              and oc.get("m") == cond["m"] and oc.get("days") == cond["days"] and _num(old.get("missed_since"))):
+            rec["missed_since"] = old["missed_since"]  # 次の予定にまとめると決めた取りこぼしを、登録し直しで消さない
         write_record(env, rec)
     return rec, replaced
 
@@ -617,7 +803,13 @@ def cond_text(rec):
     if k == "gh_pr":
         return f"GitHub PR {c.get('repo')}#{c.get('number')} にレビュー・コメントが増えたら（{int(c.get('every', DEFAULT_EVERY))} 秒ごと）"
     if k == "at":
-        return f"{days_ja(c.get('days') or list(range(7)))} {c.get('at')}"
+        days = c.get("days") or list(range(7))
+        sk = sched_kind(c)
+        if sk == "interval":
+            return f"{days_ja(days)} {interval_ja(c['interval'])}"
+        if sk == "hourly":
+            return f"{days_ja(days)} 毎時 :{int(c['m']):02d}"
+        return f"{days_ja(days)} {c.get('at')}"
     return f"クラウド（/schedule）のルーティン {c.get('routine')}" + (f": {one_line(c['desc'], 80)}" if c.get("desc") else "")
 
 
@@ -678,6 +870,39 @@ def lead_for(env, master, receivers, role, alive=None):
     return master, f"名簿の統括 {lead} は{why} waits.master_role の {master} へ回した"
 
 
+def owner_status(env, rconf, owner, master, alive):
+    """持ち主 owner に直接は届けられないとき (種類, 理由の文（「〜ので」で終わる）)、届けられるなら (None, None)。
+    種類は "absent"（不在）・"not_receiver"（relay.receivers に無い）・"no_hook"（relay の記録が無い）。
+    後の 2 つは設定の誤りで、毎時・N 分ごとの知らせでも統括へ回す（不在と違い、待っても直らないため）。
+    持ち主が無い（統括あての知らせ）・統括自身なら (None, None)。"""
+    if not owner or owner == master:
+        return None, None
+    if owner not in rconf["receivers"]:
+        return "not_receiver", f"受け取れない（relay.receivers に {owner} が無い）ので"
+    here = alive(env, owner)
+    if here == "state":
+        return "no_hook", ("セッションは動いているが relay の起こすための記録が無い"
+                           "（relay の hook が無い可能性。tools/install.sh --hooks=relay）ので")
+    if not here:
+        return "absent", "不在（動いているセッションが無い）なので"
+    return None, None
+
+
+def owner_unreachable(env, rconf, owner, master, alive):
+    """持ち主 owner に直接は届けられない理由（「〜ので」で終わる文）。届けられるなら None。"""
+    return owner_status(env, rconf, owner, master, alive)[1]
+
+
+def periodic_owner_status(env, conf, owner, alive):
+    """毎時・N 分ごとの知らせの持ち主の様子（owner_status の種類と理由）。設定が読めない・調べる途中の失敗は
+    (None, None)（ふつうに届けにいき、理由は deliver が言う。1 件の失敗で残りの届けを止めない）。"""
+    try:
+        from config import load_relay_config
+        return owner_status(env, load_relay_config(env), owner, conf["master_role"], alive or role_alive)
+    except Exception:  # noqa: BLE001
+        return None, None
+
+
 def deliver(env, conf, owner, body, now=None, alive=None, about=None):
     """知らせを owner（役割。None なら統括）の受信箱へ。持ち主が relay.receivers に無い・動いているセッションが
     無いときは、統括へ理由を添えて回す。(届いたか, 1 行の結果)。
@@ -692,17 +917,8 @@ def deliver(env, conf, owner, body, now=None, alive=None, about=None):
         rconf = load_relay_config(env)
     except ValueError as e:
         return False, f"relay の設定が読めない: {e}"
-    target, why = owner, None
-    if owner and owner != master:
-        if owner not in rconf["receivers"]:
-            target, why = None, f"受け取れない（relay.receivers に {owner} が無い）ので"
-        else:
-            here = alive(env, owner)
-            if here == "state":
-                target, why = None, ("セッションは動いているが relay の起こすための記録が無い"
-                                     "（relay の hook が無い可能性。tools/install.sh --hooks=relay）ので")
-            elif not here:
-                target, why = None, "不在（動いているセッションが無い）なので"
+    why = owner_unreachable(env, rconf, owner, master, alive)
+    target = None if why else owner
     notes = []
     # 持ち主が waits.master_role 自身なら本人へ（名簿は引かない。master_role を別の統括のタブに置いていても、
     # 自分あての知らせが別の統括へ行かないように）。名簿の統括を引くのは、統括へ回すときだけ
@@ -918,12 +1134,28 @@ def _commit(env, key, rev, fn, active=False):
 def flush_outbox(env, conf, rec, now, alive=None, log=None):
     """記録の outbox を届ける。届いたものは id で消す（登録し直されて rev が変わっていても。二重に届けない）。
     届かなければ、その item の間を倍々に伸ばして（上限 RETRY_MAX）次に回す。同じ理由の失敗はログに 1 度だけ。"""
+    told = rec.get("misroute_told")  # この回のうちに統括へ知らせた分も数える（同じ回に 2 件あっても 1 回だけ）
     for item in list(rec.get("outbox") or []):
         if not isinstance(item, dict) or not isinstance(item.get("body"), str):
             _commit(env, rec["key"], None, lambda r, x=item: r.update(outbox=[y for y in r.get("outbox") or [] if y != x]))
             continue
         if _num(item.get("next_try")) and now < item["next_try"]:
             continue
+        code = None
+        if item.get("no_forward"):
+            # 毎時・N 分ごとの知らせ: 持ち主が不在なら統括へ回さずに見送る（毎回統括を起こさないため）。設定の誤り
+            # （receivers に無い・relay の hook が無い）は待っても直らないので統括へ回すが、同じ理由は記録ごとに 1 回だけ
+            code, why = periodic_owner_status(env, conf, item.get("owner"), alive)
+            if code == "absent" or (code and told == code):
+                note = clean(f"見送り（宛先 {item.get('owner')} 宛て。{why}"
+                             + ("統括へは回さなかった）" if code == "absent" else "統括へは前に知らせた）"), 300)
+                _commit(env, rec["key"], None,
+                        lambda r, x=item.get("id"), n=note: r.update(
+                            outbox=[y for y in r.get("outbox") or [] if not (isinstance(y, dict) and y.get("id") == x)],
+                            last_result=n))
+                if log:
+                    log(f"{rec['key']}: {item.get('what') or '知らせ'} → {note}")
+                continue
         try:
             ok, line = deliver(env, conf, item.get("owner"), item["body"], alive=alive, about=rec.get("role"))
         except Exception as e:  # noqa: BLE001 — 1 件の失敗で残りを止めない
@@ -933,9 +1165,17 @@ def flush_outbox(env, conf, rec, now, alive=None, log=None):
             log(f"{rec['key']}: {item.get('what') or '知らせ'} → {'届けた' if ok else '届かない'}: {line}")
         iid = item.get("id")
         if ok:
-            _commit(env, rec["key"], None,
-                    lambda r: r.update(outbox=[y for y in r.get("outbox") or [] if not (isinstance(y, dict) and y.get("id") == iid)],
-                                       last_error=None))
+            def sent(r, c=code, nf=item.get("no_forward")):
+                r.update(outbox=[y for y in r.get("outbox") or [] if not (isinstance(y, dict) and y.get("id") == iid)],
+                         last_error=None)
+                if nf:  # 統括へ回したなら印を付け、持ち主に届いたなら消す（また誤ったら、もう一度知らせる）
+                    if c:
+                        r["misroute_told"] = c
+                    else:
+                        r.pop("misroute_told", None)
+            _commit(env, rec["key"], None, sent)
+            if item.get("no_forward"):
+                told = code
             continue
         tries = int(item.get("tries") or 0) + 1
         wait = min(conf["poll_seconds"] * 2 ** min(tries, 20), RETRY_MAX)
@@ -948,8 +1188,16 @@ def flush_outbox(env, conf, rec, now, alive=None, log=None):
         _commit(env, rec["key"], None, failed)
 
 
-def _add_outbox(r, owner, body, now, what):
-    r["outbox"] = list(r.get("outbox") or []) + [_outbox_item(owner, body, now, what)]
+def _add_outbox(r, owner, body, now, what, periodic=False):
+    """periodic（毎時・N 分ごと）なら、まだ届いていない同じ種類の知らせを置き換える（relay が止まっている間に
+    何回分たまっても届くのは 1 件）。no_forward の印も付ける（持ち主が不在なら統括へ回さずに見送り、設定の誤りは
+    記録ごとに 1 回だけ統括へ回す。flush_outbox）。"""
+    box = list(r.get("outbox") or [])
+    item = _outbox_item(owner, body, now, what)
+    if periodic:
+        box = [y for y in box if not (isinstance(y, dict) and y.get("periodic") and y.get("what") == what)]
+        item.update(periodic=True, no_forward=True)
+    r["outbox"] = box + [item]
 
 
 def finish_running(env, conf, rec, now, log=None):
@@ -967,7 +1215,13 @@ def finish_running(env, conf, rec, now, log=None):
             return
         r.pop("running", None)
         r["last_result"] = clean(result, 300)
-        _add_outbox(r, r["role"], body, now, run_.get("label") or "実行")
+        if is_periodic(r) and _num(r.get("next_at")) and r["next_at"] <= now:
+            # 動いている間に過ぎた回は済んだものとして見送る（終わった直後に後追いで続けて動かさない）。
+            # 次に動くのは、終わったのを見つけた時点のあとの最初の予定
+            r["next_at"] = next_for(now, r["cond"])
+            r.pop("missed_since", None)
+            r["last_result"] = clean(f"{result}。動いている間に過ぎた回は見送った", 300)
+        _add_outbox(r, r["role"], body, now, run_.get("label") or "実行", periodic=is_periodic(r))
     if _commit(env, rec["key"], None, fin) and log:
         log(f"{rec['key']}: claude -p が終わった（{result}）")
     for k in ("spec", "state"):  # 出力（.txt）は知らせが指すので残す（prune が keep_days で消す）
@@ -990,7 +1244,7 @@ def fire_action(env, conf, key, what, extra, tail, label, now, log=None):
 
         def failed(r):
             r.pop("running", None)
-            _add_outbox(r, r["role"], body, now, label)
+            _add_outbox(r, r["role"], body, now, label, periodic=is_periodic(r))
         _commit(env, key, None, failed)
         return
     run_.update(what=what, extra=list(extra), tail=tail, label=label)
@@ -1000,7 +1254,7 @@ def fire_action(env, conf, key, what, extra, tail, label, now, log=None):
         log(f"{key}: claude -p を動かし始めた（pid {run_['pid']}）")
 
 
-def check_one(env, conf, rec, now, run=run_group, log=None):
+def check_one(env, conf, rec, now, run=run_group, log=None, alive=None):
     """1 件を調べ、要るなら発火・期限切れにして outbox に積む（届けるのは flush_outbox）。"""
     key, rev = rec["key"], rec["rev"]
     if rec.get("running"):
@@ -1023,12 +1277,15 @@ def check_one(env, conf, rec, now, run=run_group, log=None):
         c = rec["cond"]
         nxt = rec.get("next_at")
         if not _num(nxt):
-            _commit(env, key, rev, lambda r: r.update(next_at=next_occurrence(now, c["h"], c["m"], c["days"])))
+            _commit(env, key, rev, lambda r: r.update(next_at=next_for(now, c)))
+            return
+        if is_periodic(rec):
+            check_periodic(env, conf, rec, now, log=log, alive=alive)
             return
         if now < nxt:
             return
-        latest = prev_occurrence(now, c["h"], c["m"], c["days"])
-        upcoming = next_occurrence(now, c["h"], c["m"], c["days"])
+        latest = prev_for(now, c)
+        upcoming = next_for(now, c)
         late = now - latest
         window = max(conf["catchup_hours"] * 3600, 2 * conf["poll_seconds"])  # 0 でも、間隔の遅れの分は定刻として届ける
         if late > window:
@@ -1082,6 +1339,86 @@ def check_one(env, conf, rec, now, run=run_group, log=None):
             log(f"{key}: 成立（{what}）")
         if prompt:
             fire_action(env, conf, key, what, extra, tail, "成立", now, log=log)
+
+
+def check_periodic(env, conf, rec, now, log=None, alive=None):
+    """毎時・N 分ごと。後追いに catchup_hours の窓を使わない: 止まっていた間の分は、曜日で絞らない予定の now 以前で
+    いちばん近い回が曜日の中なら 1 回にまとめて届け、外なら見送る。戻った直後に次の予定がすぐ来るなら（周期の 1/4
+    以内）後追いを出さず、次の予定にまとめる（2 連発にしない）。"""
+    key, rev, c = rec["key"], rec["rev"], rec["cond"]
+    nxt = rec["next_at"]
+    period = period_of(c)
+    prompt = rec["action"].get("kind") == "prompt"
+    if "interval" in c and c["anchor"] > now:
+        # 時計を進めたまま登録し、あとで直した: 起点を今に置き直す（時計が追いつくまで届かないのを防ぐ）
+        def reanchor(r):
+            r["cond"]["anchor"] = now
+            r["next_at"] = next_for(now, r["cond"])
+            r.pop("missed_since", None)
+        _commit(env, key, rev, reanchor, active=True)
+        return
+    if now < nxt:
+        if nxt - now > period:
+            # 時計が先へ飛んで戻った（曜日で次が先になるのは正しいので、計算し直して早まるときだけ直す）
+            up = next_for(now, c)
+            if up < nxt:
+                _commit(env, key, rev, lambda r: r.update(next_at=up))
+        return
+    latest = prev_for(now, c, all_days=True)
+    upcoming = next_for(now, c)
+    days = c.get("days") or list(range(7))
+    if latest is None or datetime.fromtimestamp(latest).weekday() not in days:
+        def skip(r):
+            r.update(next_at=upcoming, last_result="見送り（止まっていた間のいちばん近い予定が曜日の外）")
+            r.pop("missed_since", None)
+        _commit(env, key, rev, skip, active=True)
+        if log:
+            log(f"{key}: 予定 {when_ja(latest) if latest else '?'} は曜日の外なので見送った（次 {when_ja(upcoming)}）")
+        return
+    since = rec["missed_since"] if _num(rec.get("missed_since")) else nxt
+    count = max(1, count_between(since, latest, c))
+    late = now - latest
+    catchup = late > max(2 * conf["poll_seconds"], 300)
+    if catchup and upcoming - now <= period / 4:
+        def defer(r):
+            r.update(next_at=upcoming, missed_since=since,
+                     last_result=f"後追いは次の予定 {when_ja(upcoming)} にまとめる（予定 {when_ja(latest)} から {int(late // 60)} 分遅れ）")
+        _commit(env, key, rev, defer, active=True)
+        return
+    what = f"予定の時刻 {cond_text(rec)}（{when_ja(latest)}）"
+    if count >= 2:
+        n = f"{count} 回" + ("以上" if count >= COUNT_MAX else "")
+        what += f"。止まっていた間の {n}ぶんをまとめた（予定 {when_ja(since)}〜{when_ja(latest)}）"
+    elif catchup:
+        what += f"。止まっていた間の分を 1 回だけ後追いで（{int(late // 60)} 分遅れ）"
+    tail = f"定例なので次は {when_ja(upcoming)}。やめるなら claude-waits rm {key}"
+    code = periodic_owner_status(env, conf, rec["role"], alive)[0] if prompt else None
+    if code == "absent" or (code and rec.get("misroute_told") == code):
+        # 持ち主が不在なら claude -p を動かさない（届かない実行に毎回コストがかかるため）。設定の誤りは、最初の 1 回は
+        # 動かして結果を統括へ回し（flush_outbox）、統括へ知らせたあと（misroute_told の間）は動かさない
+        note = (f"見送り（持ち主 {rec['role']} が不在なので claude -p を動かさなかった）" if code == "absent" else
+                f"見送り（持ち主 {rec['role']} の設定の誤りは統括へ前に知らせたので claude -p を動かさなかった）")
+
+        def skip_run(r):
+            r.update(next_at=upcoming, last_result=note)
+            r.pop("missed_since", None)
+        _commit(env, key, rev, skip_run, active=True)
+        if log:
+            log(f"{key}: {note}（次 {when_ja(upcoming)}）")
+        return
+
+    def fire(r):
+        r.update(next_at=upcoming, last_fired=now, fired=int(r.get("fired") or 0) + 1, last_result="発火")
+        r.pop("missed_since", None)
+        if prompt:
+            r["running"] = {"pending": True, "started": now, "what": what, "extra": [], "tail": tail, "label": "発火"}
+        else:
+            _add_outbox(r, r["role"], fire_body(r, what, [], tail), now, "発火", periodic=True)
+    if _commit(env, key, rev, fire, active=True):
+        if log:
+            log(f"{key}: 発火（{what}）")
+        if prompt:
+            fire_action(env, conf, key, what, [], tail, "発火", now, log=log)
 
 
 def check_repeat(env, conf, rec, now, run=run_group, log=None):
@@ -1177,7 +1514,7 @@ def check(env, now=None, run=run_group, alive=None, log=None):
         report_bad(env, bad, log)
         for rec in recs:
             try:
-                check_one(env, conf, rec, now, run=run, log=log)
+                check_one(env, conf, rec, now, run=run, log=log, alive=alive)
             except Exception as e:  # noqa: BLE001 — 1 件の失敗で残りを止めない
                 if log:
                     log(f"{rec['key']}: 調べる途中で失敗した: {type(e).__name__}: {e}")
