@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+## [0.9.22] - 2026-12-21
+
 ### 追加
 
 - `claude-roster new ROLE --cwd DIR [--model M] [--prompt TEXT | --prompt-file FILE] [--json] [--dry-run] [--force]`: 新しい会話の役割を、DIR で standby のタブに開き、名簿に載せる。ペインは claude-wait から開くので、開いた直後から `restart`・`sleep`・`wake` が効く（手で `claude --session-id …` を打って開いた役割は claude-wait を通らないため、一度 sleep → wake するまで restart を断っていた）。会話の ID は new が作って最初から名簿に書き、出力に完全な ID とペインの id を出す（`--json` で機械が読める 1 行）。最初の文は一時のファイルで claude-wait に渡し、claude-wait が読んで消す（コマンド行に長い文を載せず、開き直しで二度送らない）。断る場面は fork と同じものに加えて、統括（`view.left`）・`roster.ignore` の名前と、無いフォルダ（new はフォルダを作らない）。ほかの役割と同じフォルダは断らず、注意を 1 行出す（[docs/roster.md](docs/roster.md#new)）。
@@ -766,7 +768,8 @@
 - 設定ファイル `~/.config/claude-kitty/config.json`（`view.left`・`view.restore`・`view.guard`）。
 - テスト `python3 tests/run.py`（標準ライブラリだけ。kitty や Chrome は偽物）。
 
-[Unreleased]: https://github.com/hummer98/claude-kitty/compare/v0.9.21...HEAD
+[Unreleased]: https://github.com/hummer98/claude-kitty/compare/v0.9.22...HEAD
+[0.9.22]: https://github.com/hummer98/claude-kitty/compare/v0.9.21...v0.9.22
 [0.9.21]: https://github.com/hummer98/claude-kitty/compare/v0.9.20...v0.9.21
 [0.9.20]: https://github.com/hummer98/claude-kitty/compare/v0.9.19...v0.9.20
 [0.9.19]: https://github.com/hummer98/claude-kitty/compare/v0.9.18...v0.9.19
