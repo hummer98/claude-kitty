@@ -6,7 +6,9 @@
         --when-cmd CMD [--every 5m]     出来事: CMD が終了コード 0 で成立（stdout の先頭を添える）
           [--repeat]                    繰り返し: 0 以外 → 0 に変わるたびに知らせ、done にしない（最初の結果は基準だけ。--expires never 可）
         --gh-pr URL|owner/repo#N [--every 5m]  出来事: PR のレビュー・コメント・行へのコメントが登録時より増えたら
-        --at HH:MM [--days daily|mon-fri|mon,wed]  時刻: 繰り返し（止まっていた間の分は 1 回だけ後追い）
+        --at HH:MM [--days daily|mon-fri|mon,wed]  時刻: 毎日の繰り返し（止まっていた間の分は 1 回だけ後追い）
+        --at '*:MM' [--days …]          毎時 MM 分（止まっていた間の分は 1 回にまとめて届ける）
+        --interval 30m [--days …]       N 分ごと（5m〜24h。最初の回は登録から 30m 後。止まっていた間の分は 1 回にまとめる）
         --cloud ROUTINE_ID [--desc TEXT]  /schedule（クラウド）に回したもののポインタ（常駐は何もしない）
       同じ KEY は上書き。出来事は成立したら done（一度きり）。--prompt-file なら claude -p で実行して結果を届ける
   claude-waits list [--role R | --all] [--json]
@@ -112,8 +114,9 @@ def main(argv=None):
     a.add_argument("--repeat", action="store_true",
                    help="--when-cmd を繰り返しの待ちにする: 失敗 → 成功に変わるたびに知らせ、台帳に残す（最初に調べた結果は基準にするだけ）")
     a.add_argument("--every", help="出来事を調べる間隔（既定 5m。30s 以上）")
-    a.add_argument("--at", help="時刻: HH:MM（手元の時刻）")
-    a.add_argument("--days", help="--at の曜日: daily（既定）・mon-fri・mon,wed・sat-sun")
+    a.add_argument("--at", help="時刻: HH:MM（毎日。手元の時刻）か *:MM（毎時 MM 分）")
+    a.add_argument("--interval", help="N 分ごと: 30m・2h など（5m〜24h。--prompt-file と組むなら 30m 以上）")
+    a.add_argument("--days", help="--at・--interval の曜日: daily（既定）・mon-fri・mon,wed・sat-sun")
     a.add_argument("--cloud", help="/schedule に回したルーティンの ID（台帳にはポインタとして残すだけ）")
     a.add_argument("--desc", help="--cloud の説明")
     a.add_argument("--expires", help="期限: 2d・12h・ISO の日時・never（出来事は --repeat のときだけ never 可）")
@@ -135,7 +138,7 @@ def main(argv=None):
         if o.cmd == "add":
             rec, replaced = W.add(env, o.key, role=o.role, why=o.why, then=o.then, when_cmd=o.when_cmd, every=o.every,
                                   gh_pr=o.gh_pr, at=o.at, days=o.days, cloud=o.cloud, desc=o.desc, expires=o.expires,
-                                  prompt_file=o.prompt_file, cwd=o.cwd, repeat=o.repeat)
+                                  prompt_file=o.prompt_file, cwd=o.cwd, repeat=o.repeat, interval=o.interval)
             print(f"{'上書きした' if replaced else '登録した'}: {rec['key']}（役割 {rec['role']}。{W.cond_text(rec)}、"
                   f"{W.expires_text(rec)}）")
             return 0

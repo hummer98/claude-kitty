@@ -780,6 +780,315 @@ class Times(Base):
         self.assertIn("クラウド（/schedule）のルーティン trig_abc", W.short_line(W.get_record(self.env, "k1")))
 
 
+def next_weekday(wd, h=0, m=0, weeks=0):
+    """今日から先の、曜日 wd（月 = 0）の h:m（今日は含まない）。"""
+    today = datetime.now().weekday()
+    off = (wd - today) % 7 or 7
+    return at_local(off + 7 * weeks, h, m), off + 7 * weeks
+
+
+def old_at_valid(c):
+    """前の版の valid_record の at の判定（h が整数であること）。新しい形の記録を弾くかを見るため。"""
+    return (W._int(c.get("h")) and 0 <= c["h"] <= 23 and W._int(c.get("m")) and 0 <= c["m"] <= 59)
+
+
+class Periodic(Base):
+    """毎時（--at '*:MM'）・N 分ごと（--interval）。"""
+
+    def add(self, key="k1", **kw):
+        if kw.get("interval"):  # Base.add は条件が無いと --when-cmd を足すので、ここで期限だけ決める
+            kw.setdefault("role", "dev-a")
+            kw.setdefault("why", "定例")
+            kw.setdefault("then", "まとめを書く")
+            kw.setdefault("expires", "never")
+            return W.add(self.env, key, **kw)
+        return super().add(key, **kw)
+
+    def body(self, role="dev-a", i=-1):
+        return self.inbox(role)[i]["body"]
+
+    def test_hourly_add_shows_and_next(self):
+        rec, _ = self.add(at="*:15", now=at_local(0, 8))
+        self.assertEqual(rec["cond"], {"h": None, "m": 15, "at": "*:15", "days": list(range(7))})
+        self.assertEqual(rec["next_at"], at_local(0, 8, 15))
+        self.assertIn("毎日 毎時 :15", W.short_line(rec))
+        rec, _ = self.add("k2", at="*:05", days="mon-fri", now=at_local(0, 8, 30))
+        self.assertIn("平日 毎時 :05", W.cond_text(rec))
+        self.assertEqual(datetime.fromtimestamp(rec["next_at"]).minute, 5)
+
+    def test_hourly_fires_and_moves_to_next_hour(self):
+        self.add(at="*:15", now=at_local(0, 8))
+        self.check(at_local(0, 8, 14))
+        self.assertEqual(self.inbox("dev-a"), [])
+        self.check(at_local(0, 8, 15))
+        self.assertEqual(len(self.inbox("dev-a")), 1)
+        self.assertIn("予定の時刻 毎日 毎時 :15", self.body())
+        self.assertNotIn("まとめた", self.body())
+        self.assertEqual(W.get_record(self.env, "k1")["next_at"], at_local(0, 9, 15))
+        self.check(at_local(0, 8, 16))
+        self.assertEqual(len(self.inbox("dev-a")), 1)
+        self.check(at_local(0, 9, 15, ) + 30)
+        self.assertEqual(len(self.inbox("dev-a")), 2)
+
+    def test_interval_first_is_after_d_and_keeps_grid(self):
+        t0 = at_local(0, 8) + 7
+        rec, _ = self.add(interval="30m", now=t0)
+        self.assertEqual((rec["cond"]["interval"], rec["cond"]["anchor"], rec["next_at"]), (1800, t0, t0 + 1800))
+        self.assertEqual(W.cond_text(rec), "30 分ごと")
+        self.check(t0 + 1799)
+        self.assertEqual(self.inbox("dev-a"), [])
+        self.check(t0 + 1800 + 50)  # 発火が遅れても、次は anchor からの刻み
+        self.assertEqual(len(self.inbox("dev-a")), 1)
+        self.assertEqual(W.get_record(self.env, "k1")["next_at"], t0 + 3600)
+        self.check(t0 + 3600 + 100)
+        self.assertEqual(W.get_record(self.env, "k1")["next_at"], t0 + 5400)
+        self.assertEqual(len(self.inbox("dev-a")), 2)
+        rec, _ = self.add("k2", interval="2h", days="mon-fri", now=t0)
+        self.assertEqual(W.cond_text(rec), "平日 2 時間ごと")
+        self.assertEqual(W.cond_text(self.add("k3", interval="90m", now=t0)[0]), "90 分ごと")
+
+    def test_long_stop_delivers_once_with_count(self):
+        self.add(at="*:15", now=at_local(0, 8))
+        self.add("k2", interval="30m", now=at_local(0, 8))
+        self.check(at_local(0, 11, 40))  # 3 時間あまり止まっていた（次の予定までは周期の 1/4 より遠い）
+        items = self.inbox("dev-a")
+        self.assertEqual(len(items), 2)
+        by = {x["body"].split()[1]: x["body"] for x in items}
+        self.assertIn("4 回ぶんをまとめた", by["k1"])  # 8:15・9:15・10:15・11:15
+        self.assertIn("7 回ぶんをまとめた", by["k2"])  # 8:30・9:00 … 11:30
+        self.assertEqual(W.get_record(self.env, "k1")["next_at"], at_local(0, 12, 15))
+        self.check(at_local(0, 11, 41))
+        self.assertEqual(len(self.inbox("dev-a")), 2)
+
+    def test_catchup_ignores_catchup_hours_window(self):
+        self.config(waits={"catchup_hours": 0})
+        self.add(at="*:15", now=at_local(0, 1))
+        self.check(at_local(0, 9, 40))  # 毎日の待ちなら見送る遅れでも、毎時は 1 回届ける
+        self.assertEqual(len(self.inbox("dev-a")), 1)
+        self.assertIn("9 回ぶんをまとめた", self.body())
+
+    def test_weekdays_skip_weekend(self):
+        fri, off = next_weekday(4, 22)
+        self.add(at="*:15", days="mon-fri", now=fri)
+        self.add("k2", interval="2h", days="mon-fri", now=fri)
+        self.check(fri + 15 * 60)  # 金 22:15
+        self.check(fri + 75 * 60)  # 金 23:15
+        self.assertEqual(len(self.inbox("dev-a")), 2)
+        mon0 = at_local(off + 3, 0, 15)
+        self.assertEqual(W.get_record(self.env, "k1")["next_at"], mon0)
+        nk2 = W.get_record(self.env, "k2")["next_at"]
+        self.assertEqual(datetime.fromtimestamp(nk2).weekday(), 0)  # 土日の回は数えずに月曜へ
+        self.check(at_local(off + 1, 10))  # 土曜
+        self.check(at_local(off + 2, 15))  # 日曜
+        self.assertEqual(len(self.inbox("dev-a")), 2)
+        self.check(max(mon0, nk2))  # 月曜の最初の予定で、どちらも 1 回ずつ
+        self.assertEqual(len(self.inbox("dev-a")), 4)
+        self.assertEqual([x for x in self.inbox("dev-a")[2:] if "まとめた" in x["body"]], [])
+
+    def test_stop_into_weekend_is_skipped_not_caught_up(self):
+        fri, off = next_weekday(4, 22)
+        self.add(at="*:15", days="mon-fri", now=fri)
+        self.check(at_local(off + 1, 10))  # 金 22:15 のあと止まり、土曜に戻った: いちばん近い回（土 9:15）は曜日の外
+        self.assertEqual(self.inbox("dev-a"), [])
+        rec = W.get_record(self.env, "k1")
+        self.assertIn("見送り", rec["last_result"])
+        self.assertEqual(rec["next_at"], at_local(off + 3, 0, 15))
+        self.check(at_local(off + 3, 0, 15))
+        self.assertEqual(len(self.inbox("dev-a")), 1)
+        self.assertNotIn("まとめた", self.body())
+
+    def test_undelivered_fire_is_replaced(self):
+        self.config(relay={"receivers": ["left", "dev-a"], "enabled": False})
+        self.add(at="*:15", now=at_local(0, 8))
+        self.check(at_local(0, 8, 15))
+        self.check(at_local(0, 9, 15))
+        self.check(at_local(0, 10, 15))
+        box = W.get_record(self.env, "k1")["outbox"]
+        self.assertEqual(len(box), 1)
+        self.assertIn(W.when_ja(at_local(0, 10, 15)), box[0]["body"])
+        self.config()
+        self.check(at_local(0, 10, 20))
+        self.assertEqual(len(self.inbox("dev-a")), 1)
+        self.assertEqual(W.get_record(self.env, "k1")["outbox"], [])
+
+    def test_absent_owner_is_skipped_not_sent_to_master(self):
+        self.alive_roles = {"main"}
+        self.add(at="*:15", now=at_local(0, 8), expires="3h")
+        self.check(at_local(0, 8, 15))
+        self.assertEqual((self.inbox("dev-a"), self.inbox("main")), ([], []))
+        rec = W.get_record(self.env, "k1")
+        self.assertEqual(rec["outbox"], [])
+        self.assertIn("見送り", rec["last_result"])
+        self.assertIn("不在", rec["last_result"])
+        self.alive_roles = {"main", "dev-a"}
+        self.check(at_local(0, 9, 15))
+        self.assertEqual(len(self.inbox("dev-a")), 1)
+        self.check(at_local(0, 11, 30))  # 期限切れは今までどおり統括へ
+        self.assertIn("期限切れ", self.inbox("main")[0]["body"])
+
+    def test_readd_same_interval_keeps_anchor(self):
+        t0 = at_local(0, 8)
+        self.add(interval="30m", now=t0)
+        rec, _ = self.add(interval="30m", now=t0 + 1000, why="登録し直し")
+        self.assertEqual((rec["cond"]["anchor"], rec["next_at"], rec["why"]), (t0, t0 + 1800, "登録し直し"))
+        self.check(t0 + 1800)
+        self.assertEqual(len(self.inbox("dev-a")), 1)
+        rec, _ = self.add(interval="45m", now=t0 + 2000)  # 間隔が違えば取り直す
+        self.assertEqual((rec["cond"]["anchor"], rec["next_at"]), (t0 + 2000, t0 + 2000 + 2700))
+        rec, _ = self.add(interval="45m", days="mon-fri", now=t0 + 2100)  # 曜日が違えば取り直す
+        self.assertEqual(rec["cond"]["anchor"], t0 + 2100)
+        W.set_status(self.env, "k1", "done")
+        rec, _ = self.add(interval="45m", days="mon-fri", now=t0 + 2200)  # 止めた待ちからは引き継がない
+        self.assertEqual(rec["cond"]["anchor"], t0 + 2200)
+
+    def test_no_double_fire_right_after_resume(self):
+        self.add(at="*:15", now=at_local(0, 8))
+        self.check(at_local(0, 11, 5))  # 戻ったら 10 分後に次の予定: 後追いを出さず、次の予定にまとめる
+        self.assertEqual(self.inbox("dev-a"), [])
+        rec = W.get_record(self.env, "k1")
+        self.assertIn("次の予定", rec["last_result"])
+        self.assertEqual(rec["next_at"], at_local(0, 11, 15))
+        self.check(at_local(0, 11, 15))
+        self.assertEqual(len(self.inbox("dev-a")), 1)
+        self.assertIn("4 回ぶんをまとめた", self.body())  # 8:15〜11:15
+        self.assertNotIn("missed_since", W.get_record(self.env, "k1"))
+        self.check(at_local(0, 11, 16))
+        self.assertEqual(len(self.inbox("dev-a")), 1)
+
+    def test_bad_periodic_records_and_old_version(self):
+        self.add(at="*:15", now=at_local(0, 8))
+        self.add("k2", interval="30m", now=at_local(0, 8))
+        d = W.ledger_dir(self.env)
+        hourly = json.loads((d / "k1.json").read_text())
+        inter = json.loads((d / "k2.json").read_text())
+        # 古い版の判定（h が整数）は新しい形をどちらも弾く: 版を戻しても「読めない記録」として飛ばす
+        self.assertFalse(old_at_valid(hourly["cond"]))
+        self.assertFalse(old_at_valid(inter["cond"]))
+        ic = inter["cond"]
+        for name, rec in (("b1", dict(inter, cond=dict(ic, interval=60))),
+                          ("b2", dict(inter, cond=dict(ic, interval=10 ** 9))),
+                          ("b3", dict(inter, cond=dict(ic, anchor="x"))),
+                          ("b4", dict(inter, cond=dict(ic, interval=True))),
+                          ("b5", dict(hourly, cond=dict(hourly["cond"], m=60))),
+                          ("b6", dict(hourly, cond=dict(hourly["cond"], m=None))),
+                          ("b7", dict(inter, missed_since="x"))):
+            (d / f"{name}.json").write_text(json.dumps(dict(rec, key=name)))
+        recs, bad = W.all_records(self.env)
+        self.assertEqual([r["key"] for r in recs], ["k1", "k2"])
+        self.assertEqual(bad, [f"b{i}.json" for i in range(1, 8)])
+        self.check(at_local(0, 9))
+        self.assertEqual([x for x in self.logs if "調べる途中で失敗" in x], [])
+
+    def test_far_anchor_is_computed_not_stepped(self):
+        c = {"interval": 300, "anchor": 0.0, "at": "5 分ごと", "days": [0]}
+        now = at_local(0, 8, 2)
+        t0 = time.monotonic()
+        nxt = W.next_for(now, c)
+        self.assertLess(time.monotonic() - t0, 1.0)
+        self.assertEqual(nxt % 300, 0)
+        self.assertEqual(datetime.fromtimestamp(nxt).weekday(), 0)
+        self.assertGreater(nxt, now)
+        self.assertLessEqual(nxt - now, 8 * 86400)
+        prev = W.prev_for(now, c, all_days=True)
+        self.assertEqual(prev, now - now % 300)
+
+    def test_clock_jump_back_recomputes(self):
+        self.add(at="*:15", now=at_local(0, 8))
+        self.add("k2", interval="30m", now=at_local(0, 8))
+        for k in ("k1", "k2"):  # 時計が先へ飛んでいた間に書いた next_at
+            W._commit(self.env, k, None, lambda r: r.update(next_at=at_local(1, 20)))
+        self.check(at_local(0, 8, 10))
+        self.assertEqual(W.get_record(self.env, "k1")["next_at"], at_local(0, 8, 15))
+        self.assertEqual(W.get_record(self.env, "k2")["next_at"], at_local(0, 8, 30))
+        self.assertEqual(self.inbox("dev-a"), [])
+
+    def test_weekend_next_is_not_treated_as_clock_jump(self):
+        fri, off = next_weekday(4, 23, 30)
+        self.add(at="*:15", days="mon-fri", now=fri)
+        nxt = W.get_record(self.env, "k1")["next_at"]
+        self.check(at_local(off + 1, 10))
+        self.assertEqual(W.get_record(self.env, "k1")["next_at"], nxt)
+
+    def test_hourly_dst_end_skips_repeated_hour(self):
+        # 夏時間の終わり（米国東部 2026-11-01、1 時台が 2 回）: 毎時は手元の時刻の分なので、2 回目の 1:15 は抜ける
+        try:
+            from zoneinfo import ZoneInfo
+            tz = ZoneInfo("America/New_York")
+        except Exception:  # noqa: BLE001
+            self.skipTest("zoneinfo の America/New_York が無い")
+        old = os.environ.get("TZ")
+        os.environ["TZ"] = "America/New_York"
+        time.tzset()
+        try:
+            c = {"h": None, "m": 15, "at": "*:15", "days": list(range(7))}
+            first = datetime(2026, 11, 1, 1, 15, tzinfo=tz).timestamp()  # 1 回目の 1:15（EDT）
+            self.assertEqual(W.next_for(first - 600, c), first)
+            nxt = W.next_for(first, c)
+            self.assertEqual(nxt, datetime(2026, 11, 1, 2, 15, tzinfo=tz).timestamp())
+            self.assertEqual(nxt - first, 2 * 3600)
+        finally:
+            if old is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = old
+            time.tzset()
+
+    def test_daily_unchanged_by_unified_calc(self):
+        days = [0, 2, 4]
+        for t in (at_local(0, 8), at_local(0, 9), at_local(3, 23, 59)):
+            c = {"h": 9, "m": 0, "at": "09:00", "days": days}
+            self.assertEqual(W.next_for(t, c), W.next_occurrence(t, 9, 0, days))
+            self.assertEqual(W.prev_for(t, c), W.prev_occurrence(t, 9, 0, days))
+
+    def test_usage_errors_exit_2(self):
+        base = ["add", "x", "--role", "dev-a", "--why", "w", "--then", "t"]
+        pf = self.d / "p.md"
+        pf.write_text("x")
+        cases = [
+            (["--at", "*:60", "--expires", "never"], "*:MM"),
+            (["--at", "*", "--expires", "never"], "*:MM"),
+            (["--interval", "1m", "--expires", "never"], "5 分以上"),
+            (["--interval", "2d", "--expires", "never"], "24 時間まで"),
+            (["--interval", "30m", "--at", "*:15", "--expires", "never"], "どれか 1 つ"),
+            (["--interval", "30m", "--when-cmd", "true", "--expires", "never"], "どれか 1 つ"),
+            (["--interval", "30m", "--gh-pr", "o/r#1", "--expires", "never"], "どれか 1 つ"),
+            (["--interval", "30m", "--cloud", "trig_a", "--expires", "never"], "どれか 1 つ"),
+            (["--interval", "30m", "--repeat", "--expires", "never"], "--repeat"),
+            (["--interval", "30m"], "--expires"),
+            (["--days", "mon-fri", "--expires", "never"], "どれか 1 つ"),
+            (["--interval", "10m", "--prompt-file", str(pf), "--expires", "never"], "30 分以上"),
+            (["--interval", "30m", "--every", "5m", "--expires", "never"], "--every"),
+        ]
+        for extra, word in cases:
+            r = subprocess.run([sys.executable, str(BIN), *base, *extra], env=self.env, capture_output=True,
+                               text=True, timeout=30)
+            self.assertEqual(r.returncode, 2, (extra, r.stderr))
+            self.assertIn(word, r.stderr, extra)
+        with self.assertRaises(W.Usage) as cm:
+            self.add(days="mon-fri", when_cmd="true")  # --days だけを出来事に付ける
+        self.assertIn("--days", str(cm.exception))
+        self.assertEqual(W.all_records(self.env), ([], []))
+        self.add(interval="30m", prompt_file=str(pf))  # 30 分なら組める
+
+    def test_cli_add_and_list(self):
+        def cli(*a):
+            return subprocess.run([sys.executable, str(BIN), *a], env=self.env, capture_output=True, text=True,
+                                  timeout=30)
+        r = cli("add", "hourly", "--role", "dev-a", "--why", "w", "--then", "t", "--at", "*:15", "--expires", "never")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("毎時 :15", r.stdout)
+        r = cli("add", "every", "--role", "dev-a", "--why", "w", "--then", "t", "--interval", "30m",
+                "--days", "mon-fri", "--expires", "never")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = cli("list", "--role", "dev-a").stdout
+        self.assertIn("毎日 毎時 :15", out)
+        self.assertIn("平日 30 分ごと", out)
+        self.assertIn("次 ", out)
+        rec = W.get_record(self.env, "hourly")
+        self.assertEqual(datetime.fromtimestamp(rec["next_at"]).minute, 15)
+        self.assertLessEqual(rec["next_at"] - time.time(), 3600 + 5)
+
+
 class Prompt(Base):
     """--prompt-file: claude -p は check の外で切り離して動かし、次の回の check で結果を届ける。"""
 
@@ -977,6 +1286,26 @@ class Prompt(Base):
         self.assertIn("出力の先頭: 来た", body)
         self.assertIn("prompt=まとめる", body)
 
+
+    def test_hourly_with_prompt_does_not_overlap(self):
+        # 試験の時計は 1 時間進むので、常駐の側の時間切れ（上限 + 猶予）に当たらない上限にする
+        self.config(waits={"claude": [str(self.d / "fake-claude")], "prompt_timeout_seconds": 6 * 3600})
+        self.add(at="*:15", now=at_local(0, 8), prompt_file=self.prompt("毎時のまとめ sleep 1"))
+        self.check(at_local(0, 8, 15))
+        pid = W.get_record(self.env, "k1")["running"]["pid"]
+        self.assertTrue(pid)
+        self.check(at_local(0, 9, 15))  # まだ動いている: 次の予定が来ても重ねて動かさない
+        self.assertEqual(W.get_record(self.env, "k1")["running"]["pid"], pid)
+        self.wait_done()
+        self.check(at_local(0, 9, 16))
+        self.assertEqual(len(self.inbox("dev-a")), 1)
+        self.assertIn("prompt=毎時のまとめ", self.inbox("dev-a")[0]["body"])
+        self.check(at_local(0, 9, 17))  # 待たせた 9:15 の回
+        self.assertTrue(W.get_record(self.env, "k1").get("running"))
+        self.wait_done()
+        self.check(at_local(0, 9, 18))
+        self.assertEqual(len(self.inbox("dev-a")), 2)
+        self.assertEqual(len(list(W.out_dir(self.env).glob("k1-*.txt"))), 2)
 
 class Repeat(Base):
     """--when-cmd --repeat: 失敗 → 成功の変わり目ごとに知らせ、台帳に残す。"""
