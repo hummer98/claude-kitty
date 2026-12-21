@@ -1049,6 +1049,56 @@ class Periodic(Base):
         self.check(t0 + 1800)
         self.assertEqual(len([x for x in self.inbox("dev-a") if " k1 " in x["body"]]), 1)
 
+    def test_huge_int_times_do_not_stop_others(self):
+        self.add(when_cmd="true")
+        self.add("d1", at="09:00", now=at_local(0, 8))
+        self.add("h1", at="*:15", now=at_local(0, 8))
+        self.add("i1", interval="30m", now=at_local(0, 8))
+        d = W.ledger_dir(self.env)
+        for k, change in (("d1", {"next_at": 10 ** 400}), ("h1", {"next_at": 10 ** 400}),
+                          ("i1", {"next_at": 10 ** 400})):
+            rec = json.loads((d / f"{k}.json").read_text())
+            rec.update(change)
+            (d / f"{k}.json").write_text(json.dumps(rec))
+        rec = json.loads((d / "i1.json").read_text())
+        rec["cond"]["anchor"] = 10 ** 400
+        rec.update(key="i2", next_at=at_local(0, 9))
+        (d / "i2.json").write_text(json.dumps(rec))
+        recs, bad = W.all_records(self.env)  # 落ちずに読む（毎日の記録は前と同じく読める）
+        self.assertEqual(sorted(r["key"] for r in recs), ["d1", "k1"])
+        self.assertEqual(bad, ["h1.json", "i1.json", "i2.json"])
+        self.assertTrue(self.check(at_local(0, 9, 30)))
+        self.assertEqual(len(self.inbox("dev-a")), 1)  # ほかの待ちは届く
+        r = subprocess.run([sys.executable, str(BIN), "list", "--all"], env=self.env, capture_output=True, text=True,
+                           timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("k1  [dev-a]", r.stdout)
+        self.assertIn("読めない記録", r.stderr)
+
+    def test_two_misrouted_notices_in_one_check_tell_once(self):
+        self.config(relay={"receivers": ["left"]})
+        self.add(at="*:15", now=at_local(0, 8))
+        W._commit(self.env, "k1", None, lambda r: r.update(outbox=[
+            dict(W._outbox_item("dev-a", f"知らせ {i}", 1, f"発火{i}"), periodic=True, no_forward=True)
+            for i in range(2)]))
+        self.check(at_local(0, 8, 10))
+        self.assertEqual(len(self.inbox("main")), 1)
+        self.assertEqual(W.get_record(self.env, "k1")["outbox"], [])
+
+    def test_readd_keeps_misroute_told_for_same_role(self):
+        self.config(relay={"receivers": ["left"]})
+        self.add(at="*:15", now=at_local(0, 8))
+        self.check(at_local(0, 8, 15))
+        self.assertEqual(len(self.inbox("main")), 1)
+        rec, _ = self.add(at="*:15", now=at_local(0, 8, 20))  # 同じ役割で登録し直し: 印を引き継ぐ
+        self.assertEqual(rec["misroute_told"], "not_receiver")
+        self.check(at_local(0, 9, 15))
+        self.assertEqual(len(self.inbox("main")), 1)
+        rec, _ = self.add(at="*:15", now=at_local(0, 9, 20), role="dev-b")  # 役割が変われば引き継がない
+        self.assertNotIn("misroute_told", rec)
+        self.check(at_local(0, 10, 15))
+        self.assertEqual(len(self.inbox("main")), 2)
+
     def test_bad_periodic_records_and_old_version(self):
         self.add(at="*:15", now=at_local(0, 8))
         self.add("k2", interval="30m", now=at_local(0, 8))
@@ -1426,18 +1476,57 @@ class Prompt(Base):
     def test_periodic_prompt_runs_on_config_error_and_tells_lead_once(self):
         self.big_timeout()
         self.alive_roles = {"main"}
-        # relay の hook が無い（claude-state の記録だけ）: 設定の誤りなので動かし、結果は統括へ 1 回だけ
-        alive = lambda env, role: "state" if role == "dev-a" else role in self.alive_roles  # noqa: E731
+        # relay の hook が無い（claude-state の記録だけ）: 設定の誤りなので最初の 1 回は動かして結果を統括へ。
+        # 統括へ知らせたあとは、届かない実行を続けないよう動かさない
+        state = {"dev-a": "state"}
+        alive = lambda env, role: state.get(role) or role in self.alive_roles  # noqa: E731
         self.add(at="*:15", now=at_local(0, 8), prompt_file=self.prompt("x"))
         for h in (8, 9):
             W.check(self.env, now=at_local(0, h, 15), alive=alive, log=self.logs.append)
             self.wait_done()
             W.check(self.env, now=at_local(0, h, 16), alive=alive, log=self.logs.append)
-        self.assertEqual(len(list(W.out_dir(self.env).glob("k1-*.txt"))), 2)
+        self.assertEqual(len(list(W.out_dir(self.env).glob("k1-*.txt"))), 1)
         main = self.inbox("main")
         self.assertEqual(len(main), 1)
         self.assertIn("relay の hook が無い可能性", main[0]["body"])
-        self.assertIn("前に知らせた", W.get_record(self.env, "k1")["last_result"])
+        rec = W.get_record(self.env, "k1")
+        self.assertIn("統括へ前に知らせたので claude -p を動かさなかった", rec["last_result"])
+        self.assertEqual(rec["next_at"], at_local(0, 10, 15))
+        # 届くようになったら、また動かす（持ち主に届いたら印を消す）
+        state.clear()
+        self.alive_roles = {"main", "dev-a"}
+        W.check(self.env, now=at_local(0, 10, 15), alive=alive, log=self.logs.append)
+        self.wait_done()
+        W.check(self.env, now=at_local(0, 10, 16), alive=alive, log=self.logs.append)
+        self.assertEqual(len(self.inbox("dev-a")), 1)
+        self.assertNotIn("misroute_told", W.get_record(self.env, "k1"))
+
+    def test_daily_and_repeat_prompt_keep_old_finish(self):
+        # finish_running の「動いている間に過ぎた回の見送り」は毎時・interval だけ。毎日と --repeat は今までどおり
+        self.big_timeout()
+        self.add(at="09:00", now=at_local(0, 8), prompt_file=self.prompt("朝"))
+        self.check(at_local(0, 9, 1))
+        self.wait_done()
+        self.check(at_local(1, 9, 30))  # 終わったのを見つけたのが次の予定（翌日 9:00）のあと
+        rec = W.get_record(self.env, "k1")
+        self.assertEqual(rec["next_at"], at_local(1, 9))  # 進めない
+        self.assertNotIn("見送った", rec["last_result"])
+        self.check(at_local(1, 9, 31))  # 毎日の後追いの決まりで動く
+        self.assertTrue(W.get_record(self.env, "k1").get("running"))
+        self.wait_done()
+        flag = self.d / "flag"
+        self.add("k2", when_cmd=f"test -e {flag}", repeat=True, every="1m", expires="never",
+                 prompt_file=self.prompt("変わった"))
+        t = time.time()
+        self.check(t)  # 基準
+        flag.write_text("")
+        self.check(t + 61)
+        self.wait_done("k2")
+        self.check(t + 3600)
+        rec = W.get_record(self.env, "k2")
+        self.assertNotIn("running", rec)
+        self.assertNotIn("見送った", rec["last_result"])
+        self.assertNotIn("next_at", rec)
 
     def test_prompt_results_replace_each_other(self):
         self.big_timeout()

@@ -117,7 +117,10 @@ def now_iso(t):
 
 def when_ja(t):
     """台帳の一覧・知らせに出す日時（手元の時刻。年は今年なら省く）。"""
-    d = datetime.fromtimestamp(t)
+    try:
+        d = datetime.fromtimestamp(t)
+    except (OverflowError, OSError, ValueError):
+        return "?"  # 手で直した記録の扱えない日時でも、一覧と知らせを止めない
     return d.strftime("%m/%d %H:%M") if d.year == datetime.now().year else d.strftime("%Y/%m/%d %H:%M")
 
 
@@ -437,7 +440,8 @@ TIME_MAX = 32503680000.0              # 3000 年。これより先・NaN・inf �
 
 def _time_ok(v):
     """毎時・N 分ごとの記録の日時（anchor・next_at・missed_since）が扱える数か（有限で 0〜TIME_MAX）。"""
-    return _num(v) and math.isfinite(v) and 0 <= v <= TIME_MAX
+    # 大小を先に比べる: float に直せない大きさの整数（10**400 など）は math.isfinite が OverflowError を出すため
+    return _num(v) and 0 <= v <= TIME_MAX and math.isfinite(v)
 
 
 def valid_record(rec, stem):
@@ -481,13 +485,14 @@ def valid_record(rec, stem):
                 and (rec.get("next_at") is None or _num(rec.get("next_at")))
                 and (rec.get("missed_since") is None or _num(rec.get("missed_since")))):
             return False
-        periodic_times = all(rec.get(x) is None or _time_ok(rec[x]) for x in ("next_at", "missed_since"))
+        def periodic_times():  # 毎時・interval の枝の中だけで見る（毎日の記録の検査は前のまま）
+            return all(rec.get(x) is None or _time_ok(rec[x]) for x in ("next_at", "missed_since"))
         if "interval" in c:  # N 分ごと: 刻みの割り算と曜日の探索が回りきるよう、間隔の範囲と日時の範囲を見る
             return (_num(c.get("interval")) and MIN_INTERVAL <= c["interval"] <= MAX_INTERVAL
-                    and _time_ok(c.get("anchor")) and periodic_times and c.get("h") is None and c.get("m") is None)
+                    and _time_ok(c.get("anchor")) and periodic_times() and c.get("h") is None and c.get("m") is None)
         m_ok = _int(c.get("m")) and 0 <= c["m"] <= 59
         if c.get("h") is None and "h" in c:  # 毎時
-            return m_ok and periodic_times
+            return m_ok and periodic_times()
         return _int(c.get("h")) and 0 <= c["h"] <= 23 and m_ok
     return isinstance(c.get("routine"), str)
 
@@ -498,7 +503,11 @@ def load_record(path):
         rec = json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, ValueError, UnicodeDecodeError):
         return None
-    if not valid_record(rec, Path(path).stem):
+    try:
+        ok = valid_record(rec, Path(path).stem)
+    except Exception:  # noqa: BLE001 — 検査で落ちる形の記録も「読めない記録」にする（1 件で check・一覧を止めない）
+        ok = False
+    if not ok:
         return None
     rec.setdefault("outbox", [])
     return rec
@@ -717,6 +726,8 @@ def add(env, key, now=None, role=None, why=None, then=None, when_cmd=None, every
             rec["outbox"] = list(old["outbox"])
         if old and old.get("running"):
             rec["running"] = old["running"]  # 動いている claude -p の結果も、登録し直しのあとで届ける
+        if old and old.get("role") == role and isinstance(old.get("misroute_told"), str):
+            rec["misroute_told"] = old["misroute_told"]  # 登録し直すたびに統括へ同じ設定の誤りを知らせ直さない
         oc = (old or {}).get("cond") or {}
         if (kind == "at" and "interval" in cond and old and old.get("kind") == "at" and old.get("status") == "active"
                 and "interval" in oc and oc["interval"] == cond["interval"] and oc.get("days") == cond["days"]):
@@ -1123,6 +1134,7 @@ def _commit(env, key, rev, fn, active=False):
 def flush_outbox(env, conf, rec, now, alive=None, log=None):
     """記録の outbox を届ける。届いたものは id で消す（登録し直されて rev が変わっていても。二重に届けない）。
     届かなければ、その item の間を倍々に伸ばして（上限 RETRY_MAX）次に回す。同じ理由の失敗はログに 1 度だけ。"""
+    told = rec.get("misroute_told")  # この回のうちに統括へ知らせた分も数える（同じ回に 2 件あっても 1 回だけ）
     for item in list(rec.get("outbox") or []):
         if not isinstance(item, dict) or not isinstance(item.get("body"), str):
             _commit(env, rec["key"], None, lambda r, x=item: r.update(outbox=[y for y in r.get("outbox") or [] if y != x]))
@@ -1134,7 +1146,6 @@ def flush_outbox(env, conf, rec, now, alive=None, log=None):
             # 毎時・N 分ごとの知らせ: 持ち主が不在なら統括へ回さずに見送る（毎回統括を起こさないため）。設定の誤り
             # （receivers に無い・relay の hook が無い）は待っても直らないので統括へ回すが、同じ理由は記録ごとに 1 回だけ
             code, why = periodic_owner_status(env, conf, item.get("owner"), alive)
-            told = rec.get("misroute_told")
             if code == "absent" or (code and told == code):
                 note = clean(f"見送り（宛先 {item.get('owner')} 宛て。{why}"
                              + ("統括へは回さなかった）" if code == "absent" else "統括へは前に知らせた）"), 300)
@@ -1163,6 +1174,8 @@ def flush_outbox(env, conf, rec, now, alive=None, log=None):
                     else:
                         r.pop("misroute_told", None)
             _commit(env, rec["key"], None, sent)
+            if item.get("no_forward"):
+                told = code
             continue
         tries = int(item.get("tries") or 0) + 1
         wait = min(conf["poll_seconds"] * 2 ** min(tries, 20), RETRY_MAX)
@@ -1379,15 +1392,19 @@ def check_periodic(env, conf, rec, now, log=None, alive=None):
     elif catchup:
         what += f"。止まっていた間の分を 1 回だけ後追いで（{int(late // 60)} 分遅れ）"
     tail = f"定例なので次は {when_ja(upcoming)}。やめるなら claude-waits rm {key}"
-    if prompt and periodic_owner_status(env, conf, rec["role"], alive)[0] == "absent":
-        # 持ち主が不在なら claude -p を動かさない（届かない実行に毎回コストがかかるため）。設定の誤りなら動かし、
-        # 結果は flush_outbox の決まり（統括へ 1 回だけ）で扱う
-        def absent(r):
-            r.update(next_at=upcoming, last_result=f"見送り（持ち主 {r['role']} が不在なので claude -p を動かさなかった）")
+    code = periodic_owner_status(env, conf, rec["role"], alive)[0] if prompt else None
+    if code == "absent" or (code and rec.get("misroute_told") == code):
+        # 持ち主が不在なら claude -p を動かさない（届かない実行に毎回コストがかかるため）。設定の誤りは、最初の 1 回は
+        # 動かして結果を統括へ回し（flush_outbox）、統括へ知らせたあと（misroute_told の間）は動かさない
+        note = (f"見送り（持ち主 {rec['role']} が不在なので claude -p を動かさなかった）" if code == "absent" else
+                f"見送り（持ち主 {rec['role']} の設定の誤りは統括へ前に知らせたので claude -p を動かさなかった）")
+
+        def skip_run(r):
+            r.update(next_at=upcoming, last_result=note)
             r.pop("missed_since", None)
-        _commit(env, key, rev, absent, active=True)
+        _commit(env, key, rev, skip_run, active=True)
         if log:
-            log(f"{key}: 持ち主 {rec['role']} が不在なので claude -p を見送った（次 {when_ja(upcoming)}）")
+            log(f"{key}: {note}（次 {when_ja(upcoming)}）")
         return
 
     def fire(r):
