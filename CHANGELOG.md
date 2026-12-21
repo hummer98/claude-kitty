@@ -6,6 +6,11 @@
 
 ## [Unreleased]
 
+### 追加
+
+- `claude-roster new ROLE --cwd DIR [--model M] [--prompt TEXT | --prompt-file FILE] [--json] [--dry-run] [--force]`: 新しい会話の役割を、DIR で standby のタブに開き、名簿に載せる。ペインは claude-wait から開くので、開いた直後から `restart`・`sleep`・`wake` が効く（手で `claude --session-id …` を打って開いた役割は claude-wait を通らないため、一度 sleep → wake するまで restart を断っていた）。会話の ID は new が作って最初から名簿に書き、出力に完全な ID とペインの id を出す（`--json` で機械が読める 1 行）。最初の文は一時のファイルで claude-wait に渡し、claude-wait が読んで消す（コマンド行に長い文を載せず、開き直しで二度送らない）。断る場面は fork と同じものに加えて、統括（`view.left`）・`roster.ignore` の名前と、無いフォルダ（new はフォルダを作らない）。ほかの役割と同じフォルダは断らず、注意を 1 行出す（[docs/roster.md](docs/roster.md#new)）。
+- `claude-wait --new [--prompt-file F]`: 最初の 1 回を `claude --session-id <ID> -n <名前>` で新しく始める。また、まだ何も送っていない会話は会話記録が無く `--resume` で開けないので、claude-wait は開く前に会話記録を探し、確実に無いときは同じ ID を `--session-id` で始め直す（`--new` なしで開いたとき・restart・wake のあとも同じ）。置き場が分からない・その下のフォルダを読めないときは今までどおり `--resume`。始め直すときは 1 行で知らせ、claude がすぐ断ったとき（会話記録のある ID だった）は `--resume` で開き直す。
+
 ## [0.9.21] - 2026-12-21
 
 ### 変更

@@ -117,6 +117,10 @@ def parse_argv(argv):
             if got:
                 model, j = got
                 continue
+            got = _opt(rest, j, ("--prompt-file",))
+            if got:  # 値（ファイルのパス）を位置引数に数えない
+                j = got[1]
+                continue
             if not rest[j].startswith("-"):
                 pos.append(rest[j])
             j += 1
@@ -669,8 +673,11 @@ def restore_rows(rows, keep, pins, max_rows=None):
     return rows
 
 
-def pane_command(role, entry, wait_cmd):
-    """ペインで動かすコマンド（argv）。セッション ID があれば claude-wait で resume、無ければシェル。"""
+def pane_command(role, entry, wait_cmd, new=False, prompt_file=None):
+    """ペインで動かすコマンド（argv）。セッション ID があれば claude-wait で resume、無ければシェル。
+
+    new（claude-roster new）: claude-wait に --new を付け、最初の 1 回をその ID の新しい会話として始めさせる。
+    prompt_file: 最初の文のファイル（claude-wait が読んで消す。new のときだけ）。名簿から作るコマンドには付けない。"""
     sid = entry.get("session_id")
     if not sid:
         return ["bash", "-l"]
@@ -679,6 +686,10 @@ def pane_command(role, entry, wait_cmd):
         inner += ["--model", entry["model"]]
     if entry.get("name") and entry["name"] != role:
         inner.append("--rename")  # resume では -n が効かないので、claude-wait が /rename の案内を出す
+    if new:
+        inner.append("--new")
+        if prompt_file:
+            inner += ["--prompt-file", prompt_file]
     # 設定の置き場（名簿の config_dir）と、claude の代わりに開くコマンド（設定の roster.claude）は環境で渡す
     env = []
     if entry.get("config_dir"):
@@ -1284,6 +1295,84 @@ def add_forked(roster, new, entry):
     roster["sessions"][new] = entry
     _side_tab(roster["tabs"], STANDBY)["roles"].append(new)
     return roster
+
+
+# ---- new --------------------------------------------------------------------
+
+def new_refusal(role, left, ignore, taken, entry):
+    """新しい会話の役割を起こしてよいか。だめなら理由、よければ None。
+
+    left: view.left（統括）。ignore: 設定の roster.ignore。taken: 使われている役割の名前（kitty のペインと名簿）。
+    entry: 名簿の role の項目（無ければ None。寝ているかの案内に使う）。"""
+    if not isinstance(role, str) or not FORK_ROLE_RE.match(role):
+        return f"名前が使えない: {role!r}（英数字とハイフン。先頭は英数字）"
+    if role == left:
+        return f"{role} は統括（view.left）の名前なので、new では起こさない"
+    if role in (ignore or ()):
+        return f"{role} は roster.ignore にあり名簿に載らないので、new では起こさない"
+    if role in taken:
+        msg = f"{role} はもう使われている（kitty のペインか名簿にいる。claude-roster show で見る）"
+        if (entry or {}).get("sleeping"):
+            msg += f"。寝ているなら claude-roster wake {role}。新しい会話にするなら、起こしてから /clear"
+        return msg
+    return None
+
+
+def new_folder_refusal(cwd, isdir=os.path.isdir):
+    """new で開くフォルダが使えないなら理由（フォルダは作らない）。"""
+    if has_control(cwd):
+        return f"フォルダの名前に制御文字がある: {cwd!r}"
+    if not isdir(cwd):
+        return f"フォルダが無い（かフォルダでない）: {cwd}（new はフォルダを作らないので、先に用意する）"
+    return None
+
+
+def same_cwd_roles(role, cwd, others, norm=os.path.normpath):
+    """ほかの役割のうち、フォルダが cwd と同じもの（出てきた順、重なりなし）。others: [(役割, フォルダ)]。
+
+    norm: パスをそろえる関数（呼ぶ側は realpath を渡す）。"""
+    me, out = norm(cwd), []
+    for r, other in others:
+        if r != role and r not in out and isinstance(other, str) and other and norm(other) == me:
+            out.append(r)
+    return out
+
+
+def same_cwd_note(role, cwd, roles):
+    """同じフォルダの役割がいるときの注意の 1 行（いなければ None）。"""
+    if not roles:
+        return None
+    return (f"注意: {role} のフォルダ {cwd} は {'・'.join(roles)} と同じ"
+            "（同じフォルダの設定・メモリ・会話記録の置き場を使う）")
+
+
+def new_entry(role, sid, cwd, model, model_source, window_id):
+    """名簿に足す新しい会話の役割の項目。ID は new が先に決めるので最初から書く。
+
+    absent_since は付けない（ペインはあるので。付けると、次の save の前に kitty が落ちたとき restore が飛ばす）。"""
+    return {"session_id": sid, "cwd": cwd, "name": role, "kind": None, "status": None, "state": "waiting",
+            "pid": None, "model": model, "model_source": model_source if model else None,
+            "window_id": window_id, "tab": STANDBY}
+
+
+def launched_window_id(stdout):
+    """kitten @ launch の出力（開いたペインの id）。数字でなければ None。"""
+    t = (stdout or "").strip()
+    return int(t) if t.isdigit() else None
+
+
+def new_plan_lines(role, sid, cwd, model, note, prompt, shown, dry_run):
+    """new の計画の人の行。shown: 見せる kitten @ の引数（最初の文のファイルは置き換え済み）。"""
+    head = f"{role}: 新しい会話 {sid} を {cwd} / モデル {model or '既定'} で standby に開く"
+    lines = [head + ("（--dry-run なので ID は仮。実行のときに作り直す）" if dry_run else "")]
+    if note:
+        lines.append("  " + note)
+    if prompt is not None:
+        ps = prompt.strip().splitlines()
+        more = "…" if len(ps[0]) > 60 or len(ps) > 1 else ""
+        lines.append(f"  最初の文: {ps[0][:60]}{more}（{len(prompt)} 文字、{len(ps)} 行）")
+    lines.append("  kitten @ " + shlex.join(shown))
+    return lines
 
 
 # ---- sleep / wake ----------------------------------------------------------
