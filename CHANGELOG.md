@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+## [0.9.21] - 2026-12-21
+
 ### 変更
 
 - `claude-roster sleep`: タブごとの統括（`view.leads` に書いた役割）を、統括（`view.left`）と同じく断る（exit 3。文は「タブごとの統括（view.leads）なので寝かせない」）。寝かせると、そのタブの役割への知らせの回し先と並べ方の基準が無くなるため。`--force` を付ければ今までどおり寝かせる（`view.left`・`view.pinned` は今までどおり `--force` でも断る）。`--dry-run` も同じ判定で断る。いまどのタブの統括かは見ず、`view.leads` に書いてあれば断る。`view.leads` の無い端末と、restart・reboot・wake の動きは変わらない（[docs/roster.md](docs/roster.md#sleep--wake)）。
@@ -759,7 +761,8 @@
 - 設定ファイル `~/.config/claude-kitty/config.json`（`view.left`・`view.restore`・`view.guard`）。
 - テスト `python3 tests/run.py`（標準ライブラリだけ。kitty や Chrome は偽物）。
 
-[Unreleased]: https://github.com/hummer98/claude-kitty/compare/v0.9.20...HEAD
+[Unreleased]: https://github.com/hummer98/claude-kitty/compare/v0.9.21...HEAD
+[0.9.21]: https://github.com/hummer98/claude-kitty/compare/v0.9.20...v0.9.21
 [0.9.20]: https://github.com/hummer98/claude-kitty/compare/v0.9.19...v0.9.20
 [0.9.19]: https://github.com/hummer98/claude-kitty/compare/v0.9.18...v0.9.19
 [0.9.18]: https://github.com/hummer98/claude-kitty/compare/v0.9.17...v0.9.18
