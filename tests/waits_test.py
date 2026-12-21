@@ -834,7 +834,7 @@ class Periodic(Base):
         t0 = at_local(0, 8) + 7
         rec, _ = self.add(interval="30m", now=t0)
         self.assertEqual((rec["cond"]["interval"], rec["cond"]["anchor"], rec["next_at"]), (1800, t0, t0 + 1800))
-        self.assertEqual(W.cond_text(rec), "30 分ごと")
+        self.assertEqual(W.cond_text(rec), "毎日 30 分ごと")
         self.check(t0 + 1799)
         self.assertEqual(self.inbox("dev-a"), [])
         self.check(t0 + 1800 + 50)  # 発火が遅れても、次は anchor からの刻み
@@ -845,7 +845,7 @@ class Periodic(Base):
         self.assertEqual(len(self.inbox("dev-a")), 2)
         rec, _ = self.add("k2", interval="2h", days="mon-fri", now=t0)
         self.assertEqual(W.cond_text(rec), "平日 2 時間ごと")
-        self.assertEqual(W.cond_text(self.add("k3", interval="90m", now=t0)[0]), "90 分ごと")
+        self.assertEqual(W.cond_text(self.add("k3", interval="90m", now=t0)[0]), "毎日 90 分ごと")
 
     def test_long_stop_delivers_once_with_count(self):
         self.add(at="*:15", now=at_local(0, 8))
@@ -954,6 +954,100 @@ class Periodic(Base):
         self.assertNotIn("missed_since", W.get_record(self.env, "k1"))
         self.check(at_local(0, 11, 16))
         self.assertEqual(len(self.inbox("dev-a")), 1)
+
+    def test_replace_keeps_other_notices(self):
+        self.config(relay={"receivers": ["left", "dev-a"], "enabled": False})
+        self.add(at="*:15", now=at_local(0, 8))
+        W._commit(self.env, "k1", None, lambda r: r.update(outbox=[
+            {"id": "a1", "owner": "dev-a", "body": "前の版の発火", "t": 1, "what": "発火"},  # periodic の印なし
+            {"id": "a2", "owner": None, "body": "期限切れの知らせ", "t": 1, "what": "期限切れ"}]))
+        self.check(at_local(0, 8, 15))
+        self.check(at_local(0, 9, 15))
+        box = W.get_record(self.env, "k1")["outbox"]
+        self.assertEqual([x["id"] for x in box][:2], ["a1", "a2"])
+        self.assertEqual(len(box), 3)
+        self.assertIn(W.when_ja(at_local(0, 9, 15)), box[2]["body"])
+
+    def test_owner_not_receiver_tells_lead_once(self):
+        self.config(relay={"receivers": ["left"]})
+        self.add(at="*:15", now=at_local(0, 8))
+        self.check(at_local(0, 8, 15))
+        self.check(at_local(0, 9, 15))
+        main = self.inbox("main")
+        self.assertEqual(len(main), 1)  # 設定の誤りは統括へ、ただし記録ごとに 1 回
+        self.assertIn("relay.receivers に dev-a が無い", main[0]["body"])
+        rec = W.get_record(self.env, "k1")
+        self.assertEqual((rec["outbox"], rec["misroute_told"]), ([], "not_receiver"))
+        self.assertIn("前に知らせた", rec["last_result"])
+        self.config()
+        self.check(at_local(0, 10, 15))  # 届くようになったら印を消す
+        self.assertEqual(len(self.inbox("dev-a")), 1)
+        self.assertNotIn("misroute_told", W.get_record(self.env, "k1"))
+        self.config(relay={"receivers": ["left"]})
+        self.check(at_local(0, 11, 15))  # また誤ったら、もう一度知らせる
+        self.assertEqual(len(self.inbox("main")), 2)
+
+    def test_owner_without_relay_hook_tells_lead_once(self):
+        alive = lambda env, role: "state" if role == "dev-a" else role == "main"  # noqa: E731
+        self.add(at="*:15", now=at_local(0, 8))
+        for h in (8, 9, 10):
+            W.check(self.env, now=at_local(0, h, 15), alive=alive, log=self.logs.append)
+        main = self.inbox("main")
+        self.assertEqual(len(main), 1)
+        self.assertIn("relay の hook が無い可能性", main[0]["body"])
+        self.assertEqual(self.inbox("dev-a"), [])
+
+    def test_alive_exception_does_not_stop_others(self):
+        self.config(relay={"receivers": ["left", "dev-a", "dev-b"]})
+        self.add(at="*:15", now=at_local(0, 8), role="dev-b")
+        self.add("k2", when_cmd="true")
+        self.add("old", when_cmd="true")
+        W._commit(self.env, "old", None, lambda r: r.update(status="done", t_done=1.0))
+
+        def alive(env, role):
+            if role == "dev-b":
+                raise RuntimeError("調べられない")
+            return role in self.alive_roles
+        self.assertTrue(W.check(self.env, now=at_local(0, 8, 15), alive=alive, log=self.logs.append))
+        self.assertEqual(len(self.inbox("dev-a")), 1)  # ほかの待ちは届く
+        self.assertIn("RuntimeError", W.get_record(self.env, "k1")["last_error"])  # その 1 件は届け直しへ
+        self.assertIsNone(W.get_record(self.env, "old"))  # prune も止まらない
+
+    def test_readd_keeps_missed_since(self):
+        self.add(interval="30m", now=at_local(0, 8))
+        self.check(at_local(0, 11, 25))  # interval: 次の 11:30 が近いのでまとめる
+        self.add("k2", at="*:15", now=at_local(0, 8))
+        self.check(at_local(0, 11, 5))   # 毎時: 次の 11:15 が近いのでまとめる（k1 は次の予定の前なので何もしない）
+        r1 = W.get_record(self.env, "k1")
+        r2 = W.get_record(self.env, "k2")
+        self.assertEqual((r1["missed_since"], r2["missed_since"]), (at_local(0, 8, 30), at_local(0, 8, 15)))
+        self.assertEqual(self.add(interval="30m", now=at_local(0, 11, 26))[0]["missed_since"], at_local(0, 8, 30))
+        self.assertEqual(self.add("k2", at="*:15", now=at_local(0, 11, 6))[0]["missed_since"], at_local(0, 8, 15))
+        self.check(at_local(0, 11, 30))
+        bodies = {x["body"].split()[1]: x["body"] for x in self.inbox("dev-a")}
+        self.assertIn("7 回ぶんをまとめた", bodies["k1"])
+        self.assertIn("4 回ぶんをまとめた", bodies["k2"])
+        self.check(at_local(0, 11, 40))
+        r, _ = self.add("k2", at="*:20", now=at_local(0, 11, 41))
+        self.assertNotIn("missed_since", r)
+
+    def test_anchor_range_and_future_anchor(self):
+        self.add("k2", interval="30m", now=at_local(0, 8))
+        d = W.ledger_dir(self.env)
+        good = json.loads((d / "k2.json").read_text())
+        for name, v in (("n1", float("nan")), ("n2", float("inf")), ("n3", 1e20), ("n4", -5.0)):
+            (d / f"{name}.json").write_text(json.dumps(dict(good, key=name, cond=dict(good["cond"], anchor=v))))
+        (d / "n5.json").write_text(json.dumps(dict(good, key="n5", next_at=float("nan"))))
+        recs, bad = W.all_records(self.env)
+        self.assertEqual(bad, ["n1.json", "n2.json", "n3.json", "n4.json", "n5.json"])
+        # 時計が進んだまま登録し、あとで直した: 起点を今に置き直し、そこから D 後が最初の回
+        t0 = at_local(0, 9)
+        self.add(interval="30m", now=t0 + 10 * 3600)
+        self.check(t0)
+        rec = W.get_record(self.env, "k1")
+        self.assertEqual((rec["cond"]["anchor"], rec["next_at"]), (t0, t0 + 1800))
+        self.check(t0 + 1800)
+        self.assertEqual(len([x for x in self.inbox("dev-a") if " k1 " in x["body"]]), 1)
 
     def test_bad_periodic_records_and_old_version(self):
         self.add(at="*:15", now=at_local(0, 8))
@@ -1083,6 +1177,7 @@ class Periodic(Base):
         out = cli("list", "--role", "dev-a").stdout
         self.assertIn("毎日 毎時 :15", out)
         self.assertIn("平日 30 分ごと", out)
+        self.assertNotIn("  30 分ごと", out)
         self.assertIn("次 ", out)
         rec = W.get_record(self.env, "hourly")
         self.assertEqual(datetime.fromtimestamp(rec["next_at"]).minute, 15)
@@ -1287,9 +1382,12 @@ class Prompt(Base):
         self.assertIn("prompt=まとめる", body)
 
 
-    def test_hourly_with_prompt_does_not_overlap(self):
+    def big_timeout(self):
         # 試験の時計は 1 時間進むので、常駐の側の時間切れ（上限 + 猶予）に当たらない上限にする
         self.config(waits={"claude": [str(self.d / "fake-claude")], "prompt_timeout_seconds": 6 * 3600})
+
+    def test_hourly_with_prompt_does_not_overlap(self):
+        self.big_timeout()
         self.add(at="*:15", now=at_local(0, 8), prompt_file=self.prompt("毎時のまとめ sleep 1"))
         self.check(at_local(0, 8, 15))
         pid = W.get_record(self.env, "k1")["running"]["pid"]
@@ -1300,12 +1398,64 @@ class Prompt(Base):
         self.check(at_local(0, 9, 16))
         self.assertEqual(len(self.inbox("dev-a")), 1)
         self.assertIn("prompt=毎時のまとめ", self.inbox("dev-a")[0]["body"])
-        self.check(at_local(0, 9, 17))  # 待たせた 9:15 の回
+        rec = W.get_record(self.env, "k1")
+        # 動いている間に過ぎた 9:15 は済んだものとして見送り、次は終わったあとの最初の予定
+        self.assertEqual(rec["next_at"], at_local(0, 10, 15))
+        self.assertIn("見送った", rec["last_result"])
+        self.check(at_local(0, 9, 17))
+        self.assertNotIn("running", W.get_record(self.env, "k1"))
+        self.check(at_local(0, 10, 15))
         self.assertTrue(W.get_record(self.env, "k1").get("running"))
         self.wait_done()
-        self.check(at_local(0, 9, 18))
+        self.check(at_local(0, 10, 16))
         self.assertEqual(len(self.inbox("dev-a")), 2)
         self.assertEqual(len(list(W.out_dir(self.env).glob("k1-*.txt"))), 2)
+
+    def test_periodic_prompt_not_run_when_owner_absent(self):
+        self.big_timeout()
+        self.alive_roles = {"main"}
+        self.add(at="*:15", now=at_local(0, 8), prompt_file=self.prompt("x"))
+        self.check(at_local(0, 8, 15))
+        rec = W.get_record(self.env, "k1")
+        self.assertNotIn("running", rec)
+        self.assertIn("不在なので claude -p を動かさなかった", rec["last_result"])
+        self.assertEqual(rec["next_at"], at_local(0, 9, 15))
+        self.assertEqual(list(W.out_dir(self.env).glob("k1-*.txt")) if W.out_dir(self.env).exists() else [], [])
+        self.assertEqual(self.inbox("main"), [])
+
+    def test_periodic_prompt_runs_on_config_error_and_tells_lead_once(self):
+        self.big_timeout()
+        self.alive_roles = {"main"}
+        # relay の hook が無い（claude-state の記録だけ）: 設定の誤りなので動かし、結果は統括へ 1 回だけ
+        alive = lambda env, role: "state" if role == "dev-a" else role in self.alive_roles  # noqa: E731
+        self.add(at="*:15", now=at_local(0, 8), prompt_file=self.prompt("x"))
+        for h in (8, 9):
+            W.check(self.env, now=at_local(0, h, 15), alive=alive, log=self.logs.append)
+            self.wait_done()
+            W.check(self.env, now=at_local(0, h, 16), alive=alive, log=self.logs.append)
+        self.assertEqual(len(list(W.out_dir(self.env).glob("k1-*.txt"))), 2)
+        main = self.inbox("main")
+        self.assertEqual(len(main), 1)
+        self.assertIn("relay の hook が無い可能性", main[0]["body"])
+        self.assertIn("前に知らせた", W.get_record(self.env, "k1")["last_result"])
+
+    def test_prompt_results_replace_each_other(self):
+        self.big_timeout()
+        self.config(waits={"claude": [str(self.d / "fake-claude")], "prompt_timeout_seconds": 6 * 3600},
+                    relay={"receivers": ["left", "dev-a"], "enabled": False})
+        self.add(at="*:15", now=at_local(0, 8), prompt_file=self.prompt("まとめ"))
+        for h in (8, 9):
+            self.check(at_local(0, h, 15))
+            self.wait_done()
+            self.check(at_local(0, h, 16))
+        box = W.get_record(self.env, "k1")["outbox"]
+        self.assertEqual(len(box), 1)  # claude -p の結果どうしも、届け残りは新しい 1 件だけ
+        outs = sorted(W.out_dir(self.env).glob("k1-*.txt"), key=lambda f: f.name)
+        self.assertIn(str(outs[-1]), box[0]["body"])
+        self.big_timeout()
+        self.check(at_local(0, 9, 30))
+        self.assertEqual(len(self.inbox("dev-a")), 1)
+
 
 class Repeat(Base):
     """--when-cmd --repeat: 失敗 → 成功の変わり目ごとに知らせ、台帳に残す。"""
