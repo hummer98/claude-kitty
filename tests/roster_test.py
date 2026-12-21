@@ -1693,6 +1693,74 @@ class New(unittest.TestCase):
         self.assertEqual(len(R.new_plan_lines("dev-c", SID_A, "/w", "m", "注意: x", None, ["launch"], False)), 3)
 
 
+def load_claude_wait():
+    """bin/claude-wait を部品として読む（main は動かさない）。"""
+    import importlib.machinery
+    import importlib.util
+    loader = importlib.machinery.SourceFileLoader("claude_wait_mod", str(ROOT / "bin/claude-wait"))
+    spec = importlib.util.spec_from_loader("claude_wait_mod", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+class WaitParts(unittest.TestCase):
+    """claude-wait の始め直しの判定に使う部品。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.W = load_claude_wait()
+
+    def test_projects_dir_table(self):
+        home = Path.home() / ".claude" / "projects"
+        for env, want in (({"CLAUDE_PROJECTS_DIR": "/p", "CLAUDE_CONFIG_DIR": "/c", "CLAUDE_WAIT_CLAUDE": "/w"}, Path("/p")),
+                          ({"CLAUDE_CONFIG_DIR": "/c", "CLAUDE_WAIT_CLAUDE": "/w"}, Path("/c/projects")),
+                          ({"CLAUDE_WAIT_CLAUDE": "/w"}, None),  # 包みのコマンドだけ: 別の置き場かもしれない
+                          ({"CLAUDE_SESSIONS_DIR": "/s"}, None),
+                          ({}, home)):
+            with self.subTest(env=env):
+                self.assertEqual(self.W.projects_dir(env), want)
+
+    def test_transcript_state_unreadable_is_unknown(self):
+        with tempfile.TemporaryDirectory() as t:
+            proj = Path(t) / "projects"
+            env = {"CLAUDE_PROJECTS_DIR": str(proj)}
+            self.assertEqual(self.W.transcript_state(SID_A, env), "unknown")  # 置き場が無い
+            (proj / "-w").mkdir(parents=True)
+            self.assertEqual(self.W.transcript_state(SID_A, env), "absent")
+            (proj / "-w" / f"{SID_A}.jsonl").write_text("{}\n")
+            self.assertEqual(self.W.transcript_state(SID_A, env), "present")
+            self.assertEqual(self.W.transcript_state(SID_B, env), "absent")
+            # 読めない・入れないフォルダがあれば「確実に無い」とは言えない（glob は黙って飛ばす）
+            locked = proj / "-locked"
+            locked.mkdir()
+            for mode in (0o000, 0o311, 0o600):
+                with self.subTest(sub=oct(mode)):
+                    locked.chmod(mode)
+                    try:
+                        self.assertEqual(self.W.transcript_state(SID_B, env), "unknown")
+                        self.assertEqual(self.W.transcript_state(SID_A, env), "present")
+                    finally:
+                        locked.chmod(0o700)
+            for mode in (0o000, 0o311):
+                with self.subTest(top=oct(mode)):
+                    proj.chmod(mode)
+                    try:
+                        self.assertEqual(self.W.transcript_state(SID_B, env), "unknown")
+                    finally:
+                        proj.chmod(0o700)
+
+    def test_read_prompt_deletes_only_prompt_files_in_its_dir(self):
+        with tempfile.TemporaryDirectory() as t:
+            wdir = Path(t) / "claude-wait"
+            wdir.mkdir()
+            ok, other, outside = wdir / f"{SID_A}.prompt", wdir / "notes.txt", Path(t) / "x.prompt"
+            for f in (ok, other, outside):
+                f.write_text("文")
+            self.assertEqual([self.W.read_prompt(str(f), wdir) for f in (ok, other, outside)], ["文"] * 3)
+            self.assertEqual((ok.exists(), other.exists(), outside.exists()), (False, True, True))
+
+
 # ---- 実際のプロセスを使うもの（偽の claude と偽の kitten） ---------------------------
 
 FAKE_CLAUDE = r"""#!/bin/bash
@@ -1702,6 +1770,8 @@ sid=$2; model=""
 echo "start $sid model=$model cwd=$PWD" >> "$FAKE_CLAUDE_LOG"
 # 全部の引数（--session-id の形と最初の文を見る試験のため）
 [ -n "$FAKE_ARGV_LOG" ] && python3 -c 'import json, sys; print(json.dumps(sys.argv[1:]))' "$@" >> "$FAKE_ARGV_LOG"
+# 会話記録のある ID に --session-id を打ったときの本物の断り方（すぐ exit 1）
+if [ -n "$FAKE_REFUSE_SESSION_ID" ] && [ "$1" = --session-id ]; then echo "Error: Session ID $2 is already in use." >&2; exit 1; fi
 st=$(cut -d' ' -f22 /proc/$$/stat)
 # kind と name は、ファイルがあればその中身（開き直したあとの claude だけを変える試験のため）
 kind=$(cat "$FAKE_KIND_FILE" 2>/dev/null || echo interactive); nm=$(cat "$FAKE_NAME_FILE" 2>/dev/null)
@@ -3418,8 +3488,13 @@ json.dump(roster.exit_payload(pid, {SID_A!r}, time.time()), open({str(self.d / '
             f.unlink(missing_ok=True)
         self.env["FAKE_ONESHOT"] = "1"
         self.env.pop("FAKE_HOOK")
-        self.start_wait("dev-c", SID_A, "--model", "opus", "--rename").wait(timeout=20)
+        p = self.start_wait("dev-c", SID_A, "--model", "opus", "--rename")
+        p.wait(timeout=20)
         self.assertEqual(self.argv_log(), [["--session-id", SID_A, "-n", "dev-c", "--model", "opus"]])
+        out = p.stdout.read().decode()
+        # 寝かせている間に記録が消えた役割を、知らせずに空の会話で開かない
+        self.assertIn("会話記録が無いので、同じ ID で新しく始めます（前の経緯はありません）", out)
+        self.assertNotIn("/rename", out)
         # 会話記録があれば --resume（--new の最初の 1 回でも、文は渡さない）
         (self.d / "projects/-w" / f"{SID_A}.jsonl").write_text("{}\n")
         (self.d / "argv.log").unlink()
@@ -3428,6 +3503,25 @@ json.dump(roster.exit_payload(pid, {SID_A!r}, time.time()), open({str(self.d / '
         p.wait(timeout=20)
         self.assertEqual(self.argv_log(), [["--resume", SID_A]])
         self.assertIn("最初の文は渡さずに再開する", p.stdout.read().decode())
+
+    def test_wait_fresh_refused_falls_back_to_resume(self):
+        # 記録が無いと見誤って --session-id で開き、claude がすぐ断ったら（already in use）、--resume で開き直す
+        self.env.update(FAKE_ARGV_LOG=str(self.d / "argv.log"), FAKE_REFUSE_SESSION_ID="1", FAKE_ONESHOT="1")
+        (self.d / "projects/-w").mkdir(parents=True)
+        p = self.start_wait("dev-c", SID_A, "--model", "opus")
+        p.wait(timeout=20)
+        out = p.stdout.read().decode()
+        self.assertEqual(self.argv_log(), [["--session-id", SID_A, "-n", "dev-c", "--model", "opus"],
+                                           ["--resume", SID_A, "--model", "opus"]])
+        self.assertIn("--resume で開き直します", out)
+        # 終わりの案内は、同じ失敗を繰り返させない（--session-id で始める案内を出さない）
+        self.assertIn(f"再開するには: claude --resume {SID_A}", out)
+        self.assertNotIn("会話はまだ始まっていない", out)
+        # --new の最初の 1 回（ID は新しく作ったもの）は、断られても --resume で開き直さない
+        (self.d / "argv.log").unlink()
+        p = self.start_wait("dev-c", SID_A, "--new")
+        p.wait(timeout=20)
+        self.assertEqual(self.argv_log(), [["--session-id", SID_A, "-n", "dev-c"]])
 
     def test_wait_new_prompt_file_edges(self):
         self.env.update(FAKE_ARGV_LOG=str(self.d / "argv.log"), FAKE_ONESHOT="1")
@@ -3533,9 +3627,10 @@ json.dump(roster.exit_payload(pid, {SID_A!r}, time.time()), open({str(self.d / '
         self.assertIn(f"セッション ID: {sid}", r.stdout)
         self.assertIn("window 42", r.stdout)
         self.assertIn("名簿に足した", r.stdout)
-        # 確認を待たない（偽の kitten は開かない）ので、文のファイルは消して、渡っていないと出す
-        self.assertFalse(pf.exists())
-        self.assertIn("最初の文は渡っていない", r.stdout)
+        # 確認を待たない設定（CLAUDE_ROSTER_NEW_WAIT=0）なので、文のファイルは消さず、渡ったかは分からないと出す
+        self.assertTrue(pf.exists())
+        self.assertIn("最初の文が渡ったかは確認していない", r.stdout)
+        self.assertNotIn("渡っていない", r.stdout)
         # 次の自動の save でも名簿の ID は変わらない（偽の kitten にペインが無いので absent になるだけ）
         self.roster("save", "--auto")
         self.assertEqual(self.saved()["sessions"]["dev-c"]["session_id"], sid)
@@ -3549,7 +3644,7 @@ json.dump(roster.exit_payload(pid, {SID_A!r}, time.time()), open({str(self.d / '
                                     "roster", "same_cwd", "prompt", "prompt_delivered"})
         self.assertEqual((got["ok"], got["dry_run"], got["window_id"], got["roster"], got["confirmed"], got["prompt"],
                           got["prompt_delivered"], got["same_cwd"], got["model"]),
-                         (True, False, 42, "added", False, True, False, [], None))
+                         (True, False, 42, "added", False, True, None, [], None))
         self.assertEqual(self.saved()["sessions"]["dev-c"]["session_id"], got["session_id"])
         self.assertIn("開いた: dev-c", r.stderr)
         # 文なしなら prompt_delivered は null。window id が数字でなければ null
@@ -3558,6 +3653,16 @@ json.dump(roster.exit_payload(pid, {SID_A!r}, time.time()), open({str(self.d / '
         got = json.loads(self.roster("new", "dev-d", "--cwd", str(self.d / "dev-d"), "--json").stdout)
         self.assertEqual((got["window_id"], got["prompt"], got["prompt_delivered"]), (None, False, None))
         self.assertIsNone(self.saved()["sessions"]["dev-d"]["window_id"])
+
+    def test_new_wait_timeout_removes_prompt_file(self):
+        # 待ったのに ID の claude が見えない（偽の kitten は開かない）: 文のファイルを消して、渡っていないと出す
+        self.new_setup()
+        self.env["CLAUDE_ROSTER_NEW_WAIT"] = "0.6"
+        r = self.roster("new", "dev-c", "--cwd", str(self.d / "dev-c"), "--prompt", "x", "--json")
+        got = json.loads(r.stdout)
+        self.assertEqual((got["confirmed"], got["prompt_delivered"]), (False, False))
+        self.assertFalse(list((self.d / "rt").glob("claude-wait/*.prompt")))
+        self.assertIn("最初の文は渡っていない", r.stderr)
 
     def test_new_tab_forms(self):
         self.new_setup(standby_title=R.MARK + "standby")

@@ -11,8 +11,10 @@ $XDG_RUNTIME_DIR/claude-wait/ の下のファイルだけ）。
 まだ何も送っていない会話は会話記録が無く、--resume で開けない。そこで開く前に毎回、会話記録
 （$CLAUDE_PROJECTS_DIR、無ければ $CLAUDE_CONFIG_DIR か ~/.claude の projects/*/<ID>.jsonl）を探し、確実に無いときは
 --resume の代わりに --session-id <ID> -n <名前> で同じ ID を始め直す（restart・wake のあとも同じ）。
-置き場を読めないとき・CLAUDE_WAIT_CLAUDE で別の claude を開くのに置き場が指定されていないときは、--resume のまま
-（会話記録のある ID に --session-id を打つと claude は断るが、その分だけ開けないので、分からないときは開く側に倒す）。
+置き場か、その下のフォルダのどれかを読めないとき・CLAUDE_WAIT_CLAUDE で別の claude を開くのに置き場が指定されて
+いないときは、「分からない」として --resume のまま（会話記録のある ID に --session-id を打つと claude は断るので）。
+それでも見誤って --session-id で開き、claude がすぐ（CLAUDE_WAIT_FRESH_FAIL 秒、既定 5 秒以内に）0 でない値で
+終わったら、--resume でもう一度開く（--new の最初の 1 回は除く。その ID は呼ぶ側が新しく作ったもの）。
 
 待つ相手の JSON の kind が "bg"（Claude Code の daemon の中の背景セッション）なら、前面の claude を
 /exit しても終わらない。その旨と pid を表示するだけで、自動では止めない（作業中かもしれないので）。
@@ -52,6 +54,7 @@ SESSIONS = Path(os.environ.get("CLAUDE_SESSIONS_DIR")
 CLAUDE = os.environ.get("CLAUDE_WAIT_CLAUDE") or "claude"  # テスト用: 偽の claude
 SID_RE = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 NEEDED_MISSES = 3
+FRESH_FAIL = float(os.environ.get("CLAUDE_WAIT_FRESH_FAIL", "5"))  # 始め直しが断られたと見なす早さ（秒）
 TRACE = bool(os.environ.get("CLAUDE_WAIT_TRACE"))  # テスト用: 判定の変化を stderr に出す（固定の sleep で待たずに済むように）
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
 import proc  # noqa: E402
@@ -168,16 +171,37 @@ def projects_dir(env=None):
 
 
 def transcript_state(sid, env=None):
-    """"present"（会話記録がある）/ "absent"（確実に無い）/ "unknown"（置き場が分からない・読めない）。"""
+    """"present"（会話記録がある）/ "absent"（確実に無い）/ "unknown"（置き場が分からない・読めない）。
+
+    pathlib の glob は読めないフォルダを黙って飛ばすので使わない。置き場と、その下のフォルダを 1 つずつ見て、
+    どれかを読めない・入れなければ unknown（そこに記録があるかもしれない）。"""
     d = projects_dir(env)
     if d is None:
         return "unknown"
+    name = f"{sid}.jsonl"
+    unsure = False
     try:
-        if not d.is_dir():
-            return "unknown"
-        return "present" if any(d.glob(f"*/{sid}.jsonl")) else "absent"
+        with os.scandir(d) as it:
+            for e in it:
+                try:
+                    if not e.is_dir():
+                        continue
+                except OSError:
+                    unsure = True
+                    continue
+                if not os.access(e.path, os.R_OK | os.X_OK):
+                    unsure = True
+                    continue
+                try:
+                    os.stat(os.path.join(e.path, name))
+                    return "present"
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    unsure = True
     except OSError:
         return "unknown"
+    return "unknown" if unsure else "absent"
 
 
 def start_argv(sid, name, model, rename, fresh, prompt=None):
@@ -197,7 +221,7 @@ def read_prompt(path, wdir):
         print(f"注意: 最初の文のファイルを読めない（文なしで開く）: {e}", flush=True)
         return None
     try:
-        if p.resolve().parent == wdir.resolve():
+        if p.name.endswith(".prompt") and p.resolve().parent == wdir.resolve():
             p.unlink()  # 1 回だけ使う（開き直しで同じ文を二度送らない）。呼ぶ側の置いたほかの場所のファイルは消さない
     except OSError:
         pass
@@ -300,19 +324,30 @@ def main():
         print(f"[{name}] 続きの指示の置き場を作れない（restart は使えない）: {e}", flush=True)
     prompt = read_prompt(prompt_file, wdir) if prompt_file else None
     first = True
+    refused = set()  # 始め直しを claude に断られた ID（記録の見誤り。以後は --resume で開く）
     while True:
         st = transcript_state(sid)
-        # 新しく始めるのは、会話記録が確実に無いとき（何も送らないまま止めた会話は --resume で開けない）と、
-        # --new の最初の 1 回（ID は呼ぶ側が新しく作ったもの。置き場が分からなくても始める）
-        fresh = st == "absent" or (new and first and st != "present")
+        brand_new = new and first and st != "present"  # --new の最初の 1 回（ID は呼ぶ側が新しく作ったもの）
+        # 新しく始めるのは、会話記録が確実に無いとき（何も送らないまま止めた会話は --resume で開けない）と brand_new
+        fresh = brand_new or (st == "absent" and sid not in refused)
         if not fresh and first and prompt is not None:
             print(f"[{name}] 注意: この ID には会話記録があるので、最初の文は渡さずに再開する", flush=True)
-        if fresh and not first:
-            print(f"[{name}] まだ会話が始まっていないので、同じ ID で新しく始めます", flush=True)
+        if fresh and not brand_new:
+            # 寝かせている間に記録が消えた役割などを、知らせずに空の会話で開かないように
+            print(f"[{name}] 会話記録が無いので、同じ ID で新しく始めます（前の経緯はありません）", flush=True)
         if rename and not fresh:  # resume では -n で名前が変わらないので、手で打ってもらう（-n は害がないので残す）
             print(f"[{name}] 再開したら /rename {name} と打ってください。", flush=True)
-        subprocess.run(start_argv(sid, name, model, rename, fresh, prompt if first else None),
-                       preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
+        child_sigint = lambda: signal.signal(signal.SIGINT, signal.SIG_DFL)  # noqa: E731
+        t0 = time.monotonic()
+        rc = subprocess.run(start_argv(sid, name, model, rename, fresh, prompt if first else None),
+                            preexec_fn=child_sigint).returncode
+        if fresh and not brand_new and rc != 0 and time.monotonic() - t0 < FRESH_FAIL:
+            # 記録が見えなかっただけで会話はあった（claude が「already in use」で断った形）。--resume で開き直す
+            refused.add(sid)
+            print(f"[{name}] 新しく始められなかったので（会話はあるかもしれない）、--resume で開き直します", flush=True)
+            if rename:
+                print(f"[{name}] 再開したら /rename {name} と打ってください。", flush=True)
+            subprocess.run(start_argv(sid, name, model, rename, False), preexec_fn=child_sigint)
         first = False
         follow = take_next(nxt, wait_id)
         if follow and follow.get("action") == "exit":
@@ -350,7 +385,7 @@ def main():
     except OSError:
         pass
     lock.close()  # claude が終わるまでロックを持つ（その間に別の claude-wait が開かないように）
-    if transcript_state(sid) == "absent":  # 何も送らずに終えた会話は --resume で開けない
+    if transcript_state(sid) == "absent" and sid not in refused:  # 何も送らずに終えた会話は --resume で開けない
         print(f"[{name}] claude が終了しました（会話はまだ始まっていない）。始めるには: claude-wait {name} {sid}")
     else:
         print(f"[{name}] claude が終了しました。再開するには: claude --resume {sid}")

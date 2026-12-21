@@ -1271,18 +1271,24 @@ def cmd_new(args, view, conf):
         wait_s = 15.0
     confirmed = wait_new_session(sock, role, sid, wait_s) if wait_s > 0 else False
     result["confirmed"] = confirmed
-    if prompt is not None:
-        # claude-wait は claude を開く直前に読んで消す。残っていれば渡っていない（あとで読ませないよう消す）
+    if prompt is not None and wait_s > 0:
+        # claude-wait は claude を開く直前に読んで消す。待ったのに残っていれば渡っていない（あとで読ませないよう消す）。
+        # 待たない設定（0）では、claude-wait がまだ読んでいないだけなので消さず、分からない（null）とする
         result["prompt_delivered"] = not pfile.exists()
         if not result["prompt_delivered"]:
             pfile.unlink(missing_ok=True)
     wtext = f"window {wid}" if wid is not None else "window id は分からない"
     print(f"開いた: {role}（{wtext}。" + ("名簿に足した）" if rost is not None
                                           else "名簿が無いので、claude-roster save で載せる）"), file=out)
-    print(f"セッション ID: {sid}（" + ("claude の起動を確認した）" if confirmed
-                                     else f"{wait_s:.0f} 秒で見えなかった。ペインを見る）"), file=out)
+    if wait_s > 0:
+        print(f"セッション ID: {sid}（" + ("claude の起動を確認した）" if confirmed
+                                         else f"{wait_s:g} 秒で見えなかった。ペインを見る）"), file=out)
+    else:
+        print(f"セッション ID: {sid}（起動は待たない設定なので確認していない）", file=out)
     if result["prompt_delivered"] is False:
         print("  最初の文は渡っていない（ファイルを消した。ペインで直接送る）", file=out)
+    elif prompt is not None and result["prompt_delivered"] is None:
+        print("  最初の文が渡ったかは確認していない（待たない設定）", file=out)
     if args.json:
         print(json.dumps(result, ensure_ascii=False))
     return 0

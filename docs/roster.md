@@ -443,7 +443,9 @@ NEW は claude-wait から開いていないので、そのままでは `restart
 claude-wait の `--new`: 最初の 1 回だけ `--session-id` で新しく始める（`-n ROLE` もここで効く）。まだ何も送っていない会話は会話記録が
 無く `--resume` で開けないので、claude-wait は開く前に毎回会話記録を探し、確実に無いときは `--resume` の代わりに同じ ID を
 `--session-id` で始め直す（restart・sleep → wake のあとも同じ。会話記録のある ID に `--session-id` を打つと claude は断る）。
-置き場が分からない（`roster.claude` の包みで開いていて `CLAUDE_CONFIG_DIR` が無いなど）・読めないときは `--resume` のまま。
+置き場が分からない（`roster.claude` の包みで開いていて `CLAUDE_CONFIG_DIR` が無いなど）・置き場かその下のフォルダのどれかを
+読めないときは `--resume` のまま。`--new` の最初の 1 回でない始め直しのときは「会話記録が無いので、同じ ID で新しく始めます」と 1 行出し、
+claude がすぐ（5 秒以内に）0 でない値で終わったら（会話記録のある ID として断られた形）、`--resume` でもう一度開く。
 
 ## 設定
 
@@ -469,7 +471,8 @@ reboot: `CLAUDE_ROSTER_DETACH`（`systemd-run`・`double-fork`・`none`。既定
 restart: `CLAUDE_ROSTER_CLAUDE`（背景に移った会話の host を止める `claude stop` のコマンド。既定は設定の `roster.claude`、無ければ `claude`）。
 試験用: `CLAUDE_ROSTER_RESTART_TEST_HOOK`（止める直前の確認の前に `before-recheck` で呼ぶ差し込み。本番では設定しない）、
 `CLAUDE_ROSTER_RESTART_REOPEN_WAIT`（止めたあと開き直しを待つ秒、既定 30）。
-new: `CLAUDE_ROSTER_NEW_WAIT`（開いたあと ID の claude を待つ秒、既定 15。0 で待たない）。fork: `CLAUDE_ROSTER_FORK_WAIT`（同じく 15）。
+new: `CLAUDE_ROSTER_NEW_WAIT`（開いたあと ID の claude を待つ秒、既定 15。0 で待たない。0 のときは最初の文のファイルを消さず、
+渡ったかは確認しない = `prompt_delivered: null`）。claude-wait: `CLAUDE_WAIT_FRESH_FAIL`（始め直しが断られたと見なす早さの秒、既定 5）。fork: `CLAUDE_ROSTER_FORK_WAIT`（同じく 15）。
 `claude-kitty` は `CLAUDE_KITTY_CLASS`（窓のクラス。`kitty-claude` 以外のときは KWin で動かさない）と `CLAUDE_KITTY_START_AS` で、
 試験用の kitty を別に起動できる。claude-wait は `CLAUDE_WAIT_CLAUDE`（試験用の偽の claude）。
 
