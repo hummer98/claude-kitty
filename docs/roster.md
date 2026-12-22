@@ -16,12 +16,35 @@ claude-roster fork dev-a dev-b     # dev-a の会話を分けて、新しい役�
 claude-roster new dev-c --cwd ~/work/dev-c --model sonnet   # 新しい会話の役割 dev-c を standby に開く（すぐ restart・sleep・wake が効く）
 claude-roster new dev-d --cwd ~/work/blog --config-dir ~/work/blog/.config   # 設定の置き場（CLAUDE_CONFIG_DIR）を指定して開く
 claude-roster rename dev-a dev-x   # 寝ている役割 dev-a を dev-x に付け替える（会話と ID はそのまま）
+claude-roster forget dev-a         # 寝ている役割 dev-a を名簿から消す（会話の記録などは残す）
 claude-roster reboot [--dry-run]   # kitty ごと起動し直して元に戻す（kitty の中の claude が自分で呼べる。全員が idle か、人の返事を待っているときだけ）
 claude-roster show [--from FILE]   # 名簿の中身
 ```
 
 共通: `--to SOCKET`（対象の kitty。省くと `view.left` の役割がいる kitty、無ければ名簿の役割がいちばん多い kitty。
 `claude-kitty` のクラス（`kitty-claude`、`$CLAUDE_KITTY_CLASS`）の窓を、試験用の kitty より優先する）。
+
+## standby に足したあとの等分
+
+`new`・`fork`・`wake`・`restore` が動いている kitty の standby タブに役割を足したときは、足し終わったあとに standby を等分にする
+（何人足しても最後に 1 回）。足すたびに前のペインが割れて、段が増えたり、後から足したペインほど細くなったりするため。
+**足すことと等分では、入力先（打っているペイン）・前面のタブ・ほかのタブは、途中も動かない**（standby の中で打っていても）。
+`wake`・`restore` で統括のタブの役割を足したときの、統括のタブへ出す並べ直し（`claude-view`）は今までどおりで、途中で入力先が
+動き、最後は統括（左の枠）のペインに移る。
+
+- 足す場所: 段の数が `view.max_rows`（書かなければ 2、`null` で上限なし）より少なければ下に段を足し、足りていれば人数の少ない段
+  （同じなら上）の右端に足す（`kitten @ launch --next-to`）。1 段に 2 人以上いるときは、右端に足してから
+  `layout_action move_to_screen_edge bottom` で下の段にする（standby で前にあるのが、足したペインのときだけ。人が standby にいれば右端のまま）。
+- 等分: `kitten @ action --match id:<standby のペイン> layout_action equalize`。`claude-view equalize --window` は、作業用のタブへ移して組み直し、
+  途中で入力先が動くので使わない。すでに `max_rows` を超えている段の切り直しや、段の人数のそろえ直しはしない（今までどおり、
+  `ctrl+shift+l` = `claude-view equalize --balance` で）。
+- しないとき（足すことは成功のまま、stderr に 1 行）: standby が最大化中（`stack`）・`splits` でない／統括（`view.left`・`view.leads`）が
+  standby にいる／保護する窓（`view.guard`）が前面／ほかの `claude-view` が並べ替えの途中（5 秒待つ）／kitty が 0.47.2 より古い
+  （`equalize` が無い）。等分の命令が失敗したときも同じ。
+- 段の中の 1 人だけが上下に割れているような形は、等分にしてもそろわないので、そう知らせる（直すのは `ctrl+shift+l`）。
+- 足した役割がだれも standby に残らないとき（`wake` で統括のタブへ出したときなど）は何もしない。kitty ごと開くとき（`restore`・`reboot`）は、
+  セッションファイルが段を組むので対象外。`reboot` が、戻らなかった役割を開き直すときも、戻ったかの確認の前なので、等分も下の段への移動もしない。
+- `restore --dry-run` が出す足す場所は、いまの並びで決めたもの。standby に 2 人以上足すときは、2 人目からの場所が実行のときに変わる（1 行で知らせる）。
 
 ## 名簿
 
@@ -376,14 +399,15 @@ kitty は動いていて一部だけ欠けているときも同じ `claude-roste
    - CLAUDE.md は作らない
    - settings.json がすでにあれば、メモリのフォルダはその中身の `autoMemoryDirectory` で決める（無いものだけ作る）。欄が無い・
      読めないなら「作らない」と出し、SRC から計算した場所も作らない。その置き場が SRC のものと同じなら注意を出す（断らない）
-4. `kitten @ launch --keep-focus` で standby タブ（無ければ作る）に NEW のペインを足す（`--var role=NEW --cwd <フォルダ>`）。
+4. `kitten @ launch --keep-focus` で standby タブ（無ければ作る）に NEW のペインを足す（`--var role=NEW --cwd <フォルダ>`）。名簿に NEW を足し
+   （ID はまだ無し）、standby を等分にする（[上](#standby-に足したあとの等分)）。
    ペインでは `bash -lic 'claude --resume <SRC の ID> --fork-session -n NEW --model M [<最初の文>]; exec bash -l'` を開く。
    claude-wait は通さない（claude-wait は引数の ID が終わるまで待つが、SRC は動いたままでよいので）。claude が終わればシェルに戻る。
    モデルは `--model` > 名簿の SRC のモデル（名簿の ID がいまの ID と同じとき）> SRC の起動の `--model`。SRC の `config_dir` があれば
    `CLAUDE_CONFIG_DIR` を付ける。設定の `roster.claude` が NEW のフォルダに当たれば、`claude` の代わりにそのコマンド。
 5. 開いたあと、最大 15 秒（0.5 秒おき）だけ NEW のペインの claude の sessions の JSON を待ち、SRC と違う ID が見えたら名簿に書く。
    見えなければ「見えなかった」と出して `session_id` は無しのまま続ける。
-   名簿に NEW を足す（standby のタブ、`forked_from: {"role", "session_id", "at"}`）。新しい ID は起動のあとで
+   名簿の NEW の項目は standby のタブに載せ、`forked_from: {"role", "session_id", "at"}` を付ける。新しい ID は起動のあとで
    分かるので、次の `save`（5 分ごとの自動の保存）がペインから拾う。`forked_from` は同じ会話のあいだ引き継ぐ（/clear で落ちる）。
    分けた側の claude のコマンド行には SRC の ID が `--resume` で残るが、`--fork-session` があれば SRC の ID を開いているとは数えない
    （SRC の wake・restore を断らず、NEW に SRC の ID を記録しない）。分けた直後の JSON がまだ SRC の ID を持っていても、
@@ -428,7 +452,7 @@ NEW は claude-wait から開いていないので、そのままでは `restart
    その置き場で見る。CDIR の `~` と相対パスは絶対パスに直す（相対パスは呼んだシェルのいまのフォルダから。`--cwd` からではない）。空の CDIR は断る（exit 3）。既定の置き場（`~/.claude`）を指定したときは付けない（save と同じ形。そのため kitty の環境に別の `CLAUDE_CONFIG_DIR` があると、そちらで起きる）。
    付けなければ今までどおり（kitty の環境の置き場）。`roster.claude` の包みと一緒なら両方を渡し、包みが中で置き場を決め直すときは
    包みの決めたほうが効く（new は包みの中を見ない。claude-wait の会話記録の確認は CDIR を見たまま）。
-5. 開いたらすぐ名簿に足す（standby のタブ。ID を先に決めているので `session_id` も書く。`absent_since` は付けない）。名簿のファイルが
+5. 開いたらすぐ名簿に足し、standby を等分にする（[上](#standby-に足したあとの等分)）。載せるのは standby のタブで、ID を先に決めているので `session_id` も書く（`absent_since` は付けない）。名簿のファイルが
    無ければ書かず、「claude-roster save で載せる」と出す。名簿のロックは開く前から書き終わりまで持つ。
 6. 最大 15 秒（`CLAUDE_ROSTER_NEW_WAIT`）、そのペインで ID の claude が動き出すのを待つ（`~/.claude/sessions` と、`--config-dir` を
    付けたときはその置き場の `sessions` の記録）。見えなくても exit 0（DIR が別の `CLAUDE_CONFIG_DIR` を使うと見えないことがある。
@@ -519,6 +543,36 @@ OLD のプロファイルの鍵をほかの役割と共有している（`dev.b`
 claude-waits・ワークシート・プロファイルの台帳）は入れ子にせず、1 つずつ短く持つ。relay・claude-waits・ワークシートは名簿と
 同じ上限で待つ（プロファイルの台帳のロックは claude-browser と同じく上限なしで待つ）。kitty の役割はロックを取ってから読む。kitty へは書かない（ls で読むだけ）。
 
+## forget
+
+`claude-roster forget ROLE [--json] [--dry-run]`
+
+もう使わない役割を名簿から消す。寝かせた役割は、期限も手の `save` も見ずに名簿に残り続けるので、片付ける手段が要るため。
+**寝ている役割だけ**を受け付ける。動いている役割は `claude-roster sleep ROLE` → `claude-roster forget ROLE`。
+
+断る（exit 3。何も変えない）:
+
+- 名簿に無い・名簿が無い。
+- 動いている（kitty に印のペインがある・その ID の claude か claude-wait が動いている・`claude-state` の生きている記録がある。rename と同じ見方）。
+- 寝ている印が無い（ペインが無いだけ）。落ちた・誤って閉じただけかもしれないので、先に `claude-roster sleep ROLE` で印を付ける
+  （ペインの無い役割には印だけが付く）。
+- 付け替えの途中（`rename` の控えにその名前がある）・`reboot` の最中。
+
+名簿が読めない・ロックを取れないときは exit 1（rename と同じ）。
+
+消すのは名簿の項目だけ: `sessions`、タブの `roles` と `rows`（空になったタブも。統括のタブは残す）、`leads` のその役割の行と、
+その役割を統括にしている行、ほかの項目の `dup_of`。ほかの役割の `forked_from` は残す（分けた側が元の会話の ID を名乗るのを
+見分けるのに使う）。書く前に、消したあとの名簿が読める形かを確認する。前の名簿は世代の控え（`roster.json.1` …）に残る。
+
+消さないもの: 会話の記録・`claude-browser` のプロファイル・relay の受信箱・claude-waits の待ち・ワークシート・設定ファイル。残っているものと、
+設定の中で名前が書いてあるキーを注意に出す。**同じ名前で `new`・`fork` すると、新しい役割がそれを引き継ぐ。**
+
+出力には、会話を手で開き直す 1 行（`cd <フォルダ> && [env CLAUDE_CONFIG_DIR=<置き場>] claude --resume <ID>`）を出す。
+`--json` なら、人の行は標準エラーへ回し、標準出力に JSON を 1 行:
+`{"ok", "dry_run", "role", "session_id", "cwd", "config_dir", "reopen", "notes"}`。
+
+`restore`（`--from` なし）と `wake` は、名簿のロックを取ってから名簿を読み直すので、待っている間に消された役割を開かない。
+
 ## 設定
 
 `~/.config/claude-kitty/config.json`（どれも省ける）:
@@ -553,6 +607,8 @@ new: `CLAUDE_ROSTER_NEW_WAIT`（開いたあと ID の claude を待つ秒、既
 `python3 tests/roster_test.py`（kitty も claude も使わない。偽の kitten と偽の claude で、restart の停止から開き直しまでを通す）。
 `python3 tests/reboot_test.py`（reboot。偽の kitty（sleep の pid の socket）・偽の起動役・偽の claude-relay・notify-send・osascript・
 systemd-run で、予約から切り離し・止める・kitty を終わらせる・restore・確認・知らせるまでを通す）。
+`python3 tests/forget_test.py`（forget）。`python3 tests/standby_equal_test.py`（standby の等分。偽の kitty が分割の木を動かす。
+kitty が入っていれば、足す場所と等分を kitty の本物の layout のモジュールでも動かす。窓は開かない）。
 
 kitty を使った確認は、本物の kitty に触れないよう、見えない画面（`cage` の headless backend）に別の `XDG_RUNTIME_DIR`・別のクラスの
 kitty を起動し、ダミーの名簿と偽の claude で行う:

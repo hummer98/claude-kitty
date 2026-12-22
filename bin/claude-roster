@@ -18,6 +18,8 @@
   claude-roster rename OLD NEW [--sweep] [--json] [--dry-run] | rename --abandon
                                                     寝ている役割 OLD を NEW に付け替える（会話と ID はそのまま。名簿・relay・
                                                     claude-waits・ワークシート・claude-browser のプロファイル）
+  claude-roster forget ROLE [--json] [--dry-run]    寝ている役割 ROLE を名簿から消す（名簿の項目だけ。会話の記録・
+                                                    プロファイル・relay・claude-waits・ワークシートは消さない）
   claude-roster reboot [--wait 秒] [--force] [--dry-run] [--allow-bg]
                                                     kitty ごと起動し直す（保存 → 全員を止める → kitty を終わらせる → restore →
                                                     戻ったかを確認して知らせる。続きは切り離した作業プロセスが、呼んだ claude の
@@ -56,7 +58,7 @@ import proc  # noqa: E402
 import reboot as RB  # noqa: E402
 import roster as R  # noqa: E402
 from rundir import live_kitty_sockets, runtime_dir  # noqa: E402
-from view import overlay_ids, pin_rows  # noqa: E402
+from view import is_stack, overlay_ids, pin_rows, rows_even, side_slot, tab_lead  # noqa: E402
 
 ENV = os.environ
 KITTEN = kitten_path(ENV)
@@ -331,8 +333,9 @@ def load_roster(path=None, set_aside=False):
         return None
 
 
-def write_roster(data, generations):
-    """roster.json に書く。中身が前と意味のある違いがあれば、前のものを roster.json.1 … へ回す。"""
+def write_roster(data, generations, rotate=True):
+    """roster.json に書く。中身が前と意味のある違いがあれば、前のものを roster.json.1 … へ回す。
+    rotate=False: 回さない（同じ命令の 2 回目の書き込み。途中の形で世代を 1 つ使わないため）。"""
     d = roster_dir()
     cur = d / "roster.json"
     old = None
@@ -341,7 +344,7 @@ def write_roster(data, generations):
     except (OSError, ValueError):
         pass
     changed = R.signature(old) != R.signature(data)
-    if changed and old is not None:
+    if changed and rotate and old is not None:
         for i in range(generations - 1, 0, -1):
             src = cur if i == 1 else d / f"roster.json.{i - 1}"
             if src.exists():
@@ -446,19 +449,151 @@ def run_view(sock, left, rows, dry):
     return r.returncode
 
 
+# ---- standby の等分 ---------------------------------------------------------------
+# claude-view equalize --window は、作業用のタブへ移して組み直すので、途中で入力先と前面のタブが動く。人が打っている
+# 間に足されることもあるので、ここでは focus-window と、--match の無い action（入力先のペインに効く）を送らない。
+# 足す場所を選んで段の形を保ち、最後に layout_action equalize を 1 回送るだけにする。
+
+EQUALIZE_SINCE = (0, 47, 2)  # layout_action equalize が入った kitty の版（kitty の変更履歴）
+
+
+def standby_tab(data):
+    """kitten @ ls の standby のタブ（印つきの「● standby」も。足すときと同じタブ = R.tab_matches）。無ければ None。"""
+    match = R.tab_matches(data).get(R.STANDBY)
+    return next((t for osw in data or [] for t in osw.get("tabs", []) if match and f"id:{t.get('id')}" == match), None)
+
+
+def standby_skip(tab, view, left):
+    """standby を「統括のいない、段のタブ」として扱えない理由。扱えるなら None。"""
+    lead = tab_lead(tab, left, [view["left"], *(view.get("leads") or ())])
+    if lead is not None:
+        return f"統括の {lead} が standby にいる"
+    if is_stack(tab):
+        return "standby が最大化中（stack）"
+    layout = str(tab.get("layout") or "").partition(":")[0]
+    return None if layout == "splits" else f"standby が {layout or '不明'} のレイアウト"
+
+
+def standby_place(data, view, left):
+    """standby に 1 人足す場所（view.side_slot）。standby がまだ無い・段として読めないなら None（今までどおり前のペインの下）。"""
+    tab = standby_tab(data)
+    if tab is None or standby_skip(tab, view, left):
+        return None
+    try:
+        return side_slot(tab, tab_pane_fraction, view.get("max_rows"))
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def view_lock(wait=5.0):
+    """claude-view の並べ替えのロック（bin/claude-view の take_lock と同じファイル）。wait 秒で取れなければ None。"""
+    fh = open(RT / "claude-view.lock", "w")
+    deadline = time.monotonic() + wait
+    while True:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fh
+        except OSError:
+            if time.monotonic() >= deadline:
+                fh.close()
+                return None
+            time.sleep(0.1)
+
+
+def standby_new_row(sock, place, launched):
+    """段の右端に足したペイン（launched は kitten @ launch の出力）を、下の新しい段へ動かす（place が求めるときだけ）。
+
+    move_to_screen_edge は、そのタブで前にあるペインを動かす。開いたばかりのペインが前にあるときだけ送る（人が standby に
+    いれば、前にあるのは人のペインなので送らない）。動かせなくても、段の右端に足しただけの形で残るので、何も言わない。"""
+    wid = R.launched_window_id(launched)
+    if not place or not place[2] or wid is None:
+        return
+    try:
+        lock = view_lock()
+        if lock is None:
+            return
+        with lock:
+            tab = standby_tab(ls(sock)) or {}
+            if any(w.get("id") == wid and w.get("is_active") for w in tab.get("windows", [])):
+                kitten(sock, "action", "--match", f"id:{wid}", "layout_action", "move_to_screen_edge", "bottom", check=False)
+    except (Exception, SystemExit):  # noqa: BLE001  equalize_standby と同じ（足した役割と終了コードを変えない）
+        pass
+
+
+def kitty_version():
+    """kitten の版（(0, 51, 0) の形）。読めなければ None。"""
+    r = subprocess.run([KITTEN, "--version"], capture_output=True, text=True, timeout=10)
+    m = re.search(r"(\d+)\.(\d+)\.(\d+)", r.stdout or "")
+    return tuple(map(int, m.groups())) if m else None
+
+
+def equalize_standby(sock, view, left, roles):
+    """roles を足し終わった standby のタブを等分にする。入力先・前面のタブ・ほかのタブは動かさない。
+
+    足すことはもう済んでいるので、できないとき・失敗したときも、注意を 1 行出すだけで続ける。roles がだれも standby に
+    いなければ（統括のタブへ出したあとなど）何もしない。"""
+    try:
+        why = _equalize_standby(sock, view, left, set(roles))
+    except (Exception, SystemExit) as e:  # noqa: BLE001  足した役割と終了コードを変えないため、どんな失敗でもここで止める
+        why = f"{type(e).__name__}: {e}"
+    if why:
+        print(f"claude-roster: 注意: {why}。足した役割はそのまま", file=sys.stderr)
+
+
+def _equalize_standby(sock, view, left, roles):
+    no = "standby を等分にしなかった"
+    tab = standby_tab(ls(sock))
+    if tab is None or not roles & roles_in([{"tabs": [tab]}]) or len(tab["windows"]) < 2:
+        return None
+    if guarded_in_front(view["guard"]):
+        return f"保護する窓（view.guard）が前面なので、{no}"
+    ver = kitty_version()
+    if ver is not None and ver < EQUALIZE_SINCE:
+        return f"kitty {'.'.join(map(str, ver))} には layout_action equalize が無いので（{'.'.join(map(str, EQUALIZE_SINCE))} から）、{no}"
+    lock = view_lock()
+    if lock is None:
+        return f"claude-view が並べ替えの途中なので、{no}"
+    with lock:
+        tab = standby_tab(ls(sock))  # ロックを待つ間に、並びも最大化も変わりうるので読み直す
+        if tab is None:
+            return f"standby のタブが読めないので、{no}"
+        why = standby_skip(tab, view, left)
+        if why:
+            return f"{why}ので、{no}" if why.endswith("いる") else f"{why}なので、{no}"
+        wid = next(w["id"] for w in tab["windows"] if (w.get("user_vars") or {}).get("role") in roles)
+        r = kitten(sock, "action", "--match", f"id:{wid}", "layout_action", "equalize", check=False)
+        if r.returncode:
+            return f"{no}（{r.stderr.strip() or 'kitten @ action の失敗'}）"
+        tab = standby_tab(ls(sock))
+    if tab is not None and not rows_even(tab, tab_pane_fraction):
+        # 段の途中のペインだけが上下に割れている形など。木を組み直さないとそろわない
+        return "standby を等分にしたが、段か幅がそろっていない（standby のペインで ctrl+shift+l = claude-view equalize --balance で並べ直せる）"
+    return None
+
+
 def cmd_restore(args, view, conf):
     rost = load_roster(args.source)
     if rost is None:
         die("名簿が無い（先に claude-roster save）")
+    if not args.source:
+        args.reload = load_roster
     return restore(args, view, conf, rost)[0]
 
 
 def restore(args, view, conf, rost):
-    """名簿 rost から開く。(終了コード, 開いた役割, 開かなかった役割と理由) を返す（wake も使う）。"""
+    """名簿 rost から開く。(終了コード, 開いた役割, 開かなかった役割と理由) を返す（wake も使う）。
+
+    args.reload（今の名簿から開く restore と wake）: ロックを取ってから名簿を読み直す関数。待つ間に forget・rename された
+    役割を、前に読んだ名簿で開かないため。"""
     left = rost["left"]
     if not args.dry_run and not args.force and guarded_in_front(view["guard"]):
         die("保護する窓（view.guard）が前面にあるので開かない（--force で実行）", 2)
     lock = roster_lock()  # 途中で自動保存が半端な名簿を書かないように
+    if getattr(args, "reload", None):
+        rost = args.reload()
+        if rost is None:
+            die("名簿が無くなった（claude-roster save からやり直す）")
+        left = rost["left"]
     exclude = getattr(args, "exclude", None)
     if exclude is not None and not args.to:
         # reboot の作業プロセス: kitty を終わらせる前からあった kitty（試験用など）には足さない。新しく起動した
@@ -545,16 +680,30 @@ def restore(args, view, conf, rost):
     # 走らないのに standby へ入れると、名簿のタブにも出ず見えなくなる
     rearrange = bool((left in present or left in launch) and main)
     pins = [p for p in view["pinned"] if p != left] if rearrange else []
+    tidy = exclude is None  # reboot の作業プロセス（exclude）では、戻ったかの確認の前に standby の形へ手を入れない
+    to_standby = 0
     for role in launch:
         # 統括は名簿の統括のタブ（無ければ新しいタブ）へ。ほかは standby に入れて claude-view rows で前に出す
         title = (main["title"] or "main") if role == left and main else R.target_tab(rost, role, pins)
-        a = R.launch_args(role, rost["sessions"][role], wait_cmd, title, tabs.get(title))
+        place = standby_place(data, view, left) if title == R.STANDBY else None
+        a = R.launch_args(role, rost["sessions"][role], wait_cmd, title, tabs.get(title), place=place)
         print("足す: " + role + (f"（タブ {title}）"))
         if args.dry_run:
             print("  kitten @ " + " ".join(a))
+            to_standby += title == R.STANDBY
+            if to_standby == 2 and title == R.STANDBY:
+                print("  （standby の 2 人目からの足す場所は、前の人を足したあとの段を見て決めるので、実行すると変わる）")
             r = None
         else:
             r = kitten(sock, *a)
+            if title == R.STANDBY:
+                if tidy:
+                    standby_new_row(sock, place, r.stdout)
+                if role != launch[-1]:
+                    try:
+                        data = ls(sock) or data  # 次の役を足す場所を、いま足したペインも入れて決める
+                    except (OSError, subprocess.SubprocessError):
+                        pass  # 場所が少しずれるだけなので、残りの役を足すほうを続ける
         if title not in tabs:
             # 開いたタブに、同じタブの役を続けて足す（--dry-run では新しいペインの id が無いので題で見せる）
             tabs[title] = R.launched_tab_match(r.stdout if r else "", title)
@@ -572,6 +721,8 @@ def restore(args, view, conf, rost):
             time.sleep(0.5)
         run_view(sock, left, None, args.dry_run)
     lock.close()
+    if not args.dry_run and tidy:
+        equalize_standby(sock, view, left, launch)
     return 0, launch, skipped
 
 
@@ -967,10 +1118,14 @@ def cmd_wake(args, view, conf):
         die(f"{args.role} は寝ていない（ペインが無いなら claude-roster restore {args.role} で開く）")
     print(f"{args.role}: {R.sleep_label(e)}。{(e.get('session_id') or '-')[:8]} を {e.get('cwd')} で開き直す")
     # 寝かせる前に統括のタブの段組みにいたなら、その位置に戻した名簿で開く（restore で 1 人を開くのと同じ決まり）
-    awake = R.mark_awake(json.loads(json.dumps(rost)), args.role)
+    def awake():
+        latest = load_roster()
+        if latest is None or args.role not in latest["sessions"]:
+            die(f"{args.role} は、待つ間に名簿から消えた（forget か rename）ので開かない")
+        return R.mark_awake(latest, args.role)
     ns = argparse.Namespace(roles=[args.role], source=None, dry_run=args.dry_run, include_absent=False,
-                            include_sleeping=True, force=args.force, to=args.to)
-    rc, launch, skipped = restore(ns, view, conf, awake)
+                            include_sleeping=True, force=args.force, to=args.to, reload=awake)
+    rc, launch, skipped = restore(ns, view, conf, rost)
     if rc or args.dry_run or args.role in {r for r, _ in skipped}:
         return rc or (0 if args.dry_run else 1)
     lock = roster_lock()
@@ -1104,7 +1259,8 @@ def cmd_fork(args, view, conf):
     claude = R.claude_for(cwd, conf.get("claude")) or "claude"
     command = R.fork_command(src_sid, new, model, prompt, config_dir, claude)
     tabs = R.tab_matches(data)  # 印つきの「● standby」にも足す（restore と同じ当て方）
-    a = R.launch_args(new, {"cwd": cwd}, None, R.STANDBY, tabs.get(R.STANDBY), command=command)
+    place = standby_place(data, view, view["left"])
+    a = R.launch_args(new, {"cwd": cwd}, None, R.STANDBY, tabs.get(R.STANDBY), command=command, place=place)
     print(f"{new}: {src} の会話（{src_sid[:8]}）を分けて、{cwd} / モデル {model or '既定'} で開く（{src} はそのまま）")
     for name, p, what in items:
         print(f"  {name}: {p}（{what}）")
@@ -1123,7 +1279,7 @@ def cmd_fork(args, view, conf):
         print(f"  最初の文: {lines[0][:60]}{more}（{len(prompt)} 文字、{len(lines)} 行）")
         # 文そのものは出さない（長い・改行が入る）。打つ命令では <最初の文> に置き換えて見せる
         shown = R.launch_args(new, {"cwd": cwd}, None, R.STANDBY, tabs.get(R.STANDBY),
-                              command=R.fork_command(src_sid, new, model, "<最初の文>", config_dir, claude))
+                              command=R.fork_command(src_sid, new, model, "<最初の文>", config_dir, claude), place=place)
     print("  kitten @ " + shlex.join(shown))
     if args.dry_run:
         return 0
@@ -1140,7 +1296,13 @@ def cmd_fork(args, view, conf):
                 fh.write(json.dumps(settings, ensure_ascii=False, indent=2) + "\n")
         else:
             os.makedirs(p, exist_ok=True)
-    kitten(sock, *a)
+    r = kitten(sock, *a)
+    if rost is not None:
+        # ID を待つ前に一度書く（等分や待ちの途中で止められても、開いた役割が名簿に残るように）
+        R.add_forked(rost, new, R.fork_entry(src, src_sid, new, cwd, model, config_dir, time.time()))
+        write_roster(rost, conf["generations"])
+    standby_new_row(sock, place, r.stdout)
+    equalize_standby(sock, view, view["left"], [new])
     # 新しい ID が見えれば名簿に書く（見えなければ null のまま、次の save がペインから拾う）
     try:
         wait_s = float(ENV.get("CLAUDE_ROSTER_FORK_WAIT", "15"))
@@ -1152,11 +1314,9 @@ def cmd_fork(args, view, conf):
     else:
         print(f"新しいセッション ID は {wait_s:.0f} 秒で見えなかった（次の claude-roster save で入る）")
     if rost is not None:
-        e = R.fork_entry(src, src_sid, new, cwd, model, config_dir, time.time())
         if new_sid:
-            e["session_id"] = new_sid
-        R.add_forked(rost, new, e)
-        write_roster(rost, conf["generations"])
+            rost["sessions"][new]["session_id"] = new_sid
+            write_roster(rost, conf["generations"], rotate=False)
         print(f"開いた: {new}（名簿に足した）")
     else:
         print(f"開いた: {new}（名簿が無いので、claude-roster save で載せる）")
@@ -1256,9 +1416,11 @@ def cmd_new(args, view, conf):
     pfile = RT / "claude-wait" / f"{sid}.prompt"
     tabs = R.tab_matches(data)  # 印つきの「● standby」にも足す（restore と同じ当て方）
 
+    place = standby_place(data, view, view["left"])
+
     def launch_for(pf):
         cmd = R.pane_command(role, pentry, wait_cmd, new=True, prompt_file=pf)
-        return R.launch_args(role, {"cwd": cwd}, None, R.STANDBY, tabs.get(R.STANDBY), command=cmd)
+        return R.launch_args(role, {"cwd": cwd}, None, R.STANDBY, tabs.get(R.STANDBY), command=cmd, place=place)
 
     a = launch_for(str(pfile) if prompt is not None else None)
     shown = launch_for("<最初の文のファイル>" if prompt is not None else None)
@@ -1293,6 +1455,8 @@ def cmd_new(args, view, conf):
     else:
         result["roster"] = "none"
     lock.close()  # 名簿は書き終えた。ID の確認を待つ間、自動の保存を止めない
+    standby_new_row(sock, place, r.stdout)
+    equalize_standby(sock, view, view["left"], [role])
     try:
         wait_s = float(ENV.get("CLAUDE_ROSTER_NEW_WAIT", "15"))
     except ValueError:
@@ -1422,7 +1586,7 @@ def rename_pending():
 
 
 def rename_pending_refusal(role):
-    """new・fork が、付け替えの途中（控えがある）の名前を使おうとしたら理由。"""
+    """new・fork・forget が、付け替えの途中（控えがある）の名前を使おうとしたら理由。"""
     pend = rename_pending()
     if pend and role in (pend.get("old"), pend.get("new")):
         return (f"{role} は付け替えの途中（{pend.get('old')} → {pend.get('new')}）。"
@@ -1675,6 +1839,94 @@ def cmd_rename(args, view, conf):
     if args.json:
         print(json.dumps({"ok": True, "dry_run": dry, "old": old, "new": new, "session_id": sid, "resumed": resume,
                           "sweep": bool(args.sweep), "moved": moved, "notes": notes}, ensure_ascii=False))
+    for fh in (rb, lock):
+        if fh is not None:
+            fh.close()
+    return 0
+
+
+# ---- forget -----------------------------------------------------------------
+
+def forget_notes(role, place, bnote):
+    """名簿のほかに残っているもの（注意の文のリスト）。消したあとに出すだけなので、読めなくても止めない。"""
+    import rename as RN
+    notes = []
+    try:
+        left_over = RN.leftovers(ENV, role)
+    except Exception as e:  # noqa: BLE001  見せるだけの行なので、どの置き場が壊れていても forget は終える
+        left_over = []
+        notes.append(f"{role} の名前で残っているものを調べられなかった（{type(e).__name__}: {e}）")
+    if place and RN.key_or_none(role) and (place[0] / RN.profile_key(role)).exists():
+        left_over.append(f"claude-browser のプロファイル {RN.profile_key(role)}")
+    elif bnote:
+        notes.append(f"claude-browser のプロファイルは見ていない（{bnote}）")
+    if left_over:
+        notes.append(f"{role} の名前で残っているもの（消していない）: {'・'.join(left_over)}。"
+                     f"同じ名前で new・fork すると、新しい {role} が引き継ぐ")
+    try:
+        from config import config_path
+        keys = R.config_mentions(json.loads(config_path(ENV).read_text()), role)
+    except (OSError, ValueError):
+        keys = []
+    if keys:
+        notes.append(f"設定ファイルに {role} が書いてある（書き換えていない）: {', '.join(keys)}")
+    notes.append(f"名簿の世代の控え（roster.json.1 …）には {role} が残る（restore --from で古い世代を開くと戻る）")
+    return notes
+
+
+def cmd_forget(args, view, conf):
+    """寝ている役割 ROLE を名簿から消す。消すのは名簿の項目だけ（会話も、名前で引くほかのデータも残す）。"""
+    out = sys.stderr if args.json else sys.stdout
+    role = args.role
+    place, bnote = browser_place()  # flatpak を呼ぶことがあるので、ロックの前に
+    lock = None if args.dry_run else rename_lock(envf("CLAUDE_ROSTER_RENAME_LOCK_WAIT", 10))
+    if lock is None and not args.dry_run:
+        die("名簿のロックを取れない（自動の保存か、ほかの命令が名簿を書いている。少し待ってもう一度）")
+    rb = reboot_lock()  # 消す間は reboot を始めさせない（rename と同じ。--dry-run は見るだけなので、すぐ放す）
+    if rb is None:
+        die("reboot の最中なので消さない（reboot が終わってから）", 3)
+    if args.dry_run:
+        rb.close()
+        rb = None
+    # kitty はロックの中で読む（読んでからロックを取るまでの間に wake が終わると、ペインを見落とすため）
+    kitty_roles = set()
+    for _sock, data in kitties():
+        note_pane_config_dirs(data)
+        kitty_roles |= roles_in(data)
+    rost = load_roster()
+    if rost is None:
+        die("名簿が無い（先に claude-roster save）", 3)
+    e = rost["sessions"].get(role)
+    if e is None:
+        die(f"{role} は名簿に無い（claude-roster show で見る）", 3)
+    why = rename_pending_refusal(role)
+    if why:
+        die(why, 3)
+    why = running_why(role, e.get("session_id"), kitty_roles)
+    if why:
+        die(f"{role} は動いている（{why}）。寝ている役割だけを消す: "
+            f"claude-roster sleep {role} → claude-roster forget {role}", 3)
+    if not e.get("sleeping"):
+        # ペインだけが無い役割は、落ちた・誤って閉じただけかもしれない。消すつもりであることを sleep で確かめる
+        die(f"{role} には寝ている印が無い（ペインが無いだけ）。先に claude-roster sleep {role} で印を付けてから "
+            f"claude-roster forget {role}（開き直すなら claude-roster restore {role}）", 3)
+    reopen = R.reopen_command(e, R.claude_for(e.get("cwd"), conf.get("claude")))
+    if not args.dry_run:
+        rest = R.forget_roster(json.loads(json.dumps(rost)), role)
+        try:
+            R.check_roster(rest)
+        except ValueError as err:
+            die(f"消したあとの名簿がおかしいので書かない（前の名簿のまま）: {err}")
+        write_roster(rest, conf["generations"])
+    print(f"{role} を名簿から消{'す（--dry-run なので何も変えない）' if args.dry_run else 'した'}", file=out)
+    print(f"  会話を開き直すには: {reopen}" if reopen else "  会話の ID が名簿に無いので、開き直す手は出せない", file=out)
+    notes = forget_notes(role, place, bnote)
+    for n in notes:
+        print(f"注意: {n}", file=out)
+    if args.json:
+        print(json.dumps({"ok": True, "dry_run": bool(args.dry_run), "role": role, "session_id": e.get("session_id"),
+                          "cwd": e.get("cwd"), "config_dir": e.get("config_dir"), "reopen": reopen, "notes": notes},
+                         ensure_ascii=False))
     for fh in (rb, lock):
         if fh is not None:
             fh.close()
@@ -2542,6 +2794,9 @@ def main(argv=None):
     p.add_argument("--sweep", action="store_true", help="付け替えのあとに OLD 宛てに届いた残りを NEW へ移すだけ")
     p.add_argument("--json", action="store_true", help="成功したとき、標準出力に JSON 1 行（人の行は標準エラー）")
     p.add_argument("--dry-run", action="store_true")
+    p = sub.add_parser("forget", parents=[common]); p.add_argument("role")
+    p.add_argument("--json", action="store_true", help="成功したとき、標準出力に JSON 1 行（人の行は標準エラー）")
+    p.add_argument("--dry-run", action="store_true")
     sub.add_parser("status", parents=[common])
     p = sub.add_parser("show"); p.add_argument("--from", dest="source")
     args = ap.parse_args(argv)
@@ -2552,7 +2807,7 @@ def main(argv=None):
         show(rost)
         return 0
     return {"save": cmd_save, "restore": cmd_restore, "restart": cmd_restart, "status": cmd_status,
-            "sleep": cmd_sleep, "wake": cmd_wake, "fork": cmd_fork, "new": cmd_new, "rename": cmd_rename,
+            "sleep": cmd_sleep, "wake": cmd_wake, "fork": cmd_fork, "new": cmd_new, "rename": cmd_rename, "forget": cmd_forget,
             "reboot": cmd_reboot}[args.cmd](args, view, conf)
 
 

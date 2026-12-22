@@ -347,7 +347,7 @@ def mac_placement(st, opts, kitty_win, tab, pane):
     """macOS: CDP の Browser.setWindowBounds で Chrome の窓を置く。失敗しても止めない（普通の窓のまま）。
 
     「常に最前面」は無い。Chrome を前に出す（Page.bringToFront。入力先も Chrome に移る）のは --focus browser の
-    ときだけ。既定の kitty と none は入力先を動かさない（打っている途中の文字が Chrome に入らないように）ので、
+    ときと、login wait が頼むとき（ここではなく bring_to_front が出す）だけ。既定の kitty と none は入力先を動かさない（打っている途中の文字が Chrome に入らないように）ので、
     Chrome が kitty の後ろに隠れることがある。"""
     st.update(kwin_id=None, mode=opts["mode"], ratio=float(opts["ratio"]),
               over=opts["over"], focus=opts["focus"], area=opts["area"])
@@ -374,7 +374,7 @@ def mac_placement(st, opts, kitty_win, tab, pane):
         got = None
     if opts["focus"] == "browser":
         node(st["port"], "front", check=False)
-    else:
+    elif not opts.get("login"):  # login wait は前に出すのも知らせるのも自分で行う（bring_to_front）
         warn("macOS: 入力先を動かさないので、Chrome が kitty の後ろに隠れていることがある（前に出すなら --focus browser）")
     if got and _off(rect, got) > 8:
         warn(f"窓が指定の位置に収まらない（指定 {rect}、実際 {got}）")
@@ -386,6 +386,7 @@ def prepare(args, st, move=False):
     """起動の前に配置先を確定させる（失敗してから Chrome が残らないように）。"""
     opts = resolve_place_opts({k: getattr(args, k, None) for k in PLACE_KEYS}, st, move=move)
     opts["above"] = not getattr(args, "no_above", False)  # focus と同じく一回ごと（state に残さない）
+    opts["login"] = getattr(args, "login", False)
     if opts["over"] == "self":
         opts["over"] = None
     target_rect((0, 0, 1, 1), (0, 0, 1, 1), opts["mode"], float(opts["ratio"]))  # 値の検証だけ
@@ -745,6 +746,20 @@ def mark_waiting(on, env=None, until=None, retry_sleep=0.5):
 
 
 def bring_to_front(key, st, target, coop):
+    """ログイン画面を人の前に出す（login wait が頼むときに 1 回だけ呼ぶ）。返すのは show_login_window の値。
+
+    macOS では、置けたかどうかに関係なく、最後に Chrome を前に出す（入力先も Chrome に移る）。「常に最前面」が無く、
+    置いただけでは kitty の後ろに隠れて、頼んだことに気づけないため。KWin では入力先を動かさない。"""
+    placed = show_login_window(key, st, target, coop)
+    if is_mac():
+        warn("macOS: ログイン画面を見せるため、Chrome を前に出す（入力先も Chrome に移る。ログインのあとも kitty には戻さない）")
+        r = node(st["port"], "front", str(target["id"]), check=False)
+        if r.returncode:
+            warn(f"macOS: Chrome を前に出せなかった（{(r.stderr or r.stdout).strip()}）。kitty の後ろに隠れていることがある")
+    return placed
+
+
+def show_login_window(key, st, target, coop):
     """ログイン画面のタブを、その窓の前面のタブにし、窓を人に見せる場所（--mode show --area others --focus none）に置く。
     入力先は動かさない（KWin: タブを前に出したあと、入力先がこの Chrome に移っていれば元の窓に戻す）。
     置けたら、置いたあとの置き方（PLACE_STATE の値）を返す。置かなかった・置けなかったら None。"""
@@ -755,8 +770,6 @@ def bring_to_front(key, st, target, coop):
                 before = kwin_active_window()
             except SystemExit:
                 before = None
-        else:
-            warn("macOS: タブを前に出すと、入力先が Chrome に移ることがある")
         node(st["port"], "activate", str(target["id"]), check=False)
         if before:
             time.sleep(ACTIVATE_SETTLE)  # Chrome が窓を前に出す要求を処理し終えるのを待ってから、すぐ戻す
@@ -766,7 +779,8 @@ def bring_to_front(key, st, target, coop):
                 pass
     if own_window_id() is None:
         return None
-    args = argparse.Namespace(mode="show", area="others", focus="none", ratio=None, over=None, no_above=bool(coop))
+    args = argparse.Namespace(mode="show", area="others", focus="none", ratio=None, over=None, no_above=bool(coop),
+                              login=True)
     try:
         placement(st, *prepare(args, st, move=True))
         save_state(key, st)
@@ -797,7 +811,8 @@ def restore_place(key, st, prev, placed, coop):
     """頼む前の置き方（prev）に戻す（ログインのあと、ほかのペインの上に Chrome を残さないため）。戻さないとき:
     置いていない（placed が None）・前に置いたことが無い（prev の mode が無い）・待っている間に置き方が変えられた
     （state が placed と違う）・柵で出せない（テストプレイ中・保護する窓）。常に最前面の扱いは頼んだときのまま
-    （共同作業なら付けない）。入力先は動かさない。"""
+    （共同作業なら付けない）。入力先は動かさない（macOS で前に出した Chrome から kitty へも戻さない。人がログインの
+    続きを見ている途中かもしれないため）。"""
     if placed is None or not prev.get("mode") or own_window_id() is None:
         return
     fresh_state(key, st)
@@ -809,7 +824,7 @@ def restore_place(key, st, prev, placed, coop):
         warn(f"{why}ので、窓を頼む前の置き方に戻さない（そのまま）")
         return
     args = argparse.Namespace(mode=prev["mode"], area=prev.get("area"), focus="none", ratio=prev.get("ratio"),
-                              over=prev.get("over") or "self", no_above=bool(coop))
+                              over=prev.get("over") or "self", no_above=bool(coop), login=True)
     try:
         placement(st, *prepare(args, st, move=True))
         save_state(key, st)

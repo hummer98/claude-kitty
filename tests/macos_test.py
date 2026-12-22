@@ -404,6 +404,13 @@ class BrowserMac(unittest.TestCase):
         self.assertEqual((st["mode"], st["area"], st["kwin_id"]), ("self", "pane", None))
         self.assertIn("後ろに隠れて", err)
 
+    def test_login_wait_does_not_say_hidden(self):
+        # login wait は、置いたあとに自分で Chrome を前に出す（bring_to_front）ので「隠れている」とは言わない
+        self.answers = {"window": (0, "7\n"), "place": (0, json.dumps([360, 53, 1080, 424]))}
+        _rect, _st, err = self.place(focus="none", login=True)
+        self.assertNotIn("隠れて", err)
+        self.assertNotIn((9222, "front"), self.calls)
+
     def test_only_focus_browser_brings_to_front(self):
         self.answers = {"window": (0, "7\n"), "place": (0, json.dumps([360, 53, 1080, 424]))}
         self.place(focus="none")

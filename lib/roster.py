@@ -733,7 +733,12 @@ def _focus_line(role):
 
     kitty の var: の照合は正規表現の部分一致（re.search。kitty 0.51 で確認）なので、`var:role=dev` は dev-2 にも当たる。
     役割の名前全体に当てるため ^…$ で囲み、名前の中の記号は re.escape する（行の残りはそのまま kitty に渡る）。"""
-    return f"focus_matching_window var:role=^{re.escape(role)}$"
+    pattern = f"^{re.escape(role)}$"
+    if re.search(r"[()\\]", role):
+        # 括弧とバックスラッシュは kitty の検索式の文字でもあり、そのままでは式として読めない・別の意味になる。引用符で囲めば、
+        # 中はバックスラッシュを重ねるだけでそのまま正規表現に渡る（kitty 0.51 の search_query_parser で確認）
+        return 'focus_matching_window var:"role=' + pattern.replace("\\", "\\\\") + '"'
+    return f"focus_matching_window var:role={pattern}"
 
 
 def main_tab_lines(left, rows, sessions, wait_cmd, pinned=()):
@@ -869,19 +874,21 @@ def session_file(roster, launch, wait_cmd, header="", pinned=(), max_rows=None):
     return "\n".join(lines) + "\n"
 
 
-def launch_args(role, entry, wait_cmd, tab_title, tab_match, command=None):
+def launch_args(role, entry, wait_cmd, tab_title, tab_match, command=None, place=None):
     """動いている kitty に 1 人足す kitten @ launch の引数（フォーカスは動かさない）。
 
     tab_match: 足す先のタブがあればその --match（tab_matches・launched_tab_match）。無ければ None で、
     tab_title の新しいタブを作る。
-    command: ペインで動かすコマンド（argv）。省けば pane_command（claude-wait で resume）。"""
+    command: ペインで動かすコマンド（argv）。省けば pane_command（claude-wait で resume）。
+    place: 足す場所 (隣にするペインの window id, "vsplit"／"hsplit")（view.side_slot）。無ければ、そのタブの前にあるペインの下。"""
     args = ["launch", "--keep-focus", "--title", role, "--var", f"role={role}"]
     if entry.get("slot"):
         args += ["--var", f"slot={entry['slot']}"]
     if entry.get("cwd"):
         args += ["--cwd", entry["cwd"]]
     if tab_match:
-        args += ["--type=window", "--match", tab_match, "--location=hsplit"]
+        args += ["--type=window", "--match", tab_match]
+        args += ["--next-to", f"id:{place[0]}", f"--location={place[1]}"] if place else ["--location=hsplit"]
     else:
         args += ["--type=tab", "--tab-title", tab_title]
     return args + (list(command) if command is not None else pane_command(role, entry, wait_cmd))
@@ -1462,6 +1469,38 @@ def config_mentions(data, role, path=""):
     elif data == role and path:
         out.append(path)
     return out
+
+
+# ---- forget -----------------------------------------------------------------
+
+def forget_roster(roster, role):
+    """名簿から role を消した名簿を返す（書き換える）。sessions の項目・tabs の roles と rows・leads の role の行と、
+    role を統括にしている行・ほかの項目の dup_of。空になったタブは消す（段組みのあるタブ = 統括のタブは残す）。
+    ほかの項目の forked_from は残す（分けた側が、起動の直後に元の会話の ID を名乗るのを見分けるのに使うため）。"""
+    roster["sessions"].pop(role, None)
+    for e in roster["sessions"].values():
+        if e.get("dup_of") == role:
+            e.pop("dup_of")
+    for t in roster.get("tabs", []):
+        t["roles"] = [r for r in t.get("roles", []) if r != role]
+        if isinstance(t.get("rows"), list):
+            t["rows"] = _remove_role(t["rows"], role)
+    roster["tabs"] = [t for t in roster.get("tabs", []) if t.get("roles") or "rows" in t]
+    if isinstance(roster.get("leads"), dict):
+        roster["leads"] = {r: v for r, v in roster["leads"].items() if role not in (r, v)}
+    return roster
+
+
+def reopen_command(entry, claude=None):
+    """名簿の項目の会話を、手で開き直す 1 行（会話の ID が無ければ None）。claude: 設定の roster.claude の包み。"""
+    sid = (entry or {}).get("session_id")
+    if not sid:
+        return None
+    cmd = [claude or "claude", "--resume", sid]
+    if entry.get("config_dir"):
+        cmd = ["env", f"CLAUDE_CONFIG_DIR={entry['config_dir']}"] + cmd
+    line = shlex.join(cmd)
+    return f"cd {shlex.quote(entry['cwd'])} && {line}" if entry.get("cwd") else line
 
 
 # ---- sleep / wake ----------------------------------------------------------
