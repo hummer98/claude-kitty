@@ -14,6 +14,7 @@ claude-roster sleep dev-a          # 1 人を寝かせる（claude を止めて�
 claude-roster wake dev-a           # 寝かせた役割を開き直し、同じ会話を resume する
 claude-roster fork dev-a dev-b     # dev-a の会話を分けて、新しい役割 dev-b のペインで開く（dev-a はそのまま）
 claude-roster new dev-c --cwd ~/work/dev-c --model sonnet   # 新しい会話の役割 dev-c を standby に開く（すぐ restart・sleep・wake が効く）
+claude-roster new dev-d --cwd ~/work/blog --config-dir ~/work/blog/.config   # 設定の置き場（CLAUDE_CONFIG_DIR）を指定して開く
 claude-roster reboot [--dry-run]   # kitty ごと起動し直して元に戻す（kitty の中の claude が自分で呼べる。全員が idle か、人の返事を待っているときだけ）
 claude-roster show [--from FILE]   # 名簿の中身
 ```
@@ -401,7 +402,7 @@ NEW は claude-wait から開いていないので、そのままでは `restart
 
 ## new
 
-`claude-roster new ROLE --cwd DIR [--model M] [--prompt TEXT | --prompt-file FILE] [--json] [--dry-run] [--force]`
+`claude-roster new ROLE --cwd DIR [--config-dir CDIR] [--model M] [--prompt TEXT | --prompt-file FILE] [--json] [--dry-run] [--force]`
 
 新しい会話（新しいセッション ID）の役割 ROLE を、DIR で standby のタブに開く。fork と違って元の会話は持たない。
 ペインは restore・wake と同じく claude-wait から開くので、**開いた直後から `restart`・`sleep`・`wake` が効く**。
@@ -410,6 +411,7 @@ NEW は claude-wait から開いていないので、そのままでは `restart
    寝ている役割なら「`claude-roster wake ROLE`。新しい会話にするなら、起こしてから /clear」と案内する）・統括（`view.left`）と同じ名前
    （統括を standby に開くと並べ方の前提が崩れる）・設定の `roster.ignore` にある（保存が名簿に載せないので）。
    DIR が無い・フォルダでない・名前に制御文字がある（**フォルダは作らない**。CLAUDE.md や `.claude/settings.json` も先に用意しておく）。
+   `--config-dir` の CDIR が無い・フォルダでない・名前に制御文字がある（置き場も作らない）。
    作った ID がどこかで開かれている（uuid4 なので実際には起きない）。
 2. exit 1: `--cwd` が無い（呼ぶ側のいまのフォルダを既定にすると、呼んだ役割と同じフォルダで開く取り違えになるため、何を足せばよいかを
    文で返す）・最初の文の誤り（fork と同じ規則）・kitty が無い・`kitten @ launch` の失敗。
@@ -420,15 +422,21 @@ NEW は claude-wait から開いていないので、そのままでは `restart
    `bash -lic 'claude-wait ROLE ID [--model M] --new [--prompt-file F]'` を開く（`--var role=ROLE --cwd DIR`）。設定の `roster.claude` が
    DIR に当たれば、restore と同じく `CLAUDE_WAIT_CLAUDE` で渡す。モデルは `--model`、無ければ設定の `roster.models[ROLE]`、
    どちらも無ければ付けない（claude がフォルダの settings か既定で決める）。
+   `--config-dir CDIR` を付けると、`env CLAUDE_CONFIG_DIR=CDIR claude-wait …` で開き（restore・wake と同じ形）、名簿の項目に
+   `config_dir` を書く。restart・sleep → wake・restore も同じ置き場で開き、claude-wait は会話記録の有無と同じ ID が動いているかを
+   その置き場で見る。CDIR の `~` と相対パスは絶対パスに直す（相対パスは呼んだシェルのいまのフォルダから。`--cwd` からではない）。空の CDIR は断る（exit 3）。既定の置き場（`~/.claude`）を指定したときは付けない（save と同じ形）。
+   付けなければ今までどおり（kitty の環境の置き場）。`roster.claude` の包みと一緒なら両方を渡し、包みが中で置き場を決め直すときは
+   包みの決めたほうが効く（new は包みの中を見ない。claude-wait の会話記録の確認は CDIR を見たまま）。
 5. 開いたらすぐ名簿に足す（standby のタブ。ID を先に決めているので `session_id` も書く。`absent_since` は付けない）。名簿のファイルが
    無ければ書かず、「claude-roster save で載せる」と出す。名簿のロックは開く前から書き終わりまで持つ。
-6. 最大 15 秒（`CLAUDE_ROSTER_NEW_WAIT`）、そのペインで ID の claude が動き出すのを待つ（`~/.claude/sessions` の記録）。
-   見えなくても exit 0（DIR が別の `CLAUDE_CONFIG_DIR` を使うと見えないことがある。次の save がペインから拾う）。
-7. 出力: 計画の行（完全な ID・フォルダ・モデル・最初の文の頭・打つ命令）、`開いた: ROLE（window N。名簿に足した）`、
+6. 最大 15 秒（`CLAUDE_ROSTER_NEW_WAIT`）、そのペインで ID の claude が動き出すのを待つ（`~/.claude/sessions` と、`--config-dir` を
+   付けたときはその置き場の `sessions` の記録）。見えなくても exit 0（DIR が別の `CLAUDE_CONFIG_DIR` を使うと見えないことがある。
+   次の save がペインから拾う）。
+7. 出力: 計画の行（完全な ID・フォルダ・モデル・設定の置き場（`--config-dir` のとき）・最初の文の頭・打つ命令）、`開いた: ROLE（window N。名簿に足した）`、
    `セッション ID: <ID>（claude の起動を確認した | N 秒で見えなかった。ペインを見る）`。
    `--json` なら、人の行は標準エラーへ回し、成功したときだけ標準出力に JSON を 1 行:
    `{"ok", "dry_run", "role", "session_id", "window_id", "cwd", "model", "tab", "confirmed", "roster", "same_cwd", "prompt", "prompt_delivered"}`
-   （`window_id` は `kitten @ launch` の出力が数字でなければ `null`。`roster` は `added`／`none`。`prompt_delivered` は文なしなら `null`）。
+   （`--config-dir` を付けたときだけ `config_dir` も。既定の置き場を指定したときは `null`。`window_id` は `kitten @ launch` の出力が数字でなければ `null`。`roster` は `added`／`none`。`prompt_delivered` は文なしなら `null`）。
    断り・失敗は、ほかの命令と同じく終了コードと標準エラーの文だけ。
 
 最初の 1 通: `--prompt TEXT` か `--prompt-file FILE`（fork と同じ規則）。new は文を `$XDG_RUNTIME_DIR/claude-wait/<ID>.prompt`（本人だけ）に

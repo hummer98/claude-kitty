@@ -1346,13 +1346,26 @@ def same_cwd_note(role, cwd, roles):
             "（同じフォルダの設定・メモリ・会話記録の置き場を使う）")
 
 
-def new_entry(role, sid, cwd, model, model_source, window_id):
+def new_config_dir_refusal(cdir, isdir=os.path.isdir):
+    """new の --config-dir（設定の置き場）が使えないなら理由（置き場は作らない）。"""
+    if has_control(cdir):
+        return f"設定の置き場の名前に制御文字がある: {cdir!r}"
+    if not isdir(cdir):
+        return f"設定の置き場が無い（かフォルダでない）: {cdir}（new は置き場を作らないので、先に用意する）"
+    return None
+
+
+def new_entry(role, sid, cwd, model, model_source, window_id, config_dir=None):
     """名簿に足す新しい会話の役割の項目。ID は new が先に決めるので最初から書く。
 
-    absent_since は付けない（ペインはあるので。付けると、次の save の前に kitty が落ちたとき restore が飛ばす）。"""
-    return {"session_id": sid, "cwd": cwd, "name": role, "kind": None, "status": None, "state": "waiting",
-            "pid": None, "model": model, "model_source": model_source if model else None,
-            "window_id": window_id, "tab": STANDBY}
+    absent_since は付けない（ペインはあるので。付けると、次の save の前に kitty が落ちたとき restore が飛ばす）。
+    config_dir（--config-dir）は付けたときだけ書く（restore・wake・restart が同じ置き場で開くため。save と同じ形）。"""
+    e = {"session_id": sid, "cwd": cwd, "name": role, "kind": None, "status": None, "state": "waiting",
+         "pid": None, "model": model, "model_source": model_source if model else None,
+         "window_id": window_id, "tab": STANDBY}
+    if config_dir:
+        e["config_dir"] = config_dir
+    return e
 
 
 def launched_window_id(stdout):
@@ -1361,10 +1374,13 @@ def launched_window_id(stdout):
     return int(t) if t.isdigit() else None
 
 
-def new_plan_lines(role, sid, cwd, model, note, prompt, shown, dry_run):
-    """new の計画の人の行。shown: 見せる kitten @ の引数（最初の文のファイルは置き換え済み）。"""
+def new_plan_lines(role, sid, cwd, model, note, prompt, shown, dry_run, config_dir=None):
+    """new の計画の人の行。shown: 見せる kitten @ の引数（最初の文のファイルは置き換え済み）。
+    config_dir: --config-dir の置き場（付けたときだけ 1 行出す）。"""
     head = f"{role}: 新しい会話 {sid} を {cwd} / モデル {model or '既定'} で standby に開く"
     lines = [head + ("（--dry-run なので ID は仮。実行のときに作り直す）" if dry_run else "")]
+    if config_dir:
+        lines.append(f"  設定の置き場: {config_dir}（CLAUDE_CONFIG_DIR）")
     if note:
         lines.append("  " + note)
     if prompt is not None:

@@ -12,7 +12,7 @@
   claude-roster fork SRC NEW [--cwd DIR] [--model M] [--prompt TEXT | --prompt-file FILE] [--dry-run] [--force]
                                                     SRC の会話を分けて（--fork-session）、NEW のペインで開く（SRC は idle か、restart と同じ待受中の
                                                     ときだけ。SRC には触らない）
-  claude-roster new ROLE --cwd DIR [--model M] [--prompt TEXT | --prompt-file FILE] [--json] [--dry-run] [--force]
+  claude-roster new ROLE --cwd DIR [--config-dir CDIR] [--model M] [--prompt TEXT | --prompt-file FILE] [--json] [--dry-run] [--force]
                                                     新しい会話の ROLE を DIR で standby に開く（claude-wait から開くので、
                                                     すぐに restart・sleep・wake が効く。名簿に載せ、ID とペインの id を出す）
   claude-roster reboot [--wait 秒] [--force] [--dry-run] [--allow-bg]
@@ -1215,6 +1215,21 @@ def cmd_new(args, view, conf):
     why = R.new_folder_refusal(cwd)
     if why:
         die(why, 3)
+    cdir = None
+    if args.config_dir is not None:
+        if not args.config_dir:
+            # 空の変数を展開した呼び出し（--config-dir "$X"）を、いまのフォルダの置き場と取り違えない
+            die("--config-dir が空（設定の置き場のフォルダを指定する）", 3)
+        cdir = os.path.abspath(os.path.expanduser(args.config_dir))
+        why = R.new_config_dir_refusal(cdir)
+        if why:
+            die(why, 3)
+        try:
+            # 既定の置き場（~/.claude）なら付けない（save も既定の置き場は名簿に書かないので、形をそろえる）
+            if Path(cdir).resolve() == (Path.home() / ".claude").resolve():
+                cdir = None
+        except OSError:
+            pass
     sid = str(uuid.uuid4())
     busy = busy_sessions(sessions)
     if sid in busy:  # uuid4 なので実際には起きないが、同じ ID を 2 か所で開かないことはここでも見る
@@ -1225,6 +1240,11 @@ def cmd_new(args, view, conf):
     if not model and conf["models"].get(role):
         model, source = conf["models"][role], "config"
     pentry = {"session_id": sid, "model": model}
+    if cdir:
+        # ペインの claude-wait と claude を、この置き場で起こす（restore・wake と同じく環境で渡す）。
+        # 起動の確認（wait_new_session）もこの置き場の sessions を見る
+        pentry["config_dir"] = cdir
+        note_config_dirs([cdir])
     claude = R.claude_for(cwd, conf.get("claude"))
     if claude:
         pentry["claude"] = claude
@@ -1238,11 +1258,15 @@ def cmd_new(args, view, conf):
 
     a = launch_for(str(pfile) if prompt is not None else None)
     shown = launch_for("<最初の文のファイル>" if prompt is not None else None)
-    for line in R.new_plan_lines(role, sid, cwd, model, note, prompt, shown, args.dry_run):
+    for line in R.new_plan_lines(role, sid, cwd, model, note, prompt, shown, args.dry_run, cdir):
         print(line, file=out)
+    if args.config_dir is not None and not cdir:
+        print("  設定の置き場: 既定（~/.claude）なので付けない", file=out)
     result = {"ok": True, "dry_run": bool(args.dry_run), "role": role, "session_id": sid, "window_id": None,
               "cwd": cwd, "model": model, "tab": R.STANDBY, "confirmed": False, "roster": None, "same_cwd": same,
               "prompt": prompt is not None, "prompt_delivered": None}
+    if args.config_dir is not None:
+        result["config_dir"] = cdir  # 既定の置き場を指定したときは null（付けずに開く）
     if args.dry_run:
         if args.json:
             print(json.dumps(result, ensure_ascii=False))
@@ -1259,7 +1283,7 @@ def cmd_new(args, view, conf):
     wid = R.launched_window_id(r.stdout)
     result["window_id"] = wid
     if rost is not None:
-        R.add_forked(rost, role, R.new_entry(role, sid, cwd, model, source, wid))
+        R.add_forked(rost, role, R.new_entry(role, sid, cwd, model, source, wid, cdir))
         write_roster(rost, conf["generations"])
         result["roster"] = "added"
     else:
@@ -2137,6 +2161,7 @@ def main(argv=None):
     p.add_argument("--dry-run", action="store_true")
     p = sub.add_parser("new", parents=[common])
     p.add_argument("role"); p.add_argument("--cwd", help="開くフォルダ（省けない。作らないので先に用意する）")
+    p.add_argument("--config-dir", help="Claude Code の設定の置き場（CLAUDE_CONFIG_DIR。作らないので先に用意する）")
     p.add_argument("--model")
     p.add_argument("--prompt", help="最初に送る短い文"); p.add_argument("--prompt-file", help="最初に送る文のファイル")
     p.add_argument("--json", action="store_true", help="成功したとき、標準出力に JSON 1 行（人の行は標準エラー）")

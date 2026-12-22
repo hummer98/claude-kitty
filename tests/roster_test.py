@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import threading
 import unittest
 import uuid
 from pathlib import Path
@@ -1668,6 +1669,23 @@ class New(unittest.TestCase):
         self.assertEqual(R.same_cwd_note("dev-c", "/w", ["dev-a", "dev-b"]),
                          "注意: dev-c のフォルダ /w は dev-a・dev-b と同じ（同じフォルダの設定・メモリ・会話記録の置き場を使う）")
 
+    def test_config_dir_refusal_entry_and_plan(self):
+        with tempfile.TemporaryDirectory() as t:
+            f = Path(t) / "file"
+            f.write_text("")
+            self.assertIsNone(R.new_config_dir_refusal(t))
+            self.assertIn("設定の置き場が無い", R.new_config_dir_refusal(str(Path(t) / "nope")))
+            self.assertIn("設定の置き場が無い", R.new_config_dir_refusal(str(f)))
+            self.assertIn("制御文字", R.new_config_dir_refusal(t + "/a\nb"))
+        e = R.new_entry("dev-c", SID_A, "/w/dev-c", None, None, 42, "/p/x/.config")
+        self.assertEqual(e["config_dir"], "/p/x/.config")
+        self.assertNotIn("config_dir", R.new_entry("dev-c", SID_A, "/w/dev-c", None, None, 42))
+        R.check_roster({"version": R.VERSION, "sessions": {"dev-c": e}, "tabs": [{"title": "standby", "roles": ["dev-c"]}]})
+        lines = R.new_plan_lines("dev-c", SID_A, "/w", None, None, None, ["launch"], False, "/p/x/.config")
+        self.assertIn("  設定の置き場: /p/x/.config（CLAUDE_CONFIG_DIR）", lines)
+        self.assertFalse([x for x in R.new_plan_lines("dev-c", SID_A, "/w", None, None, None, ["launch"], False)
+                          if "設定の置き場" in x])
+
     def test_entry_and_window_id(self):
         e = R.new_entry("dev-c", SID_A, "/w/dev-c", "haiku", "argv", 42)
         self.assertEqual(e, {"session_id": SID_A, "cwd": "/w/dev-c", "name": "dev-c", "kind": None, "status": None,
@@ -1765,6 +1783,8 @@ class WaitParts(unittest.TestCase):
 
 FAKE_CLAUDE = r"""#!/bin/bash
 # 偽の claude: --resume SID [--model M] [-n N]。sessions に JSON を書いて眠る。SIGTERM で JSON を消して終わる
+# sessions の置き場は本物と同じ決め方（CLAUDE_SESSIONS_DIR が無ければ CLAUDE_CONFIG_DIR か ~/.claude の下）
+CLAUDE_SESSIONS_DIR=${CLAUDE_SESSIONS_DIR:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}/sessions}
 sid=$2; model=""
 [ "$3" = --model ] && model=$4
 echo "start $sid model=$model cwd=$PWD" >> "$FAKE_CLAUDE_LOG"
@@ -3810,6 +3830,158 @@ json.dump(roster.exit_payload(pid, {SID_A!r}, time.time()), open({str(self.d / '
         self.wait_until(lambda: len(self.argv_log()) >= 3, what="起こした claude の起動")
         self.assertEqual(self.argv_log()[2], ["--session-id", sid, "-n", "dev-c", "--model", "haiku"])
         self.assertIn("開き直した", self.roster("restart", "dev-c").stdout)
+        self.kill_spawned()
+
+    # -- claude-roster new --config-dir（プロジェクトごとの設定の置き場） --
+
+    def cfg_env(self):
+        """sessions・projects を CLAUDE_CONFIG_DIR から決める環境（本物の使い方。既定の置き場は試験用の HOME の下）。"""
+        for k in ("CLAUDE_SESSIONS_DIR", "CLAUDE_PROJECTS_DIR", "CLAUDE_CONFIG_DIR"):
+            self.env.pop(k, None)
+        self.env["HOME"] = str(self.d / "home")
+        (self.d / "home/.claude/sessions").mkdir(parents=True)
+        (self.d / "home/.claude/projects").mkdir(parents=True)
+        cfg = self.d / "proj/.config"
+        (cfg / "sessions").mkdir(parents=True)
+        (cfg / "projects").mkdir(parents=True)
+        return cfg
+
+    def test_new_config_dir_dry_run_json_and_wrapper(self):
+        self.new_setup()
+        cfg = self.d / "proj/.config"
+        cfg.mkdir(parents=True)
+        # 設定の roster.claude（包み）と一緒でも、両方を環境で渡す
+        c = json.loads((self.d / "config.json").read_text())
+        c["roster"] = {"claude": {str(self.d / "dev-c"): "/h/bin/claude-wrap"}}
+        (self.d / "config.json").write_text(json.dumps(c))
+        r = self.roster("new", "dev-c", "--cwd", str(self.d / "dev-c"), "--config-dir", str(cfg), "--dry-run", "--json")
+        got = json.loads(r.stdout)
+        self.assertEqual(got["config_dir"], str(cfg))
+        self.assertIn(f"設定の置き場: {cfg}（CLAUDE_CONFIG_DIR）", r.stderr)
+        line = next(x for x in r.stderr.splitlines() if "kitten @ launch" in x)
+        inner = shlex.split(shlex.split(line.split("kitten @ ", 1)[1])[-1])
+        self.assertEqual(inner[:3], ["env", f"CLAUDE_CONFIG_DIR={cfg}", "CLAUDE_WAIT_CLAUDE=/h/bin/claude-wrap"])
+        self.assertFalse(self.launches())
+        # 実行: 起動の命令と名簿の項目に置き場が入る
+        r = self.roster("new", "dev-c", "--cwd", str(self.d / "dev-c"), "--config-dir", str(cfg), "--json")
+        got = json.loads(r.stdout)
+        inner = shlex.split(self.launches()[0][-1])
+        self.assertEqual(inner[:3], ["env", f"CLAUDE_CONFIG_DIR={cfg}", "CLAUDE_WAIT_CLAUDE=/h/bin/claude-wrap"])
+        self.assertEqual(inner[3:6], ["claude-wait", "dev-c", got["session_id"]])
+        e = self.saved()["sessions"]["dev-c"]
+        self.assertEqual(e["config_dir"], str(cfg))
+        self.assertEqual(got["config_dir"], str(cfg))
+
+    def test_new_config_dir_paths_and_refusals(self):
+        self.new_setup()
+        self.env["HOME"] = str(self.d / "home")
+        (self.d / "home/cfg").mkdir(parents=True)
+        (self.d / "home/.claude").mkdir()
+        dc = str(self.d / "dev-c")
+        # ~ と相対パスは絶対パスに直して記録する
+        got = json.loads(self.roster("new", "dev-c", "--cwd", dc, "--config-dir", "~/cfg", "--dry-run", "--json").stdout)
+        self.assertEqual(got["config_dir"], str(self.d / "home/cfg"))
+        r = subprocess.run([sys.executable, str(ROOT / "bin/claude-roster"), "new", "dev-c", "--cwd", dc,
+                            "--config-dir", "cfg", "--dry-run", "--json"], env=self.env, cwd=self.d / "home",
+                           capture_output=True, text=True, timeout=90)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout)["config_dir"], str(self.d / "home/cfg"))
+        # 既定の置き場（~/.claude）を指定したら付けない（save と同じ形）
+        r = self.roster("new", "dev-c", "--cwd", dc, "--config-dir", "~/.claude", "--dry-run", "--json")
+        self.assertIsNone(json.loads(r.stdout)["config_dir"])
+        self.assertIn("設定の置き場: 既定（~/.claude）なので付けない", r.stderr)
+        # 付けないときは JSON にも出さない（今までどおり）
+        self.assertNotIn("config_dir", json.loads(self.roster("new", "dev-c", "--cwd", dc, "--dry-run", "--json").stdout))
+        # 無い・フォルダでない・制御文字: --cwd が無いフォルダのときと同じ exit 3。何も書かない
+        before = (self.d / "data/roster.json").read_text()
+        (self.d / "file").write_text("")
+        for bad, part in ((str(self.d / "nope"), "設定の置き場が無い"), (str(self.d / "file"), "設定の置き場が無い"),
+                          (str(self.d / "home/cfg") + "\nx", "制御文字"), ("", "--config-dir が空")):
+            for js in ([], ["--json"]):
+                with self.subTest(bad=bad, json=js):
+                    r = self.roster("new", "dev-c", "--cwd", dc, "--config-dir", bad, *js, ok=(3,))
+                    self.assertIn(part, r.stderr)
+                    self.assertEqual(r.stdout, "")
+        self.assertFalse(self.launches())
+        self.assertEqual((self.d / "data/roster.json").read_text(), before)
+
+    def test_wait_sees_same_id_in_config_dir(self):
+        # 置き場を環境で渡した claude-wait は、その置き場の sessions で同じ ID の claude を待つ
+        cfg = self.cfg_env()
+        self.env["CLAUDE_WAIT_TRACE"] = "1"
+        other = subprocess.Popen([str(self.d / "bin/claude"), "--resume", SID_A], stdin=subprocess.DEVNULL,
+                                 env=dict(self.env, CLAUDE_CONFIG_DIR=str(cfg)))
+        self.procs.append(other)
+        self.wait_until(lambda: list((cfg / "sessions").glob("*.json")), what="置き場の中の claude")
+        self.env["CLAUDE_CONFIG_DIR"] = str(cfg)
+        p = self.start_wait("dev-c", SID_A, "--new")
+        # 置き場を見ない退行で試験が止まらないよう、15 秒で claude-wait を止める（読みは EOF で抜ける）
+        timer = threading.Timer(15, p.kill)
+        timer.start()
+        self.addCleanup(timer.cancel)
+        seen = []
+        while True:
+            line = p.stdout.readline()
+            if not line or b"trace: live" in line:
+                break
+            seen.append(line)
+            self.assertNotIn(b"trace: none", line, b"".join(seen))  # 同じ ID の claude を見落とした
+        self.assertTrue(line, b"".join(seen))
+        timer.cancel()
+        p.send_signal(signal.SIGINT)
+        p.wait(timeout=10)
+        other.terminate()
+        other.wait(timeout=10)
+
+    def test_new_config_dir_end_to_end(self):
+        """--config-dir で開いたペイン（本当に claude-wait と偽の claude）が、その置き場で起き、save・restart・sleep・wake の
+        あとも同じ置き場で開く。会話記録の有無もその置き場で見る。"""
+        cfg = self.cfg_env()
+        self.env.update(FAKE_LAUNCH_SPAWN=str(self.d / "spawned"), FAKE_LS_LIVE="1", FAKE_LS_CHILDREN="1",
+                        FAKE_LS_AUTOCLOSE="1", FAKE_ARGV_LOG=str(self.d / "argv.log"),
+                        CLAUDE_ROSTER_WAIT_CMD=str(ROOT / "bin/claude-wait"), CLAUDE_ROSTER_NEW_WAIT="10",
+                        FAKE_LAUNCH_WID="90")
+        self.addCleanup(self.kill_spawned)
+        (self.d / "dev-c").mkdir()
+        self.write_ls([dict(win(1, "lead", []), keep=True)], [dict(win(3, "s", []), keep=True)])
+        self.roster("save")
+        r = self.roster("new", "dev-c", "--cwd", str(self.d / "dev-c"), "--config-dir", str(cfg), "--prompt", "最初の文",
+                        "--json")
+        got = json.loads(r.stdout)
+        sid = got["session_id"]
+        # 起動の確認は置き場の sessions で見る（既定の置き場には書かれない）
+        self.assertEqual((got["confirmed"], got["prompt_delivered"], got["config_dir"]), (True, True, str(cfg)), r.stderr)
+        self.assertTrue(list((cfg / "sessions").glob("*.json")))
+        self.assertFalse(list((self.d / "home/.claude/sessions").glob("*.json")))
+        self.assertEqual(self.argv_log(), [["--session-id", sid, "-n", "dev-c", "最初の文"]])
+        # 自動の save が置き場を消さない・食い違わせない（動いている claude の環境から読んでも同じ値）
+        self.roster("save", "--auto")
+        self.assertEqual(self.saved()["sessions"]["dev-c"]["config_dir"], str(cfg))
+        # restart: 何も送っていない会話（置き場の projects に記録が無い）は同じ ID で始め直す。
+        # 既定の置き場の記録は囮（こちらを見ていれば --resume になる）
+        (self.d / "home/.claude/projects/-w").mkdir()
+        (self.d / "home/.claude/projects/-w" / f"{sid}.jsonl").write_text("{}\n")
+        self.assertIn("開き直した", self.roster("restart", "dev-c").stdout)
+        self.assertEqual(self.argv_log()[1], ["--session-id", sid, "-n", "dev-c"])
+        self.roster("save")
+        self.assertEqual((self.saved()["sessions"]["dev-c"]["session_id"], self.saved()["sessions"]["dev-c"]["config_dir"]),
+                         (sid, str(cfg)))
+        # sleep → wake: 同じ置き場で開く。会話記録が置き場にできていれば --resume
+        self.assertIn("寝かせた: dev-c", self.roster("sleep", "dev-c").stdout)
+        self.wait_until(lambda: not list((cfg / "sessions").glob("*.json")), what="寝かせた claude の終わり")
+        self.assertEqual(self.saved()["sessions"]["dev-c"]["config_dir"], str(cfg))
+        (cfg / "projects/-w").mkdir()
+        (cfg / "projects/-w" / f"{sid}.jsonl").write_text("{}\n")
+        self.klog.unlink()
+        self.roster("wake", "dev-c")
+        la = self.launches()
+        self.assertEqual(len(la), 1)
+        self.assertEqual(shlex.split(la[0][-1]), ["env", f"CLAUDE_CONFIG_DIR={cfg}", str(ROOT / "bin/claude-wait"),
+                                                  "dev-c", sid])
+        self.wait_until(lambda: len(self.argv_log()) >= 3, what="起こした claude の起動")
+        self.assertEqual(self.argv_log()[2], ["--resume", sid])
+        self.roster("save")
+        self.assertEqual(self.saved()["sessions"]["dev-c"]["config_dir"], str(cfg))
         self.kill_spawned()
 
     def kill_spawned(self):
