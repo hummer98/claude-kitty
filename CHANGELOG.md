@@ -13,7 +13,7 @@
 ### 変更
 
 - `claude-roster restart`: 保護するプロセス（`view.guard`）が動いていても断らない（前は exit 2）。1 人を同じペインで開き直すだけで、窓を開かず並べ替えもしないため。`sleep`・`reboot` は今までどおり断る。
-- `claude-roster restart`・`sleep`: 同じ役割を別の restart・sleep が止めている途中なら断る（exit 3）。続きの指示を上書き・削除し合って、止めたのに開き直らないことがあるため。restart は reboot の進行中（予約して待っている間も）も断り、restart が止めて開き直している間は reboot が断る。
+- `claude-roster restart`・`sleep`: 同じ役割を別の restart・sleep が止めている途中なら断る（exit 3）。続きの指示を上書き・削除し合って、止めたのに開き直らないことがあるため。restart は reboot（予約して待っている間も）・rename の進行中も断り、restart が止めて開き直している間は reboot・rename が断る。
 
 ### 修正
 

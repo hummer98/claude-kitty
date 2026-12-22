@@ -750,9 +750,11 @@ def restart_stop(t, timeout):
     段階: "ok" / "held"（ほかの操作が止めている途中）/ restart_check の段階（どちらも何も止めていない）/
     "failed"（止め始めたあとの失敗）。止め始めたら t["stopping"] を立てる（例外のときに、呼ぶ側がどちらかを見分ける）。
     ここにいる間は、reboot のロック（共有。別の役割の restart どうしはぶつからない）と、役割ごとの「止める」ロックを持つ。"""
-    whole = reboot_lock(shared=True)
+    # このロックは、断って終わる reboot・reboot --dry-run・rename も一瞬取る。予約は打ち直す人がいないので、それだけで
+    # 取り消さないよう少し待つ（待つ間に変わったことは、取れたあとの直前の確認で見る）
+    whole = reboot_lock(envf("CLAUDE_ROSTER_RESTART_LOCK_WAIT", 5) if t["reserve"] else 0.0, shared=True)
     if whole is None:
-        return "held", f"claude-roster reboot が進行中なので止めない（ログ: {reboot_dir()}/reboot-*.log）"
+        return "held", f"claude-roster の reboot か rename が進行中なので止めない（reboot のログ: {reboot_dir()}/reboot-*.log）"
     try:
         mine = role_lock("stop", t["role"])
         if mine is None:
@@ -900,7 +902,10 @@ def cmd_restart(args, view, conf):
          "rec_pid": sj.get("pid"), "target": target, "start": start_time(target), "front": front,
          "front_start": start_time(front), "wait_id": wait_id, "waiter_pid": waiter["pid"], "waiter_start": waiter.get("start"),
          "cwd": cwd, "model": model, "wid": win.get("id"), "socket": sock, "stop_argv": None, "config_dir": None,
-         "reserve": me, "parked_job": sj.get("parkedJobId"), "had_state": False}
+         "reserve": me, "parked_job": sj.get("parkedJobId"),
+         # 予約のときに答えがあったのに待つ間は空なら、「動いていない」でなく「読めない」とみなす（restart_check）。記録の
+         # ファイルの有無では決めない（前の claude の古い記録だと答えは初めから空で、上限まで待ち続ける）
+         "had_state": me and bool(word)}
     if me:
         return reserve_restart(args, view, t)
     if bg:
@@ -961,9 +966,6 @@ def reserve_restart(args, view, t):
         print("  --dry-run なので予約しない")
         return 0
     from core import kitty_pid_from_socket
-    from kstate import state_dir, state_file
-    # 記録があったのに待つ間の答えが空なら、「動いていない」でなく「読めない」とみなす（restart_check）
-    t["had_state"] = state_file(state_dir(ENV), t["sid"]).exists()
     stamp = f"restart-{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}"  # systemd の unit の名前にもなるので、役割の名前は入れない
     d = reboot_dir()
     plan_path, state_path, log_path = d / f"{stamp}.json", d / f"{stamp}.state.json", d / f"{stamp}.log"

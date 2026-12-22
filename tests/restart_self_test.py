@@ -19,13 +19,14 @@ import time
 import unittest
 import uuid
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "lib"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import proc as P  # noqa: E402
 import roster as R  # noqa: E402
-from reboot_test import FAKE_SYSTEMD_RUN  # noqa: E402
+from reboot_test import FAKE_SYSTEMD_RUN, load_roster_bin  # noqa: E402
 from roster_test import FAKE_CLAUDE, FAKE_KITTEN, asked, proc, win  # noqa: E402
 
 # 偽の kitten: $FAKE_LOGDIR/ls-fail の数だけ ls に失敗してから、roster_test の偽物に渡す
@@ -453,7 +454,7 @@ class Live(unittest.TestCase):
     def test_ls_failing_right_before_the_stop_is_retried_until_the_limit(self):  # 受入 14・5
         self.open_pane("dev-a")
         self.hook(f"open({str(self.d / 'logs/ls-fail')!r}, 'w').write('1')\n")
-        self.reserve("--wait", "2")
+        self.reserve("--wait", "6")  # 遅い端末（CI）でも 2 回は見直せる長さ
         self.set_session("dev-a", status="idle")
         self.assertEqual(self.result()["stage"], "timeout")  # 失敗し続けても、終わらない待ちにはしない
         self.assertGreater(self.logged("ls-failed").count("ls failed"), 1)
@@ -671,8 +672,9 @@ class Live(unittest.TestCase):
     def test_reboot_in_progress(self):  # 受入 11・21
         self.open_pane("dev-a")
         self.open_pane("dev-b", status="idle")
+        self.env["CLAUDE_ROSTER_RESTART_LOCK_WAIT"] = "0.5"
         lock = self.hold(self.d / "rt/claude-roster/reboot.lock")
-        self.assertIn("reboot が進行中", self.roster("restart", "dev-b", ok=(3,)).stderr)
+        self.assertIn("reboot か rename が進行中", self.roster("restart", "dev-b", ok=(3,)).stderr)
         self.reserve()  # 待つ間は reboot のロックを見ない
         self.set_session("dev-a", status="idle")
         self.assertEqual(self.result()["stage"], "held")
@@ -681,6 +683,47 @@ class Live(unittest.TestCase):
             self.assert_not_stopped(role)
         lock.close()
         self.assertIn("開き直した", self.roster("restart", "dev-b").stdout)
+
+    def test_reboot_lock_taken_for_a_moment(self):
+        # reboot --dry-run・断って終わる reboot・rename も reboot のロックを一瞬取る: 予約はそれで取り消さず、少し待つ
+        self.open_pane("dev-a")
+        self.env["CLAUDE_ROSTER_RESTART_LOCK_WAIT"] = "20"
+        lock = self.hold(self.d / "rt/claude-roster/reboot.lock")
+        self.reserve()
+        self.set_session("dev-a", status="idle")
+        self.wait_until(lambda: "段階: stopping" in self.worker_log(), what="止める区間")
+        self.still_waiting(0.6)
+        self.set_session("dev-a", status="busy")  # ロックを待つ間に次のターンが始まった: 取れたあとの確認で気づく
+        lock.close()
+        self.still_waiting()
+        self.set_session("dev-a", status="idle")
+        self.assertEqual(self.result()["stage"], "ok")
+
+    def test_dead_state_record_does_not_block(self):
+        # 前の claude の古い記録（pid が死んでいる）: claude-state get は初めから空なので、空でも「読めない」とみなさない
+        dead = subprocess.Popen(["true"])
+        dead.wait()
+        self.open_pane("dev-a")
+        self.write_state("dev-a", {"state": "working", "main": True, "pid": dead.pid})
+        self.reserve("--wait", "4")
+        self.set_session("dev-a", status="idle")
+        self.assertEqual(self.result()["stage"], "ok")
+
+    def test_reused_pid_is_a_change(self):
+        # 同じ pid でも起動時刻が違えば別のプロセス（pid の使い回し）。止めない
+        p, front = self.open_pane("dev-a", status="idle")
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            m = load_roster_bin("claude_roster_restart_check")
+            sid = self.sid["dev-a"]
+            t = {"role": "dev-a", "sid": sid, "old_sid": sid, "bg": None, "front_sj": None, "rec_pid": front, "target": front,
+                 "start": m.start_time(front), "front": front, "waiter_pid": p.pid, "waiter_start": m.start_time(p.pid),
+                 "reserve": True, "parked_job": None, "had_state": False}
+            self.assertEqual(m.restart_check(t), (None, None))
+            other = "1" if isinstance(t["start"], str) else 1
+            for key, why in (("start", "別のプロセス"), ("waiter_start", "claude-wait が変わった")):
+                stage, said = m.restart_check(dict(t, **{key: other}))
+                self.assertEqual(stage, "changed", key)
+                self.assertIn(why, said)
 
     def test_restart_blocks_sleep_restart_and_reboot_of_the_same_role(self):  # 受入 21
         self.open_pane("dev-a", status="idle")
