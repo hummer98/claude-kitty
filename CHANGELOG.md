@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+## [0.9.23] - 2026-12-22
+
 ### 追加
 
 - `claude-waits add KEY --at '*:MM'`（毎時 MM 分）と `--interval D`（D ごと。`30m`・`2h`。5 分〜24 時間）。どちらも `--days` と組め（その曜日だけ）、期限は毎日の待ちと同じく `--expires never` か期限を明示する。今までは毎日 HH:MM しか書けず、毎時・N 分ごとの定例を `--when-cmd` と `--repeat` の代用で回していた（書きにくく、コマンドを毎回動かすため）。`--interval` の最初の回は登録から D 後で、そのあとも登録の時刻からの刻み。同じキーで間隔と曜日を変えずに add し直すと刻みと次の予定を引き継ぐ。`--prompt-file` と組む `--interval` は 30 分以上。一覧の条件は「毎日 毎時 :15」「平日 2 時間ごと」のように、曜日を付けて出す。
@@ -776,7 +778,8 @@
 - 設定ファイル `~/.config/claude-kitty/config.json`（`view.left`・`view.restore`・`view.guard`）。
 - テスト `python3 tests/run.py`（標準ライブラリだけ。kitty や Chrome は偽物）。
 
-[Unreleased]: https://github.com/hummer98/claude-kitty/compare/v0.9.22...HEAD
+[Unreleased]: https://github.com/hummer98/claude-kitty/compare/v0.9.23...HEAD
+[0.9.23]: https://github.com/hummer98/claude-kitty/compare/v0.9.22...v0.9.23
 [0.9.22]: https://github.com/hummer98/claude-kitty/compare/v0.9.21...v0.9.22
 [0.9.21]: https://github.com/hummer98/claude-kitty/compare/v0.9.20...v0.9.21
 [0.9.20]: https://github.com/hummer98/claude-kitty/compare/v0.9.19...v0.9.20
