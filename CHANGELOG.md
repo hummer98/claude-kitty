@@ -6,6 +6,11 @@
 
 ## [Unreleased]
 
+### 修正
+
+- `claude-mode`: モードの色が、名前の一部が同じ別の役割のペイン（`dev` を塗るときの `dev-2` など）にも付くことがあったのを直した。`claude-state` の記録が無いペインを `kitten @ set-colors --match var:role=<役割>` で当てていて、kitty がこれを正規表現の部分一致で比べるため。`kitten @ ls` で役割の名前がちょうど同じペインを探し、id で当てる（[docs/mode.md](docs/mode.md)）。
+- `claude-roster` が作るセッションファイル: 名前に括弧かバックスラッシュを含む役割の `focus_matching_window` が、kitty の検索式として読めなかったのを直した。ほかの名前の行は変わらない。
+
 ## [0.9.23] - 2026-12-22
 
 ### 追加

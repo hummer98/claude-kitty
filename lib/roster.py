@@ -733,7 +733,12 @@ def _focus_line(role):
 
     kitty の var: の照合は正規表現の部分一致（re.search。kitty 0.51 で確認）なので、`var:role=dev` は dev-2 にも当たる。
     役割の名前全体に当てるため ^…$ で囲み、名前の中の記号は re.escape する（行の残りはそのまま kitty に渡る）。"""
-    return f"focus_matching_window var:role=^{re.escape(role)}$"
+    pattern = f"^{re.escape(role)}$"
+    if re.search(r"[()\\]", role):
+        # 括弧とバックスラッシュは kitty の検索式の文字でもあり、そのままでは式として読めない・別の意味になる。引用符で囲めば、
+        # 中はバックスラッシュを重ねるだけでそのまま正規表現に渡る（kitty 0.51 の search_query_parser で確認）
+        return 'focus_matching_window var:"role=' + pattern.replace("\\", "\\\\") + '"'
+    return f"focus_matching_window var:role={pattern}"
 
 
 def main_tab_lines(left, rows, sessions, wait_cmd, pinned=()):

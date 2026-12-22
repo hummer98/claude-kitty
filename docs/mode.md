@@ -83,7 +83,7 @@ sleep のあいだ、`mode.role` のペインの背景を `mode.colors.sleep`（
 
 ペインの背景は claude-state（状態の色）も変えていて、その記録（`$XDG_RUNTIME_DIR/claude-state/<session>.json` の `background`・`idle_background`）が正になっている。`claude-state watch` と kitty の watcher は、`kitten @ load-config` などで色が消えると記録の色に塗り直す。取り合わないよう、次のようにしている。
 
-- claude-mode は切り替えのとき、`mode.role` の生きている記録の `background`・`idle_background` を書き換えてから（セッションごとのロックの中で）`kitten @ set-colors --match id:<ペイン> background=…` する。記録が無ければ、hook を呼んだペイン（`KITTY_WINDOW_ID`）か、`set` では `$KITTY_LISTEN_ON` の `var:role=<役割>` を塗る。
+- claude-mode は切り替えのとき、`mode.role` の生きている記録の `background`・`idle_background` を書き換えてから（セッションごとのロックの中で）`kitten @ set-colors --match id:<ペイン> background=…` する。記録が無ければ、hook を呼んだペイン（`KITTY_WINDOW_ID`）か、`set` では `$KITTY_LISTEN_ON` の kitty で、印 `role` が役割の名前とちょうど同じペインを塗る（`kitten @ ls` で探して id で当てる。名前の一部が同じほかの役割には付かない）。
 - claude-state は記録を書くとき、色を `lib/mode.py` の `state_background()` で選ぶ。sleep のあいだ `mode.role` のペインは、working・done・idle とも sleep 色になる。**待受中（waiting）だけは待受中の色のまま**（人に見てほしい唯一の合図なので）。`claude-state repaint` も同じ色を使う。
 - そのため、claude-state の状態が変わっても、設定の読み直しのあとも、sleep 色が戻る。SessionStart でも当て直す。
 - mode を止めた（`enabled` を `false` にした・`role` を外した）あとは、`claude-state repaint` で色を状態の色に戻す（止めたあとは claude-mode が塗り直さないため）。
