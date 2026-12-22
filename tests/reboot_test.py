@@ -27,7 +27,8 @@ sys.path.insert(0, str(ROOT / "lib"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import proc as P  # noqa: E402
 import reboot as RB  # noqa: E402
-from roster_test import FAKE_CLAUDE, FAKE_KITTEN, SID_A, SID_B, SID_C, SID_D, SID_L, proc, win  # noqa: E402
+from roster_test import (FAKE_CLAUDE, FAKE_KITTEN, SID_A, SID_B, SID_C, SID_D, SID_L, kill_sleepers, proc,  # noqa: E402
+                         win)
 
 # 偽の起動役: セッションファイルの launch の行から ls の JSON を作り、新しい偽の kitty（sleep）を起こして socket を置く
 FAKE_LAUNCHER = r"""#!/usr/bin/env python3
@@ -488,6 +489,7 @@ class Live(unittest.TestCase):
                 os.kill(int(f.read_text().strip()) if f.name == "new_kitty" else int(f.stem), signal.SIGKILL)
             except (OSError, ValueError):
                 pass
+        kill_sleepers(self.log)
         self.tmp.cleanup()
 
     def wait_until(self, cond, t=30, what="条件"):

@@ -1073,23 +1073,26 @@ class RemoteServe(RemoteBase):
         meta = self.link_meta()
         self._expire(meta["id"])
         self.page.write_text(PAGE, encoding="utf-8")
-        release = threading.Event()
-        self.addCleanup(release.set)
-        stop = threading.Event()
-        self.addCleanup(stop.set)
+        pulling, release, stop = threading.Event(), threading.Event(), threading.Event()
         seen = []
 
         def pull(env):
             seen.append(W.load_meta(env, meta["id"]) is not None)
+            pulling.set()
             release.wait(10)
             return {"error": None}
         t = threading.Thread(target=lambda: W.run_serve(self.env, check_seconds=0.05, stop=stop, pull=pull), daemon=True)
         t.start()
+        self.addCleanup(t.join, 5)  # 置き場を消す前に、常駐が書き終わるのを待つ（途中で落ちたときも）
+        self.addCleanup(release.set)
+        self.addCleanup(stop.set)
         t0 = time.monotonic()
         out, rc = W.show(self.env, str(self.page), role="main", opener=lambda url, env: (True, ""),
                          ensure=lambda env: W.ensure_serve(env, spawn=lambda env: None, timeout=3))
         self.assertEqual(rc, 0, out)
         self.assertLess(time.monotonic() - t0, 3)
+        # show は serve.json が出た時点で戻る。常駐が取り込みに入るのはそのすぐ後なので、固まったのを見てから先を確認する
+        self.assertTrue(pulling.wait(5), "取り込みが始まらない")
         self.assertFalse(release.is_set())          # 取り込みは固まったまま
         r = self.request(W.running_port(self.env), "GET", f"/w/{out['id']}/")
         self.assertEqual(r[0], 200)

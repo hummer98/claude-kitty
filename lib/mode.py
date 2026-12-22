@@ -435,7 +435,8 @@ def paint(env, cfg, own=None, kitten=None):
 
     claude-state の記録のある（生きている）ペインは、記録の background・idle_background を書き換えてから塗る
     （watch と kitty の watcher が記録の色に塗り直すため）。記録が無ければ own（hook を呼んだペイン (socket, window id)）か、
-    $KITTY_LISTEN_ON の var:role=<役割> を塗る。kitty が無い・ペインが無いときは何もしない（失敗は黙る）。
+    $KITTY_LISTEN_ON の kitty で、印 role が役割の名前とちょうど同じペイン（id で当てる）を塗る。kitty が無い・ペインが
+    無いときは何もしない（失敗は黙る）。
     """
     from kstate import all_states, alive, load, save, session_lock, state_dir, state_file
     kitten = kitten or _default_kitten(env)
@@ -471,13 +472,28 @@ def paint(env, cfg, own=None, kitten=None):
         return done
     bg = pane_background(current(env, cfg), cfg, "idle", colors, base)
     if own and own[0]:
-        target = (own[0], f"id:{own[1]}")
+        targets = [(own[0], f"id:{own[1]}")]
     elif env.get("KITTY_LISTEN_ON"):
-        target = (env["KITTY_LISTEN_ON"], f"var:role={role}")
+        sock = env["KITTY_LISTEN_ON"]
+        targets = [(sock, f"id:{wid}") for wid in role_windows(kitten(sock), role)]
     else:
         return []
-    r = kitten(target[0])("set-colors", "--match", target[1], f"background={bg}")
-    return [(target[0], target[1], bg, r is not None)]
+    return [(sock, match, bg, kitten(sock)("set-colors", "--match", match, f"background={bg}") is not None)
+            for sock, match in targets]
+
+
+def role_windows(kit, role):
+    """kitty の中で、印（user_vars.role）が role とちょうど同じペインの id。読めなければ空。
+
+    `--match var:role=<役割>` で当てると、kitty は正規表現の部分一致で比べるので、dev が dev-2 にも当たる。括弧などを含む
+    名前は検索式としても読めない。ls で比べて id で当てれば、どちらも起きない。"""
+    r = kit("ls")
+    try:
+        data = json.loads(r.stdout)
+        return [w["id"] for osw in data for t in osw.get("tabs") or [] for w in t.get("windows") or []
+                if (w.get("user_vars") or {}).get("role") == role]
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return []
 
 
 # ---- ログの行 ----------------------------------------------------------------

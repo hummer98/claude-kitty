@@ -9,6 +9,7 @@ import importlib.util
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -455,6 +456,69 @@ class SessionStart(Base):
         env = dict(self.env, KITTY_WINDOW_ID="7", KITTY_LISTEN_ON="unix:/fake/kitty-1")
         self.assertIsNotNone(self.prompt("おやすみ", env=env))
         self.assertIsNotNone(self.hook("SessionStart", {"source": "startup"}, env=env))
+
+
+class ExactRole(Base):
+    """記録の無いペインを塗るとき、名前の一部が同じほかの役割に色を付けない。"""
+
+    ROLES = {1: "dev", 2: "dev-2", 3: "my-dev", 4: "dev(1", 5: "DEV"}
+
+    def paint(self, role):
+        self.write_cfg({"role": role})
+        ls = [{"tabs": [{"windows": [{"id": i, "user_vars": {"role": r}} for i, r in self.ROLES.items()]
+                         + [{"id": 9, "user_vars": {}}, {"id": 10}]}]}]
+        kitten, calls = fake_kitten(self.d, ls)
+        env = dict(self.env, CLAUDE_KITTY_KITTEN=str(kitten), KITTY_LISTEN_ON="unix:/fake/kitty-1")
+        done = M.paint(env, self.cfg())
+        return done, [c[c.index("--match") + 1] for c in read_calls(calls) if "set-colors" in c]
+
+    def test_only_the_same_name_is_painted(self):
+        for role, wid in (("dev", 1), ("dev-2", 2), ("dev(1", 4)):
+            with self.subTest(role=role):
+                (self.d / "kitten_calls").unlink(missing_ok=True)
+                done, matches = self.paint(role)
+                self.assertEqual(matches, [f"id:{wid}"])
+                self.assertEqual([d[1] for d in done], [f"id:{wid}"])
+
+    def test_absent_role_paints_nothing(self):
+        self.assertEqual(self.paint("de"), ([], []))
+
+    def test_unreadable_ls_paints_nothing(self):
+        self.write_cfg({"role": "dev"})
+        env = dict(self.env, KITTY_LISTEN_ON="unix:/fake/kitty-1")
+        self.assertEqual(M.paint(env, self.cfg(), kitten=Recorder(ok=False)), [])
+        self.assertEqual(M.paint(env, self.cfg(), kitten=Recorder()), [])
+
+
+class SessionFocusLine(unittest.TestCase):
+    """セッションファイルの focus_matching_window も、役割 1 つだけに当たる。"""
+
+    ROLES = ["dev", "dev-2", "my-dev", "dev(1", "dev(1)", "back\\x"]
+
+    def test_text(self):
+        import roster as R
+        self.assertEqual(R._focus_line("dev-2"), "focus_matching_window var:role=^dev\\-2$")
+        self.assertEqual(R._focus_line("dev(1)"), 'focus_matching_window var:"role=^dev\\\\(1\\\\)$"')
+
+    @unittest.skipUnless(shutil.which("kitty"), "kitty が無い")
+    def test_with_kitty_query_parser(self):
+        # kitty の検索式の解析（窓は開かない）を通したあとに、1 つの役割だけに当たる
+        import roster as R
+        script = (
+            "import json, re, sys\n"
+            "from kitty.search_query_parser import search\n"
+            "roles, queries = json.loads(sys.argv[-1])\n"
+            "gm = lambda loc, q, cand: {r for r in cand if re.search(q.partition('=')[2], r)}\n"
+            "print(json.dumps([sorted(search(q, ('id', 'title', 'var'), set(roles), gm)) for q in queries]))\n")
+        queries = [R._focus_line(r).split(" ", 1)[1] for r in self.ROLES]
+        with tempfile.TemporaryDirectory() as t:
+            f = Path(t) / "query.py"
+            f.write_text(script)
+            r = subprocess.run(["kitty", "+launch", str(f), json.dumps([self.ROLES, queries])],
+                               capture_output=True, text=True, timeout=30)
+        if "No module named" in r.stderr:
+            self.skipTest("この版の kitty には検索式の解析のモジュールが無い")
+        self.assertEqual(json.loads(r.stdout), [[x] for x in self.ROLES], r.stderr)
 
 
 class StateRecords(Base):

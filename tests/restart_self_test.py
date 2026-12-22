@@ -674,7 +674,7 @@ class Live(unittest.TestCase):
         self.open_pane("dev-b", status="idle")
         self.env["CLAUDE_ROSTER_RESTART_LOCK_WAIT"] = "0.5"
         lock = self.hold(self.d / "rt/claude-roster/reboot.lock")
-        self.assertIn("reboot か rename が進行中", self.roster("restart", "dev-b", ok=(3,)).stderr)
+        self.assertIn("reboot・rename・forget のどれかが進行中", self.roster("restart", "dev-b", ok=(3,)).stderr)
         self.reserve()  # 待つ間は reboot のロックを見ない
         self.set_session("dev-a", status="idle")
         self.assertEqual(self.result()["stage"], "held")
@@ -696,6 +696,17 @@ class Live(unittest.TestCase):
         self.set_session("dev-a", status="busy")  # ロックを待つ間に次のターンが始まった: 取れたあとの確認で気づく
         lock.close()
         self.still_waiting()
+        self.set_session("dev-a", status="idle")
+        self.assertEqual(self.result()["stage"], "ok")
+
+    def test_forget_while_reserved_is_refused(self):
+        # 予約中の役割は動いているので forget は断り、名簿も予約もそのまま
+        self.open_pane("dev-a")
+        self.roster("save")
+        before = (self.d / "data/roster.json").read_text()
+        self.reserve()
+        self.assertIn("動いている", self.roster("forget", "dev-a", ok=(3,)).stderr)
+        self.assertEqual((self.d / "data/roster.json").read_text(), before)
         self.set_session("dev-a", status="idle")
         self.assertEqual(self.result()["stage"], "ok")
 
@@ -738,6 +749,7 @@ class Live(unittest.TestCase):
         self.assertIn("止めている途中", self.roster("restart", "dev-a", ok=(3,)).stderr)
         self.assertIn("止めている途中", self.roster("sleep", "dev-a", ok=(3,)).stderr)
         self.assertIn("進行中", self.roster("reboot", ok=(3,)).stderr)
+        self.assertIn("消さない", self.roster("forget", "dev-a", ok=(3,)).stderr)
         self.assertIn("開き直した", self.roster("restart", "dev-b").stdout)  # 別の役割どうしはぶつからない
         go.write_text("")
         out, err = first.communicate(timeout=60)
