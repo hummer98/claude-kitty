@@ -15,6 +15,7 @@ claude-roster wake dev-a           # 寝かせた役割を開き直し、同じ�
 claude-roster fork dev-a dev-b     # dev-a の会話を分けて、新しい役割 dev-b のペインで開く（dev-a はそのまま）
 claude-roster new dev-c --cwd ~/work/dev-c --model sonnet   # 新しい会話の役割 dev-c を standby に開く（すぐ restart・sleep・wake が効く）
 claude-roster new dev-d --cwd ~/work/blog --config-dir ~/work/blog/.config   # 設定の置き場（CLAUDE_CONFIG_DIR）を指定して開く
+claude-roster rename dev-a dev-x   # 寝ている役割 dev-a を dev-x に付け替える（会話と ID はそのまま）
 claude-roster reboot [--dry-run]   # kitty ごと起動し直して元に戻す（kitty の中の claude が自分で呼べる。全員が idle か、人の返事を待っているときだけ）
 claude-roster show [--from FILE]   # 名簿の中身
 ```
@@ -454,6 +455,53 @@ claude-wait の `--new`: 最初の 1 回だけ `--session-id` で新しく始め
 置き場が分からない（`roster.claude` の包みで開いていて `CLAUDE_CONFIG_DIR` が無いなど）・置き場かその下のフォルダのどれかを
 読めないときは `--resume` のまま。`--new` の最初の 1 回でない始め直しのときは「会話記録が無いので、同じ ID で新しく始めます」と 1 行出し、
 claude がすぐ（5 秒以内に）0 でない値で終わったら（会話記録のある ID として断られた形）、`--resume` でもう一度開く。
+
+## rename
+
+`claude-roster rename OLD NEW [--sweep] [--json] [--dry-run]`
+
+寝ている役割（名簿にあり、ペインも claude も無い）OLD の名前を NEW に付け替える。会話とセッション ID はそのまま。
+動いている役割は付け替えない（kitty の印・claude-state の記録・作業中の hook と競り合うため）。動いているなら 3 手で:
+`claude-roster sleep OLD` → `claude-roster rename OLD NEW` → `claude-roster wake NEW`。wake で開き直すと、claude-wait の引数・
+ペインの印と題が NEW になる。名簿の `name`（Claude Code のセッション名）は書き換えないので、wake のとき claude-wait が
+「/rename NEW と打って」と案内する（設定の `state.session_title` が有効なら、開いたときに hook がセッション名を NEW にそろえる）。
+
+付け替えるもの:
+
+- 名簿: sessions の鍵、タブの roles と段組み（rows）、leads の鍵と値、ほかの項目の `forked_from.role`・`dup_of`。
+- relay: `inbox/OLD/`・`delivered/OLD/`・`wake/OLD/<ID>.json`（中の role 欄も）・`wake/OLD.pending.json`・`wake/OLD.sent.json` を NEW の側へ。
+- claude-waits: 持ち主が OLD の待ちの role と、宛先が OLD の届け残り（outbox の owner）。
+- ワークシート: 期限内のものの役割（meta の role）。
+- claude-browser: プロファイルのフォルダ `role-OLD` と台帳の鍵（runtime の残りの記録は消す。次に開くとき作り直す）。
+
+付け替えないもの（該当があれば「注意」に出す）: 設定ファイル（OLD が書いてあるキーの名前を出す）・名簿の世代の控え
+（`roster.json.1` …。`restore --from` で古い世代を開くと OLD で開く）・作業フォルダ・履歴（ログ）・外のツールの記録・文書。
+
+断る（exit 3。何も変えない）:
+
+1. NEW が使えない名前（英数字とハイフン。先頭は英数字）・OLD と同じ・大文字と小文字だけが違う（プロファイルの鍵が同じになる）。
+2. NEW がもう使われている: 名簿・kitty のペイン・claude-state の記録・relay の未読の受信箱と動いているセッションの起こす記録・
+   持ち主が NEW の動いている待ち・プロファイル `role-NEW`（届いて渡した履歴の `delivered/NEW` だけなら断らない）。
+3. OLD か NEW が統括（`view.left`）・`roster.ignore` にある。OLD が `view.leads`・`view.pinned` にある（先に設定を NEW に直す）。
+4. OLD が動いている: kitty に OLD の印のペインがある・その ID の claude か claude-wait が動いている・role が OLD の生きている
+   claude-state の記録がある。文に上の 3 手を出す。
+5. 設定の `relay.receivers` に OLD があって NEW が無い（付け替えると relay を受け取れなくなる。先に NEW を足す）。
+6. reboot の最中。
+7. ガード（`guard_hook`）の起動の記録の owner か coop の with が OLD で、そのゲームが動いている。
+8. OLD が名簿に無い（全部済んだあとの打ち直しもこれで断る）。OLD の claude-browser の Chrome が動いている（先に `claude-browser close`）。
+
+続きから: 付け替えを始める前に名簿の置き場に控え `rename.pending.json`（OLD・NEW・ID）を書き、全部済んだら消す。途中で
+失敗したら（exit 1）、同じ命令を打ち直すと、済んだ所を飛ばして残りを移す。違う付け替えの控えが残っているときは断り、
+終わっていない付け替えの命令を出す。同じ名前のファイルが NEW の側にもあれば、中身が同じなら OLD の側を消し、違えば残して
+exit 1（打ち直す）。
+
+`--sweep`: 付け替えのあと（名簿に NEW がいて OLD がいない）に OLD 宛てに届いた残り（relay・待ち・ワークシート）を NEW へ移すだけ。
+名簿とプロファイルは触らない。設定の `relay.receivers` から OLD を外すまでは、OLD 宛ての relay が届きうる。
+
+`--dry-run` は何も変えずに、移すものの数を出す。`--json` は成功したときだけ標準出力に 1 行
+`{"ok", "dry_run", "old", "new", "session_id", "resumed", "sweep", "moved", "notes"}`（人の行は標準エラー）。
+名簿のロックは待ちの上限つき（`CLAUDE_ROSTER_RENAME_LOCK_WAIT`、既定 10 秒）で取り、最後まで持つ。下の置き場のロック（relay・
+claude-waits・ワークシート・プロファイルの台帳）は入れ子にせず、1 つずつ短く持つ。kitty へは書かない（ls で読むだけ）。
 
 ## 設定
 

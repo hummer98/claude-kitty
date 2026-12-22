@@ -3995,6 +3995,372 @@ json.dump(roster.exit_payload(pid, {SID_A!r}, time.time()), open({str(self.d / '
                 except (OSError, ValueError):
                     pass
 
+class RenamePure(unittest.TestCase):
+    """claude-roster rename の純粋関数（名前の断り・名簿の付け替え・設定の中の名前）。"""
+
+    def test_name_refusal_table(self):
+        for old, new, part in (("dev-a", "x_y", "名前が使えない"), ("dev-a", "-x", "名前が使えない"),
+                               ("dev-a", "dev-a", "同じ"), ("dev-a", "Dev-A", "大文字と小文字"),
+                               ("lead", "dev-b", "統括"), ("dev-a", "lead", "統括"),
+                               ("scratch", "dev-b", "roster.ignore"), ("dev-a", "scratch", "roster.ignore"),
+                               ("lead-b", "dev-b", "view.leads"), ("pin", "dev-b", "view.pinned")):
+            with self.subTest(old=old, new=new):
+                self.assertIn(part, R.rename_name_refusal(old, new, "lead", ["scratch"], ["lead-b"], ["pin"]))
+        self.assertIsNone(R.rename_name_refusal("dev-a", "dev-b", "lead", ["scratch"], ["lead-b"], ["pin"]))
+        self.assertIsNone(R.rename_name_refusal("dev-a", "dev-b", None, None))
+
+    def test_rename_roster_all_places(self):
+        rost = {"version": R.VERSION, "left": "lead",
+                "sessions": {"lead": {"session_id": SID_L}, "x": {"session_id": SID_A, "name": "x"},
+                             "y": {"session_id": None, "dup_of": "x", "forked_from": {"role": "x", "session_id": SID_A}},
+                             "z": {"session_id": SID_B, "forked_from": {"role": "q"}}},
+                "tabs": [{"title": "main", "roles": ["lead", "x", "y"], "rows": [["x", "y"]]},
+                         {"title": "standby", "roles": ["z"]}],
+                "leads": {"x": "lead", "z": "x"}}
+        got = R.rename_roster(rost, "x", "x2")
+        self.assertEqual(list(got["sessions"]), ["lead", "x2", "y", "z"])  # 順は保つ
+        self.assertEqual(got["sessions"]["x2"], {"session_id": SID_A, "name": "x"})  # name は書き換えない
+        self.assertEqual((got["sessions"]["y"]["dup_of"], got["sessions"]["y"]["forked_from"]["role"]), ("x2", "x2"))
+        self.assertEqual(got["sessions"]["z"]["forked_from"], {"role": "q"})
+        self.assertEqual(got["tabs"][0], {"title": "main", "roles": ["lead", "x2", "y"], "rows": [["x2", "y"]]})
+        self.assertEqual(got["leads"], {"x2": "lead", "z": "x2"})
+        R.check_roster(got)
+
+    def test_config_mentions(self):
+        data = {"view": {"left": "lead", "pinned": ["dev-a"]}, "roster": {"models": {"dev-a": "haiku", "b": "x"}},
+                "relay": {"receivers": ["left", "dev-a"]}, "mode": {"role": "dev-a"}, "other": {"note": "dev-ab"}}
+        self.assertEqual(R.config_mentions(data, "dev-a"), ["view.pinned", "roster.models", "relay.receivers", "mode.role"])
+        self.assertEqual(R.config_mentions(None, "dev-a"), [])
+
+
+class RenameLive(unittest.TestCase):
+    """claude-roster rename を偽の kitty・試験用の置き場で（relay・waits・ワークシート・プロファイルも試験の置き場だけ）。"""
+
+    setUp_live = Live.setUp
+    tearDown = Live.tearDown
+    roster = Live.roster
+    saved = Live.saved
+    write_ls = Live.write_ls
+    pairs = staticmethod(Live.pairs)
+    kcalls = Live.kcalls
+    wait_until = Live.wait_until
+
+    OLD, NEW = "dev-a", "dev-b"
+    INBOX_ID = "20261222T000000000000-local"
+
+    def setUp(self):
+        self.setUp_live()
+        d = self.d
+        # 本物の置き場（~/.local/state など）に触らない
+        self.env.update(HOME=str(d / "home"), XDG_STATE_HOME=str(d / "state"), XDG_CONFIG_HOME=str(d / "xconf"),
+                        XDG_DATA_HOME=str(d / "xdata"))
+        (d / "home").mkdir()
+        self.conf = {"view": {"left": "lead", "max_rows": None, "guard": []},
+                     "browser": {"command": ["true"], "profile_root": str(d / "profiles")}}
+        self.write_conf()
+        self.write_ls([win(1, "lead", []), win(2, "a", [])])
+        self.roster("save")
+        rost = self.saved()
+        rost["sessions"][self.OLD] = {"session_id": SID_C, "cwd": str(d / "work"), "name": self.OLD, "kind": None,
+                                      "model": "haiku", "sleeping": True, "slept_at": time.time(), "state": "sleeping",
+                                      "sleep_place": {"tab": "main", "row": 0, "col": 1, "alone": False}}
+        rost["sessions"]["a"]["forked_from"] = {"role": self.OLD, "session_id": SID_C, "at": 1.0}
+        rost["tabs"].append({"title": "standby", "roles": [self.OLD]})
+        rost["leads"] = {self.OLD: "lead", "a": "lead"}
+        (d / "data/roster.json").write_text(json.dumps(rost))
+        self.state = d / "state/claude-kitty"
+        self.relay = self.state / "relay"
+        for sub in ("inbox", "delivered"):
+            for role in (self.OLD, "a"):
+                (self.relay / sub / role).mkdir(parents=True)
+                (self.relay / sub / role / f"{self.INBOX_ID}.json").write_text(json.dumps({"body": f"{sub} {role}", "from": "local"}))
+        (self.relay / "wake" / self.OLD).mkdir(parents=True)
+        (self.relay / "wake" / self.OLD / f"{SID_C}.json").write_text(json.dumps(
+            {"role": self.OLD, "session_id": SID_C, "socket": "/nonexistent/1.sock", "claude_pid": 1, "claude_start": "x"}))
+        (self.relay / "wake" / f"{self.OLD}.pending.json").write_text(json.dumps({self.INBOX_ID: {"t": 1, "unacked": False}}))
+        (self.relay / "wake" / f"{self.OLD}.sent.json").write_text(json.dumps([1.0]))
+        self.waits = self.state / "waits"
+        self.waits.mkdir(parents=True)
+        for key, role in (("k-old", self.OLD), ("k-other", "a")):
+            (self.waits / f"{key}.json").write_text(json.dumps(
+                {"key": key, "role": role, "kind": "cmd", "cond": {"cmd": "true", "every": 300}, "rev": "r1",
+                 "status": "active", "why": "", "then": "", "expires": None, "action": {"kind": "deliver"},
+                 "outbox": [{"id": "o1", "owner": role, "body": "b", "t": 1, "what": "w"}]}))
+        self.ws = self.state / "worksheet"
+        for wid, expires in (("A" * 22, time.time() + 3600), ("B" * 22, time.time() - 10)):
+            (self.ws / wid).mkdir(parents=True)
+            (self.ws / wid / "meta.json").write_text(json.dumps({"id": wid, "role": self.OLD, "expires": expires}))
+        self.profiles = d / "profiles"
+        (self.profiles / f"role-{self.OLD}").mkdir(parents=True)
+        (self.profiles / f"role-{self.OLD}/Local State").write_text("{}")
+        (self.profiles / "ledger.json").write_text(json.dumps(
+            {f"role-{self.OLD}": {"pane": {"role": self.OLD}, "notes": ["n"]}, "role-a": {"pane": {"role": "a"}}}))
+        (d / "rt/claude-browser").mkdir()
+        (d / "rt/claude-browser" / f"role-{self.OLD}.json").write_text("{}")
+
+    def write_conf(self):
+        (self.d / "config.json").write_text(json.dumps(self.conf))
+
+    def snap(self):
+        out = {}
+        for top in ("data", "state", "profiles", "rt/claude-browser"):
+            for f in sorted((self.d / top).rglob("*")):
+                if f.is_file() and not f.name.endswith(".lock") and f.name != ".lock":
+                    out[str(f.relative_to(self.d))] = f.read_bytes()
+        out["config"] = (self.d / "config.json").read_bytes()
+        return out
+
+    def test_rename_sleeping_moves_everything(self):
+        before_conf = (self.d / "config.json").read_bytes()
+        r = self.roster("rename", self.OLD, self.NEW, "--json")
+        got = json.loads(r.stdout)
+        self.assertEqual((got["ok"], got["dry_run"], got["old"], got["new"], got["session_id"], got["resumed"]),
+                         (True, False, self.OLD, self.NEW, SID_C, False))
+        self.assertEqual(set(got), {"ok", "dry_run", "old", "new", "session_id", "resumed", "sweep", "moved", "notes"})
+        # 名簿: 鍵・tabs・leads・forked_from。ID と name はそのまま
+        rost = self.saved()
+        self.assertNotIn(self.OLD, rost["sessions"])
+        e = rost["sessions"][self.NEW]
+        self.assertEqual((e["session_id"], e["name"], e["model"]), (SID_C, self.OLD, "haiku"))
+        self.assertIn(self.NEW, next(t for t in rost["tabs"] if t["title"] == "standby")["roles"])
+        self.assertEqual(rost["leads"], {self.NEW: "lead", "a": "lead"})
+        self.assertEqual(rost["sessions"]["a"]["forked_from"]["role"], self.NEW)
+        # relay: 全部 NEW の側へ（wake の記録の role 欄も）。ほかの役割は変わらない
+        for sub in ("inbox", "delivered"):
+            self.assertFalse((self.relay / sub / self.OLD).exists())
+            self.assertEqual(json.loads((self.relay / sub / self.NEW / f"{self.INBOX_ID}.json").read_text())["body"],
+                             f"{sub} {self.OLD}")
+            self.assertTrue((self.relay / sub / "a" / f"{self.INBOX_ID}.json").exists())
+        self.assertFalse((self.relay / "wake" / self.OLD).exists())
+        self.assertEqual(json.loads((self.relay / "wake" / self.NEW / f"{SID_C}.json").read_text())["role"], self.NEW)
+        for kind in ("pending", "sent"):
+            self.assertFalse((self.relay / "wake" / f"{self.OLD}.{kind}.json").exists())
+            self.assertTrue((self.relay / "wake" / f"{self.NEW}.{kind}.json").exists())
+        # waits: role と outbox の owner。ほかの役割の記録は変わらない
+        k = json.loads((self.waits / "k-old.json").read_text())
+        self.assertEqual((k["role"], k["outbox"][0]["owner"], k["rev"]), (self.NEW, self.NEW, "r1"))
+        k = json.loads((self.waits / "k-other.json").read_text())
+        self.assertEqual((k["role"], k["outbox"][0]["owner"]), ("a", "a"))
+        # ワークシート: 期限内だけ
+        self.assertEqual(json.loads((self.ws / ("A" * 22) / "meta.json").read_text())["role"], self.NEW)
+        self.assertEqual(json.loads((self.ws / ("B" * 22) / "meta.json").read_text())["role"], self.OLD)
+        # browser: フォルダ・台帳の鍵（pane.role も）・runtime の残り
+        self.assertFalse((self.profiles / f"role-{self.OLD}").exists())
+        self.assertTrue((self.profiles / f"role-{self.NEW}/Local State").exists())
+        ledger = json.loads((self.profiles / "ledger.json").read_text())
+        self.assertEqual(ledger[f"role-{self.NEW}"], {"pane": {"role": self.NEW}, "notes": ["n"]})
+        self.assertNotIn(f"role-{self.OLD}", ledger)
+        self.assertEqual(ledger["role-a"], {"pane": {"role": "a"}})
+        self.assertFalse((self.d / "rt/claude-browser" / f"role-{self.OLD}.json").exists())
+        self.assertFalse((self.d / "data/rename.pending.json").exists())
+        self.assertEqual((self.d / "config.json").read_bytes(), before_conf)
+        self.assertFalse(self.kcalls() and any(c[:1] != ["ls"] for c in self.kcalls()))  # kitty へは ls だけ
+        # wake NEW の計画: 同じ ID・NEW の印・--rename（name が OLD のままなので、/rename の案内が出る）
+        out = self.roster("wake", self.NEW, "--dry-run").stdout
+        line = next(x for x in out.splitlines() if "launch" in x and "claude-wait" in x)
+        self.assertIn(f"role={self.NEW}", line)
+        self.assertIn(f"claude-wait {self.NEW} {SID_C} --model haiku --rename", line)
+        # 直後の save: NEW のペインがいない・いる、のどちらでも OLD は戻らない
+        self.roster("save", "--auto")
+        self.assertEqual((set(self.saved()["sessions"]) & {self.OLD, self.NEW}), {self.NEW})
+        self.write_ls([win(1, "lead", []), win(2, "a", []), win(3, self.NEW, [])])
+        self.roster("save")
+        self.assertEqual((set(self.saved()["sessions"]) & {self.OLD, self.NEW}), {self.NEW})
+        self.assertEqual(self.saved()["leads"].get(self.NEW), "lead")
+        # 全部済んだあとの打ち直しは断る
+        self.assertIn("名簿に無い", self.roster("rename", self.OLD, self.NEW, ok=(3,)).stderr)
+
+    def test_rename_dry_run_changes_nothing(self):
+        before = self.snap()
+        r = self.roster("rename", self.OLD, self.NEW, "--dry-run", "--json")
+        got = json.loads(r.stdout)
+        self.assertTrue(got["dry_run"])
+        self.assertEqual(got["moved"]["roster"], 1)
+        self.assertEqual(got["moved"]["relay"], {"inbox": 1, "delivered": 1, "wake": 1, "pending": 1, "sent": 1})
+        self.assertEqual(got["moved"]["waits"], ["k-old"])
+        self.assertEqual(got["moved"]["worksheet"], ["A" * 22])
+        self.assertEqual(got["moved"]["browser"], {"profile": 1, "ledger": 1, "runtime": 1})
+        self.assertIn("--dry-run なので何も変えない", r.stderr)
+        self.assertEqual(self.snap(), before)
+        self.assertFalse((self.d / "data/rename.pending.json").exists())
+
+    def test_rename_notes_list_config_keys(self):
+        self.conf["roster"] = {"models": {self.OLD: "haiku"}}
+        self.conf["relay"] = {"receivers": ["left", self.OLD, self.NEW]}
+        self.write_conf()
+        before = (self.d / "config.json").read_bytes()
+        out = self.roster("rename", self.OLD, self.NEW).stdout
+        self.assertIn(f"注意: 設定ファイルに {self.OLD} が書いてある（書き換えていない）: roster.models, relay.receivers", out)
+        self.assertIn(f"claude-roster rename {self.OLD} {self.NEW} --sweep", out)
+        self.assertIn("世代の控え", out)
+        self.assertEqual((self.d / "config.json").read_bytes(), before)
+
+    def test_rename_refusals_change_nothing(self):
+        import fcntl
+        procs = []
+        self.addCleanup(lambda: [p.kill() or p.wait() for p in procs])
+
+        def check(args, part, setup=None, undo=None):
+            with self.subTest(args=args, part=part):
+                if setup:
+                    setup()
+                before = self.snap()
+                r = self.roster("rename", *args, ok=(3,))
+                self.assertIn(part, r.stderr)
+                self.assertEqual(r.stdout, "")
+                self.assertEqual(self.snap(), before)
+                if undo:
+                    undo()
+        O, N = self.OLD, self.NEW
+        check([O, "x_y"], "名前が使えない")
+        check([O, O], "同じ")
+        check([O, "Dev-A"], "大文字と小文字")
+        check(["lead", N], "統括")
+        check([O, "lead"], "統括")
+        check(["nobody", N], "名簿に無い")
+        # 動いている: ペインがある / その ID の claude が動いている / claude-state の記録
+        check(["a", N], "claude-roster sleep a → claude-roster rename a dev-b → claude-roster wake dev-b")
+
+        def start_claude():
+            p = subprocess.Popen([str(self.d / "bin/claude"), "--resume", SID_C], env=self.env, stdin=subprocess.DEVNULL)
+            procs.append(p)
+            self.wait_until(lambda: any(json.loads(f.read_text()).get("sessionId") == SID_C
+                                        for f in (self.d / "sessions").glob("*.json")), what="偽の claude")
+
+        def stop_claude():
+            procs[-1].terminate()
+            procs[-1].wait()
+            self.wait_until(lambda: not list((self.d / "sessions").glob("*.json")), what="偽の claude の終わり")
+        check([O, N], "は動いている", start_claude, stop_claude)
+        st = self.d / "rt/claude-state"
+
+        def state_rec():
+            p = subprocess.Popen(["bash", "-c", 'exec -a claude sleep 60'])
+            procs.append(p)
+            st.mkdir(exist_ok=True)
+            (st / f"{SID_D}.json").write_text(json.dumps({"role": O, "pid": p.pid}))
+            self.wait_until(lambda: os.path.basename(Path(f"/proc/{p.pid}/cmdline").read_text().split("\0")[0]) == "claude",
+                            what="claude の名前のプロセス")
+        check([O, N], "claude-state の記録がある", state_rec, lambda: (st / f"{SID_D}.json").unlink())
+        # NEW がもう使われている
+        check([O, "a"], "名簿に a がいる")
+        inbox_new = self.relay / "inbox" / N
+        check([O, N], f"受信箱 inbox/{N} に未読が 1 件",
+              lambda: (inbox_new.mkdir(), (inbox_new / f"{self.INBOX_ID}.json").write_text('{"body": "x"}')),
+              lambda: shutil.rmtree(inbox_new))
+        wn = self.waits / "k-new.json"
+        check([O, N], f"claude-waits の待ち k-new の持ち主が {N}",
+              lambda: wn.write_text((self.waits / "k-other.json").read_text().replace('"k-other"', '"k-new"')
+                                    .replace('"role": "a"', f'"role": "{N}"')),
+              lambda: wn.unlink())
+        pn = self.profiles / f"role-{N}"
+        check([O, N], f"プロファイル role-{N} がある", lambda: pn.mkdir(), lambda: pn.rmdir())
+
+        # 設定: ignore・leads・pinned・relay.receivers
+        def conf(**kw):
+            def f():
+                c = json.loads(json.dumps(self.conf))
+                for k, v in kw.items():
+                    c.setdefault(k.split("_")[0], {})[k.split("_", 1)[1]] = v
+                (self.d / "config.json").write_text(json.dumps(c))
+            return f
+        check([O, N], "roster.ignore", conf(roster_ignore=[O]), self.write_conf)
+        check([O, N], "view.leads", conf(view_leads=[O]), self.write_conf)
+        check([O, N], "view.pinned", conf(view_pinned=[O]), self.write_conf)
+        check([O, N], f"relay.receivers に {N} を足す", conf(relay_receivers=["left", O]), self.write_conf)
+        # reboot の最中
+        lk = {}
+
+        def hold():
+            (self.d / "rt/claude-roster").mkdir(exist_ok=True)
+            lk["f"] = open(self.d / "rt/claude-roster/reboot.lock", "w")
+            fcntl.flock(lk["f"], fcntl.LOCK_EX)
+        check([O, N], "reboot の最中", hold, lambda: lk["f"].close())
+        # ゲームの起動の記録の持ち主
+        launched = self.d / "rt/game/launched.json"
+
+        def game():
+            p = subprocess.Popen(["sleep", "61"])
+            procs.append(p)
+            launched.parent.mkdir(exist_ok=True)
+            launched.write_text(json.dumps({"v": 1, "owner": O, "pid": p.pid}))
+            c = json.loads(json.dumps(self.conf))
+            c["guard_hook"] = {"guards": {"game": {"process": "^sleep 61$", "commands": [
+                {"program": "^gamectl$", "block": ["quit"], "allow_owner": {"file": "$XDG_RUNTIME_DIR/game/launched.json",
+                                                                           "option": "--owner"}}]}}}
+            (self.d / "config.json").write_text(json.dumps(c))
+        check([O, N], "ゲームを止めてから", game, self.write_conf)
+        # OLD の Chrome が動いている
+        def chrome():
+            p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)",
+                                  f"--user-data-dir={self.profiles / ('role-' + O)}"])
+            procs.append(p)
+        check([O, N], "claude-browser の Chrome が動いている", chrome, lambda: (procs[-1].kill(), procs[-1].wait()))
+        # 一致しない控え
+        pend = self.d / "data/rename.pending.json"
+        check([O, N], "前の付け替え（x → y）が終わっていない",
+              lambda: pend.write_text(json.dumps({"old": "x", "new": "y"})), lambda: pend.unlink())
+        # --sweep は付け替えのあとだけ
+        check([O, N, "--sweep"], "--sweep は付け替えが済んだあと")
+        # 断ったあとは、ふつうに通る
+        self.roster("rename", O, N)
+
+    def test_rename_resumes_after_failure(self):
+        O, N = self.OLD, self.NEW
+        pend = self.d / "data/rename.pending.json"
+        self.env["CLAUDE_ROSTER_RENAME_FAIL"] = "roster"
+        r = self.roster("rename", O, N, ok=(1,))
+        self.assertIn(f"claude-roster rename {O} {N} をもう一度", r.stderr)
+        self.assertIn(N, self.saved()["sessions"])
+        self.assertTrue((self.relay / "inbox" / O).exists())  # relay はまだ
+        self.assertEqual(json.loads(pend.read_text())["session_id"], SID_C)
+        # 違う付け替えは控えと合わないので断る
+        self.assertIn(f"前の付け替え（{O} → {N}）", self.roster("rename", "a", "dev-z", ok=(3,)).stderr)
+        self.env.pop("CLAUDE_ROSTER_RENAME_FAIL")
+        r = self.roster("rename", O, N, "--json")
+        self.assertTrue(json.loads(r.stdout)["resumed"])
+        self.assertIn("前の付け替えの続き", r.stderr)
+        self.assertFalse((self.relay / "inbox" / O).exists())
+        self.assertEqual(json.loads((self.waits / "k-old.json").read_text())["role"], N)
+        self.assertTrue((self.profiles / f"role-{N}").exists())
+        self.assertFalse(pend.exists())
+        # waits のあとで失敗（名簿・relay・waits は済み、ワークシートと browser が残る）→ 打ち直しで残りが移る
+        self.env["CLAUDE_ROSTER_RENAME_FAIL"] = "waits"
+        self.roster("rename", N, "dev-c", ok=(1,))
+        self.assertEqual(json.loads((self.waits / "k-old.json").read_text())["role"], "dev-c")
+        self.assertEqual(json.loads((self.ws / ("A" * 22) / "meta.json").read_text())["role"], N)
+        self.assertTrue((self.profiles / f"role-{N}").exists())
+        self.env.pop("CLAUDE_ROSTER_RENAME_FAIL")
+        self.roster("rename", N, "dev-c")
+        self.assertEqual(json.loads((self.ws / ("A" * 22) / "meta.json").read_text())["role"], "dev-c")
+        self.assertTrue((self.profiles / "role-dev-c").exists())
+        self.assertFalse((self.profiles / f"role-{N}").exists())
+        self.assertFalse(pend.exists())
+        self.assertIn("名簿に無い", self.roster("rename", N, "dev-c", ok=(3,)).stderr)
+
+    def test_rename_sweep_moves_late_arrivals(self):
+        O, N = self.OLD, self.NEW
+        self.roster("rename", O, N)
+        late = "20261222T000001000000-local"
+        (self.relay / "inbox" / O).mkdir(parents=True)
+        (self.relay / "inbox" / O / f"{late}.json").write_text('{"body": "遅れて届いた"}')
+        before = self.saved()
+        r = self.roster("rename", O, N, "--sweep", "--json")
+        got = json.loads(r.stdout)
+        self.assertTrue(got["sweep"])
+        self.assertEqual(got["moved"]["relay"]["inbox"], 1)
+        self.assertNotIn("roster", got["moved"])
+        self.assertFalse((self.relay / "inbox" / O).exists())
+        self.assertTrue((self.relay / "inbox" / N / f"{late}.json").exists())
+        self.assertEqual(self.saved(), before)  # 名簿は触らない
+        # 同じ名前のファイルが NEW の側にあり中身が違えば、残して「もう一度」と出す
+        (self.relay / "inbox" / O).mkdir()
+        (self.relay / "inbox" / O / f"{late}.json").write_text('{"body": "別"}')
+        r = self.roster("rename", O, N, "--sweep", ok=(1,))
+        self.assertIn("同じ名前のファイル", r.stderr)
+        self.assertTrue((self.relay / "inbox" / O / f"{late}.json").exists())
+
+
 class StatusShells(unittest.TestCase):
     """claude-roster status の「背景のシェル」の行（長く続く子のシェル）。"""
 
