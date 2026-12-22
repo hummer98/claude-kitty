@@ -2944,6 +2944,14 @@ class RebootWorker(Worker):
             if st is not None and start_time(wp) == st:
                 self.say(f"SIGTERM（残った claude-wait）: {role or '-'} pid {wp}")
                 send_signal(wp, signal.SIGTERM)
+        # 信号を送った直後は（SIGKILL でも）まだ生きて見える。そのまま restore へ進むと「いま動いている」として開かず、
+        # 統括のタブの役割が、あとから standby に足して並べ直す遠回りになるので、終わるのを待つ
+        ends = [(s["role"], s["pid"], s["start"]) for s in stops] + [(r, wp, st) for r, wp, st in self.waiters if st is not None]
+        deadline = time.monotonic() + 5
+        while (left := [e for e in ends if start_time(e[1]) == e[2]]) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        if left:
+            self.say("片付けたものがまだ終わらない: " + ", ".join(f"{r or '-'} pid {p}" for r, p, _ in left))
 
     def restore_and_check(self, view, conf, rost, failed=None):
         self.release_roster_lock()

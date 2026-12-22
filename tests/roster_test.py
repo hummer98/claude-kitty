@@ -1883,6 +1883,58 @@ if a[:1] == ["launch"] and os.environ.get("FAKE_LAUNCH_ADDS"):
     data = json.load(open(os.environ["FAKE_LS"]))
     data[0]["tabs"][-1]["windows"].append(json.load(open(os.environ["FAKE_LAUNCH_ADDS"])))
     json.dump(data, open(os.environ["FAKE_LS"], "w"))
+if a[:1] == ["launch"] and os.environ.get("FAKE_LAUNCH_SHOWS"):
+    # 開いたペインを、足したタブの下に出す（本物の kitty と同じに見せる。中身は起動せず、引数から作る）
+    import shlex
+    data = json.load(open(os.environ["FAKE_LS"]))
+    tabs = [t for osw in data for t in osw["tabs"]]
+    wid = max(w["id"] for t in tabs for w in t["windows"]) + 1
+    key, _, val = a[a.index("--match") + 1].partition(":") if "--match" in a else ("", "", "")
+    tab = next((t for t in tabs if key == "id" and str(t["id"]) == val), None)
+    if tab is None:
+        tab = {"id": max(t["id"] for t in tabs) + 1, "title": a[a.index("--tab-title") + 1], "windows": [], "groups": [],
+               "layout_state": {"class": "Splits", "pairs": {}}}
+        data[0]["tabs"].append(tab)
+    inner = shlex.split(a[-1])
+    tab["windows"].append({"id": wid, "cwd": a[a.index("--cwd") + 1], "foreground_processes": [{"pid": 4200000 + wid,
+                           "cmdline": ["python3", "/x/claude-wait"] + inner[1:], "cwd": "/"}],
+                           "user_vars": {"role": next(x.split("=", 1)[1] for x in a if x.startswith("role="))}})
+    tab["groups"].append({"id": wid, "windows": [wid]})
+    pairs = tab["layout_state"]["pairs"]
+    tab["layout_state"]["pairs"] = {"horizontal": False, "one": pairs, "two": wid} if pairs else {"one": wid}
+    json.dump(data, open(os.environ["FAKE_LS"], "w"))
+    print(wid)
+if a[:1] == ["detach-window"] and os.environ.get("FAKE_LAUNCH_SHOWS"):
+    # claude-view の並べ直し: 右の役を standby へ下げてから（@title）、統括のタブの右の列へ出す（id:N）
+    data = json.load(open(os.environ["FAKE_LS"]))
+    wid, to = int(a[a.index("--match") + 1].split(":")[1]), a[a.index("--target-tab") + 1]
+    def drop(p):
+        if not isinstance(p, dict):
+            return None if p == wid else p
+        one, two = drop(p.get("one")), drop(p.get("two"))
+        return dict(p, one=one, two=two) if one and two else one or two
+    tabs = data[0]["tabs"]
+    src = next(t for t in tabs if any(w["id"] == wid for w in t["windows"]))
+    if to == "@title":
+        title = a[a.index("--tab-title") + 1]
+        dst = next((t for t in tabs if t["title"] == title), None)
+        if dst is None:
+            dst = {"id": max(t["id"] for t in tabs) + 1, "title": title, "windows": [], "groups": [], "is_active": False,
+                   "layout_state": {"class": "Splits", "pairs": {}}}
+            tabs.append(dst)
+    else:
+        dst = next(t for t in tabs if f"id:{t['id']}" == to)
+    if dst is not src:
+        dst["windows"] += [w for w in src["windows"] if w["id"] == wid]
+        dst["groups"].append({"id": wid, "windows": [wid]})
+        src["windows"] = [w for w in src["windows"] if w["id"] != wid]
+        src["groups"] = [g for g in src["groups"] if g["id"] != wid]
+        left, base = drop(src["layout_state"]["pairs"]), drop(dst["layout_state"]["pairs"])
+        src["layout_state"]["pairs"] = left if isinstance(left, dict) else {"one": left}
+        dst["layout_state"]["pairs"] = {"one": base, "two": wid} if base else {"one": wid}
+        if not src["windows"]:
+            tabs.remove(src)  # 空になったタブは閉じる
+        json.dump(data, open(os.environ["FAKE_LS"], "w"))
 if a[:1] == ["launch"] and os.environ.get("FAKE_LAUNCH_FAIL"):
     print("launch failed", file=sys.stderr)
     sys.exit(1)

@@ -95,6 +95,31 @@ fi
 exit "$(cat "$FAKE_LOGDIR/hook.rc" 2>/dev/null || echo 0)"
 """
 
+# restore の 1 回目だけ、会話の ID（hook.sid）の claude が動いていると見せる: 1 回目の直前に、その ID の記録を持つプロセスを
+# 置き、2 回目の直前に止めて、終わるのを待つ（消えかけのプロセスがいつ消えるかに頼らず、試し直しの道を必ず通すため）
+FAKE_LINGER = r"""#!/usr/bin/env python3
+import json, os, signal, subprocess, sys, time
+mark = os.path.join(os.environ["FAKE_LOGDIR"], "linger.pid")
+def stat(pid):
+    try:
+        return open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()
+    except OSError:
+        return ["X"]
+if sys.argv[1] == "restore-1":
+    sid = open(os.path.join(os.environ["FAKE_LOGDIR"], "hook.sid")).read()
+    p = subprocess.Popen(["sleep", "60"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+    with open(os.path.join(os.environ["CLAUDE_SESSIONS_DIR"], f"{p.pid}.json"), "w") as f:
+        json.dump({"pid": p.pid, "sessionId": sid, "procStart": stat(p.pid)[19], "status": "idle"}, f)
+    with open(mark, "w") as f:
+        f.write(str(p.pid))
+elif sys.argv[1] == "restore-2":
+    pid = int(open(mark).read())
+    os.kill(pid, signal.SIGKILL)
+    while stat(pid)[0] not in "ZX":
+        time.sleep(0.01)
+"""
+
 FAKE_SYSTEMD_RUN = r"""#!/bin/sh
 printf '%s\n' "$*" >> "$FAKE_LOGDIR/systemd-run.log"
 [ -n "$FAKE_SD_FAIL" ] && exit 1
@@ -352,6 +377,41 @@ class CheckMaxRows(unittest.TestCase):
         self.assertEqual(([r for r, _ in out["bad"]], out["layout"]), (["d"], None))
 
 
+class LeftoverWait(unittest.TestCase):
+    """片付けの信号を送ったあと、終わるのを見届けてから restore へ進む（SIGKILL でも、送った直後はまだ生きて見える）。"""
+
+    def quit(self, dies_after):
+        """残った claude（pid 11）と claude-wait（pid 12）が、信号から dies_after 秒で消える。(送った信号, かかった秒, ログ)。"""
+        b = load_roster_bin("claude_roster_leftover_wait")
+        now, sent, said = [0.0], {}, []
+        b.time = types.SimpleNamespace(**{k: getattr(time, k) for k in dir(time) if not k.startswith("_")})
+        b.time.monotonic = lambda: now[0]
+        b.time.sleep = lambda s: now.__setitem__(0, now[0] + s)
+        b.start_time = lambda pid: None if pid == 10 or (pid in sent and now[0] >= sent[pid][1] + dies_after) else "s"
+        b.send_signal = lambda pid, sig: sent.__setitem__(pid, (sig, now[0]))
+        b.envf = lambda name, default: 0
+        w = b.RebootWorker.__new__(b.RebootWorker)
+        w.plan = {"kitty_pid": 10, "kitty_start": "s"}
+        w.stops = [{"pid": 11, "start": "s", "role": "a", "sid": SID_A, "wid": 2}]
+        w.waiters = [("a", 12, "s")]
+        w.phase = w.test_point = lambda *a, **k: None
+        w.say = said.append
+        w.quit_kitty()
+        return {p: s for p, (s, _) in sent.items()}, now[0], "\n".join(said)
+
+    def test_waits_until_gone(self):
+        sent, took, log = self.quit(1.0)
+        self.assertEqual(sent, {11: signal.SIGKILL, 12: signal.SIGTERM})
+        self.assertGreaterEqual(took, 1.0)
+        self.assertLess(took, 2.0)
+        self.assertNotIn("まだ終わらない", log)
+
+    def test_gives_up_and_goes_on(self):
+        _, took, log = self.quit(1e9)  # 終わらないものがあっても、止まらずに restore へ進む（restore が試し直す）
+        self.assertLess(took, 6.0)
+        self.assertIn("まだ終わらない: a pid 11, a pid 12", log)
+
+
 class MacNotify(unittest.TestCase):
     """作業プロセスのデスクトップの通知: macOS は osascript、Linux は notify-send、1 回の reboot に 1 つだけ。"""
 
@@ -444,6 +504,7 @@ class Live(unittest.TestCase):
             CLAUDE_WAIT_CLAUDE=str(d / "bin/claude"), CLAUDE_WAIT_INTERVAL="0.1", CLAUDE_WAIT_NO_SHELL="1",
             FAKE_CLAUDE_LOG=str(self.log), FAKE_STATUS_FILE=str(d / "status"),
             CLAUDE_KITTY_KITTEN=str(d / "bin/kitten"), FAKE_KITTEN_LOG=str(d / "kitten.log"), FAKE_LS=str(d / "ls.json"),
+            FAKE_LAUNCH_SHOWS="1",  # restore が動いている kitty に足したペインも ls に出す（無いと、足しても「ペインが無い」になる）
             CLAUDE_KITTY_CONFIG=str(d / "config.json"), CLAUDE_ROSTER_DIR=str(d / "data"),
             CLAUDE_ROSTER_WAIT_CMD="claude-wait", CLAUDE_ROSTER_LAUNCHER=str(d / "bin/launcher"),
             CLAUDE_ROSTER_RELAY_CMD=str(d / "bin/claude-relay"), FAKE_LOGDIR=str(d / "logs"),
@@ -701,6 +762,26 @@ class Live(unittest.TestCase):
         self.assertIn("止まらなかった（kitty を終わらせたあとで片付ける）: a", log)
         self.assertIn("SIGKILL（残った claude）: a", log)
         self.assertLess(log.index("段階: quitting-kitty"), log.index("SIGKILL（残った claude）"))
+        self.assertNotIn("もう一度開く", log)  # 片付けたものが終わるのを待ってから開くので、試し直しは要らない
+
+    def test_role_seen_running_is_opened_on_retry(self):
+        # 1 回目の restore で a がまだ動いていると見えた: 起動した kitty に、もう一度の restore で足して並べ直す
+        h = self.d / "bin/linger"
+        h.write_text(FAKE_LINGER)
+        h.chmod(0o755)
+        self.env["CLAUDE_ROSTER_REBOOT_TEST_HOOK"] = str(h)
+        (self.d / "logs/hook.sid").write_text(SID_A)
+        self.setup_panes()
+        self.reboot()
+        res = self.result()
+        log = self.worker_log()
+        self.assertIn("まだ動いていると見えた役割をもう一度開く（0 秒後）: a", log)
+        self.assertNotIn(f"claude-wait a {SID_A}", (self.d / "opened.session").read_text())  # 1 回目では開いていない
+        self.assertEqual(sorted(res["ok"]), ["a", "b", "lead"], log)
+        self.assertEqual((res["bad"], res["layout"]), ([], None), log)
+        self.assertEqual(self.logged("launcher").count("1"), 1)  # kitty の起動は 1 回だけ
+        calls = [json.loads(x) for x in (self.d / "kitten.log").read_text().splitlines()]
+        self.assertEqual([c[c.index("--var") + 1] for c in calls if c[0] == "launch"], ["role=a"])
 
     def test_restore_failure_notifies_once_with_manual_steps(self):
         self.env["FAKE_LAUNCH_FAIL"] = "1"
