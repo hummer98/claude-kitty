@@ -1045,39 +1045,38 @@ class Restart(unittest.TestCase):
     def test_refusals(self):
         sj = {"status": "idle", "pid": 12, "sessionId": SID_A}
         w = {"pid": 101}
-        ok = R.restart_refusal("a", self.pane(), sj, "idle", False, w)
+        ok = R.restart_refusal("a", self.pane(), sj, "idle", w)
         self.assertIsNone(ok)
-        self.assertIsNone(R.restart_refusal("a", self.pane(), sj, "done", False, w))
-        self.assertIsNone(R.restart_refusal("a", self.pane(), sj, "", False, w))
-        self.assertIn("保護するプロセス", R.restart_refusal("a", self.pane(), sj, "idle", True, w))
-        self.assertIn("idle でない", R.restart_refusal("a", self.pane(), dict(sj, status="busy"), "idle", False, w))
-        self.assertIn("idle でない", R.restart_refusal("a", self.pane(), dict(sj, status=None), "idle", False, w))
+        self.assertIsNone(R.restart_refusal("a", self.pane(), sj, "done", w))
+        self.assertIsNone(R.restart_refusal("a", self.pane(), sj, "", w))
+        self.assertIn("idle でない", R.restart_refusal("a", self.pane(), dict(sj, status="busy"), "idle", w))
+        self.assertIn("idle でない", R.restart_refusal("a", self.pane(), dict(sj, status=None), "idle", w))
         # status=shell は背景のシェルが残っている形。status で元を見られると添える
-        self.assertIn("claude-roster status", R.restart_refusal("a", self.pane(), dict(sj, status="shell"), "idle", False, w))
-        self.assertNotIn("claude-roster status", R.restart_refusal("a", self.pane(), dict(sj, status="busy"), "idle", False, w))
-        self.assertIn("claude-state=working", R.restart_refusal("a", self.pane(), sj, "working", False, w))
-        self.assertIn("claude-state=waiting", R.restart_refusal("a", self.pane(), sj, "waiting", False, w))  # 記録が無い
+        self.assertIn("claude-roster status", R.restart_refusal("a", self.pane(), dict(sj, status="shell"), "idle", w))
+        self.assertNotIn("claude-roster status", R.restart_refusal("a", self.pane(), dict(sj, status="busy"), "idle", w))
+        self.assertIn("claude-state=working", R.restart_refusal("a", self.pane(), sj, "working", w))
+        self.assertIn("claude-state=waiting", R.restart_refusal("a", self.pane(), sj, "waiting", w))  # 記録が無い
         # 待受中（ふつうの問いの待ち・判断待ち）は、本体が idle なら通す。working・status が idle でないときは断る
-        self.assertIsNone(R.restart_refusal("a", self.pane(), sj, "waiting", False, w, state_rec=asked()))
-        self.assertIsNone(R.restart_refusal("a", self.pane(), sj, "waiting", False, w, state_rec=asked(waits={}, pending=PENDING)))
-        self.assertIn("status=busy", R.restart_refusal("a", self.pane(), dict(sj, status="busy"), "waiting", False, w,
+        self.assertIsNone(R.restart_refusal("a", self.pane(), sj, "waiting", w, state_rec=asked()))
+        self.assertIsNone(R.restart_refusal("a", self.pane(), sj, "waiting", w, state_rec=asked(waits={}, pending=PENDING)))
+        self.assertIn("status=busy", R.restart_refusal("a", self.pane(), dict(sj, status="busy"), "waiting", w,
                                                        state_rec=asked()))
-        self.assertIn("status=waiting", R.restart_refusal("a", self.pane(), dict(sj, status="waiting"), "waiting", False, w,
+        self.assertIn("status=waiting", R.restart_refusal("a", self.pane(), dict(sj, status="waiting"), "waiting", w,
                                                           state_rec=asked()))
-        self.assertIn("claude-state=working", R.restart_refusal("a", self.pane(), sj, "working", False, w, state_rec=asked()))
-        self.assertIn("サブエージェント", R.restart_refusal("a", self.pane(), sj, "waiting", False, w, state_rec=asked(main=True)))
+        self.assertIn("claude-state=working", R.restart_refusal("a", self.pane(), sj, "working", w, state_rec=asked()))
+        self.assertIn("サブエージェント", R.restart_refusal("a", self.pane(), sj, "waiting", w, state_rec=asked(main=True)))
         login = {"manual:login": {"kind": "manual", "at": 1, "hold": True, "expires": 9e9}}
-        self.assertIn("login", R.restart_refusal("a", self.pane(), sj, "waiting", False, w, state_rec=asked(waits=login)))
+        self.assertIn("login", R.restart_refusal("a", self.pane(), sj, "waiting", w, state_rec=asked(waits=login)))
         perm = {"perm:main:abc": {"kind": "permission", "at": 1}}
-        self.assertIn("許可の確認", R.restart_refusal("a", self.pane(), sj, "waiting", False, w, state_rec=asked(waits=perm)))
+        self.assertIn("許可の確認", R.restart_refusal("a", self.pane(), sj, "waiting", w, state_rec=asked(waits=perm)))
         # 待受中でも、claude-wait から開かれていなければ断る（ほかの確認は変わらない）
-        self.assertIn("claude-wait", R.restart_refusal("a", self.pane(), sj, "waiting", False, None, state_rec=asked()))
-        self.assertIn("claude-wait", R.restart_refusal("a", self.pane(), sj, "idle", False, None))
-        self.assertIn("claude-wait", R.restart_refusal("a", self.pane(), sj, "idle", False, {"pid": 5}))
-        self.assertIn("claude-wait", R.restart_refusal("a", self.pane(waiter_pid=None), sj, "idle", False, w))
-        self.assertIn("ペインが kitty に無い", R.restart_refusal("a", None, sj, "idle", False, w))
-        self.assertIn("動いていない", R.restart_refusal("a", self.pane(state="waiting"), sj, "idle", False, w))
-        self.assertIn("見つからない", R.restart_refusal("a", self.pane(), None, "idle", False, w))
+        self.assertIn("claude-wait", R.restart_refusal("a", self.pane(), sj, "waiting", None, state_rec=asked()))
+        self.assertIn("claude-wait", R.restart_refusal("a", self.pane(), sj, "idle", None))
+        self.assertIn("claude-wait", R.restart_refusal("a", self.pane(), sj, "idle", {"pid": 5}))
+        self.assertIn("claude-wait", R.restart_refusal("a", self.pane(waiter_pid=None), sj, "idle", w))
+        self.assertIn("ペインが kitty に無い", R.restart_refusal("a", None, sj, "idle", w))
+        self.assertIn("動いていない", R.restart_refusal("a", self.pane(state="waiting"), sj, "idle", w))
+        self.assertIn("見つからない", R.restart_refusal("a", self.pane(), None, "idle", w))
 
     def test_stop_target(self):
         sj = {"pid": 12, "sessionId": SID_A, "kind": "interactive"}
@@ -2518,7 +2517,7 @@ json.dump({{"waiter_pid": pid, "wait_id": {SID_A!r}, "session_id": {SID_A!r}, "c
         self.assertIn("lead", self.saved()["sessions"])
         self.assertEqual(self.saved()["tabs"][0]["rows"], [["a"]])
 
-    def test_restart_refuses_busy_guarded_and_foreign(self):
+    def test_restart_refuses_busy_and_foreign(self):
         (self.d / "status").write_text("busy")
         p, front = self.start_pane("a", SID_A, "opus")
         self.write_ls([win(1, "lead", []),
@@ -2526,16 +2525,9 @@ json.dump({{"waiter_pid": pid, "wait_id": {SID_A!r}, "session_id": {SID_A!r}, "c
                                     proc(front, "/bin/bash", str(self.d / "bin/claude"), "--resume", SID_A)])])
         r = self.roster("restart", "a", ok=(3,))
         self.assertIn("idle でない", r.stderr)
-        # 保護するプロセス（view.guard）が動いているとき
-        guarded = subprocess.Popen(["sleep", "61.234"]); self.procs.append(guarded)
-        (self.d / "config.json").write_text(json.dumps({"view": {"left": "lead", "max_rows": None, "guard": ["^sleep 61\\.234"]}}))
         f = self.d / "sessions" / f"{front}.json"
         f.write_text(json.dumps(dict(json.loads(f.read_text()), status="idle")))
-        r = self.roster("restart", "a", ok=(2,))
-        self.assertIn("保護するプロセス", r.stderr)
-        guarded.kill(); guarded.wait()
         # claude-wait から開かれていない claude（親が違う）は止めない
-        (self.d / "config.json").write_text(json.dumps({"view": {"left": "lead", "max_rows": None, "guard": []}}))
         other = subprocess.Popen(["sleep", "60"]); self.procs.append(other)
         self.write_ls([win(1, "lead", []),
                        win(2, "a", [proc(other.pid, "python3", "claude-wait", "a", SID_A),
@@ -2676,15 +2668,14 @@ json.dump({{"waiter_pid": pid, "wait_id": {SID_A!r}, "session_id": {SID_A!r}, "c
                 self.assertIn(f"前面（pid {front}）", out)
                 self.assertEqual("--allow-bg" in out, not extra)  # 付けていなければ、実行に要ると添える
         self.assert_untouched(host, front)
-        # 保護するプロセスが動いていても、--dry-run は断らずに注意を出して計画を見せる（実行は断る）
+        # 保護するプロセスが動いていても、restart は計画も実行も変わらない（1 人を開き直すだけで、窓は動かさない）
         guarded = subprocess.Popen(["sleep", "61.345"]); self.procs.append(guarded)
         (self.d / "config.json").write_text(json.dumps({"view": {"left": "lead", "max_rows": None, "guard": ["^sleep 61\\.345"]}}))
         out = self.roster("restart", "a", "--dry-run", "--allow-bg").stdout
-        self.assertIn("注意: 保護するプロセス", out)
+        self.assertNotIn("保護するプロセス", out)
         self.assertIn("続きは bbbbbbbb", out)
-        r = self.roster("restart", "a", "--allow-bg", ok=(2,))
-        self.assertIn("保護するプロセス", r.stderr)
         self.assert_untouched(host, front)
+        self.assertIn("開き直した", self.roster("restart", "a", "--allow-bg").stdout)
 
     def test_restart_parked_refusals(self):
         p, front, host = self.parked_setup(bg_status="busy")

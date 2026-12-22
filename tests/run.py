@@ -4293,6 +4293,7 @@ SIDE_TESTS = {
     "records_test": "Records",
     "mode_test": "Mode",
     "reboot_test": "Reboot",
+    "restart_self_test": "RestartSelf",
     "pending_test": "Pending",
     "copy_link_test": "CopyLink",
     "perm_watch_test": "PermWatch",
