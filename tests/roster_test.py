@@ -1751,6 +1751,8 @@ class WaitParts(unittest.TestCase):
             (proj / "-w" / f"{SID_A}.jsonl").write_text("{}\n")
             self.assertEqual(self.W.transcript_state(SID_A, env), "present")
             self.assertEqual(self.W.transcript_state(SID_B, env), "absent")
+            if os.geteuid() == 0:
+                self.skipTest("root では読めてしまう")  # ここから先は、権限で読めないフォルダの話
             # 読めない・入れないフォルダがあれば「確実に無い」とは言えない（glob は黙って飛ばす）
             locked = proj / "-locked"
             locked.mkdir()

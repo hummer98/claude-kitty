@@ -29,7 +29,7 @@ python3 tests/run.py
 
 これ 1 つで全部が走ります（`tests/run.py` が `tests/*_test.py` も読み込みます。新しいテストのファイルを足したら、`tests/run.py` の `SIDE_TESTS` にも足してください）。
 
-既定では、CPU の半分まで（上限 8）のプロセスに分けて並べて流します（仕組みは `tests/parallel.py`）。`--jobs N` で数を変えられ、`--jobs 1` なら分けずに順に流します。名前や `-v`・`-k`・`-f` など、unittest の引数もそのまま使えます（例: `python3 tests/run.py -v RosterBuild`）。
+既定では、CPU の半分まで（上限 8）のプロセスに分けて並べて流します（仕組みは `tests/parallel.py`）。`--jobs N` で数を変えられ、`--jobs 1` なら分けずに順に流します。名前や `-v`・`-k`・`-f` など、unittest の引数もそのまま使えます（例: `python3 tests/run.py -v RosterBuild`）。`setUpClass` は、分けたかたまりごとに走ります（1 回だけ走ることに頼らないでください）。120 秒たっても終わらないテストは、名前を標準エラーに出します（止めはしません）。
 
 - 標準ライブラリだけを使います。kitty・Claude Code・Chrome・KWin・Node は使いません（どれも偽物に置き換えています）。要るのは Python 3.9 以降（CI は 3.9・3.12・最新）、`git`、`pgrep`（procps）です。
 - kitty のペインの中で走らせても、外と同じ結果になるようにしてください。テストは `KITTY_*` や `CLAUDE_*` の環境変数に頼らず、要るものは自分で与えます。CI と同じ条件は次で確認できます。

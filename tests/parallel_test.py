@@ -33,11 +33,11 @@ class Script(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.d = Path(self.tmp.name)
 
-    def run_script(self, body, *args):
+    def run_script(self, body, *args, flags=()):
         f = self.d / "run.py"
         f.write_text(HEAD + body + '\nif __name__ == "__main__":\n    parallel.main()\n', encoding="utf-8")
         env = dict(os.environ, TMPDIR=str(self.d), PYTHONIOENCODING="utf-8", NO_COLOR="1")
-        r = subprocess.run([sys.executable, str(f), *args], env=env, capture_output=True, text=True, encoding="utf-8",
+        r = subprocess.run([sys.executable, *flags, str(f), *args], env=env, capture_output=True, text=True, encoding="utf-8",
                            timeout=60)
         self.assertEqual([p.name for p in self.d.glob("ckt-*")], [])  # 担当の置き場を残さない
         return r
@@ -78,7 +78,8 @@ class BadClass(unittest.TestCase):
                      "支度の失敗"):
             self.assertIn(text, r.stderr)
         self.assertNotIn("(i=1)", r.stderr)
-        self.assertRegex(r.stderr, r"\nFAILED \(failures=2, errors=3, unexpected successes=1\)\n$")  # 3 つめは流れなかった test_x
+        self.assertRegex(r.stderr, r"\nFAILED \(failures=2, errors=2, unexpected successes=1\)\n$")
+        self.assertNotIn("流すはず", r.stderr)  # setUpClass の失敗で流れなかった test_x は、件数の食い違いに数えない
 
     def test_worker_death_fails(self):
         # 流している最中に死ぬ（終了コード 0 でも・シグナルでも）。死んだテストの名前が出て、残りはほかの担当が流す
@@ -133,6 +134,78 @@ if WORKER:
             self.assertIn(text, r.stderr)
             self.assertIn("流すはずの 18 件に対して、結果は 17 件\n流れなかった: __main__.TB.test_3", r.stderr)
 
+    def test_same_id_different_tests_fail(self):
+        # 関数の中で作った同じ名前のクラス: 直列なら両方流れて落ちる。分けると片方しか流れないので、OK にしない
+        r = self.run_script(GOOD + """
+def make(ok):
+    class T(unittest.TestCase):
+        def test_x(self): self.assertTrue(ok)
+    return T
+X1, X2 = make(False), make(True)
+""", "--jobs", "2")
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("同じ id の別のテスト", r.stderr)
+        self.assertIn("make.<locals>.T.test_x", r.stderr)
+        r = self.run_script(GOOD + "\nAlias = TA\n", "--jobs", "2", "TA", "Alias", "TA.test_1")  # 同じテストを 2 回以上は、よい
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Ran 13 tests", r.stderr)
+
+    def test_setup_skip_is_same_as_serial(self):
+        many = "".join(f"    def test_{i}(self): self.fail()\n" for i in range(9))
+        for body in (f"""
+class S(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls): raise unittest.SkipTest("わけ")
+{many}""", """
+def setUpModule(): raise unittest.SkipTest("わけ")
+"""):
+            tails = []
+            for n in ("1", "3"):
+                r = self.run_script(GOOD + body, "--jobs", n)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                tails.append(re.sub(r" in [\d.]+s", "", r.stderr[r.stderr.index("\nRan "):]))
+            self.assertEqual(tails[0], tails[1])
+            self.assertIn("OK (skipped=1)", tails[0])
+
+    def test_class_fixtures_run_for_every_chunk(self):
+        # 同じ担当が同じクラスの続きを受け取っても、tearDownClass のあとの setUpClass を飛ばさない
+        r = self.run_script("""
+class F(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls): cls.up = True
+    @classmethod
+    def tearDownClass(cls): cls.up = False
+""" + "".join(f"    def test_{i:02d}(self): self.assertTrue(self.up)\n" for i in range(20)), "--jobs", "2")
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_stalled_test_is_named(self):
+        body = GOOD + "\nparallel.STALL = 0.5\nclass Slow(unittest.TestCase):\n    def test_z(self): time.sleep(%s)\n"
+        r = self.run_script(body % 2, "--jobs", "2")
+        self.assertEqual(r.returncode, 0, r.stderr)  # 出すだけで、止めない・落とさない
+        self.assertRegex(r.stderr, r"まだ終わらない。担当のプロセス \d（pid \d+）: __main__\.Slow\.test_z")
+
+    def test_interrupt_names_running_tests(self):
+        r = self.run_script(GOOD + """
+class Slow(unittest.TestCase):
+    def test_z(self):
+        time.sleep(0.7)
+        os.kill(os.getppid(), signal.SIGINT)
+        time.sleep(30)
+""", "--jobs", "2")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertRegex(r.stderr, r"止めたときに流していた。担当のプロセス \d（pid \d+）: __main__\.Slow\.test_z")
+
+    def test_warning_options_reach_workers(self):
+        body = GOOD + """
+import warnings
+class Warn(unittest.TestCase):
+    def test_w(self): warnings.warn("古い", UserWarning)
+"""
+        self.assertEqual(self.run_script(body, "--jobs", "2").returncode, 0)
+        r = self.run_script(body, "--jobs", "2", flags=("-W", "error::UserWarning"))
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("ERROR: test_w (", r.stderr)
+
     def test_unittest_arguments(self):
         r = self.run_script(GOOD, "-v", "--jobs", "2", "TA", "TB.test_1")
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -179,6 +252,12 @@ class Pure(unittest.TestCase):
         self.assertEqual(P.take_jobs(["-v", "--jobs", "3", "A.b"]), (3, ["-v", "A.b"]))
         self.assertEqual(P.take_jobs(["--jobs=1"]), (1, []))
         self.assertEqual(P.take_jobs(["-k", "x"]), (None, ["-k", "x"]))
+
+    def test_how_ended(self):
+        self.assertEqual(P.how_ended(0), "")
+        self.assertIn("終了コード 3", P.how_ended(3))
+        self.assertIn("SIGKILL", P.how_ended(-9))
+        self.assertIn("シグナル 40", P.how_ended(-40))  # 名前の無いリアルタイムシグナル
 
     def test_tally(self):
         self.assertEqual(P.tally(["a", "b", "b"], ["b", "a", "b"]), [])

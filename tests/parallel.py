@@ -10,6 +10,7 @@
   （git の設定などを読むテストがあるため。順に流すときと同じ）。
 - 渡したテストが 1 件ずつ返ってきたかを最後に照らす。足りない・多い・担当が途中で死んだときは、エラーにする
   （流れなかったテストがあるのに OK と出さないため）。
+- setUpClass・setUpModule は、渡すかたまりごとに走る（同じクラスが 2 つ以上の担当に分かれることがあるため）。
 """
 import collections
 import json
@@ -28,6 +29,7 @@ from pathlib import Path
 MAX_JOBS = 8          # 既定の上限（ほかの作業も動いているマシンを埋め尽くさない）
 SERIAL_UPTO = 20      # --jobs が無いとき、これ以下の件数なら分けない（担当を起こす方が高くつく）
 CHUNK = 4             # 1 回に渡す件数（同じクラスの続きだけ。大きくすると、最後に 1 つの担当だけが残りやすい）
+STALL = 120.0         # 担当から知らせがこの秒数来なければ、流しているテストの名前を出す（止めはしない）
 EXIT_WAIT = 30.0      # 流し終えた担当が終わるのを待つ秒数
 XDG = {"XDG_RUNTIME_DIR": "run", "XDG_STATE_HOME": "state", "XDG_CONFIG_HOME": "config",
        "XDG_DATA_HOME": "data", "XDG_CACHE_HOME": "cache"}
@@ -69,8 +71,20 @@ def flatten(suite):
 
 
 def load_index(module):
-    """{テストの id: テスト}（スクリプトの全部のテスト）。親と担当が、同じテストを id で指すため。"""
-    return {t.id(): t for t in flatten(unittest.defaultTestLoader.loadTestsFromModule(sys.modules[module]))}
+    """({テストの id: テスト}, 重なった id)（スクリプトの全部のテスト）。親と担当が、同じテストを id で指すため。"""
+    tests = list(flatten(unittest.defaultTestLoader.loadTestsFromModule(sys.modules[module])))
+    return {t.id(): t for t in tests}, clashes(tests)
+
+
+def clashes(tests):
+    """別のテストなのに同じ id のもの（関数の中で作った同じ名前のクラスなど）。id で渡すと片方しか流れない。
+    同じクラスの同じテストが 2 回あるだけ（A と A.test_x を両方指定したときなど）は数えない。"""
+    seen, bad = {}, set()
+    for t in tests:
+        first = seen.setdefault(t.id(), t)
+        if type(first) is not type(t) or vars(first) != vars(t):
+            bad.add(t.id())
+    return bad
 
 
 def chunks(tests, size=CHUNK, first=()):
@@ -85,6 +99,17 @@ def chunks(tests, size=CHUNK, first=()):
     rank = {m: i for i, m in enumerate(first)}
     out.sort(key=lambda c: rank.get(c[0], len(rank)))  # 同じ順位の中の並びは変わらない
     return [ids for _, ids in out]
+
+
+def how_ended(rc):
+    """終了コードの説明（0 なら空）。"""
+    if rc >= 0:
+        return f"終了コード {rc} で終わった" if rc else ""
+    try:
+        name = signal.Signals(-rc).name
+    except ValueError:  # リアルタイムシグナルの大部分には名前が無い
+        name = str(-rc)
+    return f"シグナル {name} で死んだ"
 
 
 def tally(want, got):
@@ -104,10 +129,18 @@ class Recorder(unittest.TestResult):
         super().__init__(**kw)
         self.send, self.log = send, log
         self.current, self.events = None, []
+        self.begin([])
+
+    def begin(self, ids):
+        """かたまりを流し始める。前のかたまりと同じクラスでも、setUpClass からやり直す（終わりに tearDownClass を済ませて
+        いるため。unittest は、直前のクラスと同じなら setUpClass を呼ばない）。"""
+        self._previousTestClass, self._moduleSetUpFailed = None, False
+        self.left, self.setup_ended = list(ids), False
 
     def startTest(self, test):
         super().startTest(test)
         self.current, self.events, self.t0 = test, [], time.perf_counter()
+        self.started(test)
         self.send({"start": test.id()})
 
     def stopTest(self, test):
@@ -115,6 +148,15 @@ class Recorder(unittest.TestResult):
         took = time.perf_counter() - self.t0
         self.send({"done": test.id(), "events": self.events, "time": took, "out": self.output()})
         self.current = None
+
+    def started(self, test):
+        if test.id() in self.left:
+            self.left.remove(test.id())
+
+    def not_run(self):
+        """setUpClass・setUpModule が失敗か SkipTest で終わったために、始まらなかったテストの id（unittest の決まりどおりで、
+        落としたのではない）。"""
+        return self.left if self.setup_ended else []
 
     def output(self):
         """前に読んだあとに標準出力・標準エラーに出たもの（テストの子のプロセスの分も）。"""
@@ -127,9 +169,11 @@ class Recorder(unittest.TestResult):
             self.events.append([kind, None if test is self.current else str(test), text])
         elif isinstance(test, unittest.TestCase):
             # startTest を呼ばずに飛ばす版の Python（3.12.1）でも、1 件に数える
+            self.started(test)
             self.send({"start": test.id()})
             self.send({"done": test.id(), "events": [[kind, None, text]], "time": 0.0, "out": self.output()})
-        else:  # setUpClass・setUpModule の失敗（テスト 1 件の結果ではない）
+        else:  # setUpClass・setUpModule などの失敗か SkipTest（テスト 1 件の結果ではない）
+            self.setup_ended |= str(test).startswith("setUp")
             self.send({"extra": [kind, str(test), text]})
 
     def addSuccess(self, test):
@@ -168,22 +212,23 @@ def worker(module, rfd, wfd):
 
     with os.fdopen(rfd, "rb") as tasks:
         conf = json.loads(tasks.readline())
-        index = load_index(module)
+        index, _ = load_index(module)
         with open(conf["log"], "rb") as log, warnings.catch_warnings():
             if conf["warnings"]:
                 warnings.simplefilter(conf["warnings"])
             res = Recorder(send, log)
             res.buffer, res.tb_locals = conf["buffer"], conf["tb_locals"]
-            send({"idle": True})
+            send({"idle": True, "not_run": []})
             for line in tasks:
-                suite = unittest.TestSuite()
-                for i in json.loads(line):
+                suite, ids = unittest.TestSuite(), json.loads(line)
+                for i in ids:
                     if i in index:
                         suite.addTest(index[i])
                     else:
                         send({"extra": ["error", i, "担当のプロセスにこのテストが無い\n"]})
+                res.begin(i for i in ids if i in index)
                 suite(res)
-                send({"idle": True})
+                send({"idle": True, "not_run": res.not_run()})
     os.close(wfd)  # 残ったスレッドなどで終われないときも、親が「流し終えた」と分かるように
 
 
@@ -232,6 +277,7 @@ class Result(unittest.TextTestResult):
 class Worker:
     def __init__(self, n, base, conf):
         self.n, self.ids, self.running, self.closed = n, [], None, False
+        self.heard = self.told = time.monotonic()  # 最後に知らせが来た・固まっていると出した時刻
         tmp, xdg = base / f"w{n}", base / f"x{n}"
         env = dict(os.environ, TMPDIR=str(tmp))
         for d in (tmp, xdg):
@@ -245,7 +291,8 @@ class Worker:
         try:
             with open(self.log, "ab") as log:
                 self.proc = subprocess.Popen(
-                    [sys.executable, os.path.abspath(sys.argv[0]), "--worker", str(child_r), str(child_w)], env=env,
+                    [sys.executable, *(f"-W{o}" for o in sys.warnoptions), os.path.abspath(sys.argv[0]),
+                     "--worker", str(child_r), str(child_w)], env=env,
                     stdin=subprocess.DEVNULL, stdout=log, stderr=log, pass_fds=(child_r, child_w))
         finally:
             os.close(child_r)
@@ -294,9 +341,11 @@ class Worker:
             self.proc.kill()
             self.proc.wait()
             return f"流し終えたのに {wait:.0f} 秒待っても終わらないので止めた"
-        if rc < 0:
-            return f"シグナル {signal.Signals(-rc).name} で死んだ"
-        return f"終了コード {rc} で終わった" if rc else ""
+        return how_ended(rc)
+
+    def doing(self):
+        now = time.monotonic()
+        return f"担当のプロセス {self.n}（pid {self.proc.pid}）: {self.running}（{now - self.heard:.0f} 秒）"
 
     def tail(self):
         return self.log.read_bytes()[-4000:].decode("utf-8", "replace")
@@ -312,7 +361,11 @@ class ParallelSuite:
         return len(self.tests)
 
     def __call__(self, result):
-        index = load_index(self.module)
+        index, bad = load_index(self.module)
+        bad = sorted((bad | clashes(self.tests)) & {t.id() for t in self.tests})
+        if bad:
+            result.addError(Named("テストの id の検査"), "同じ id の別のテストがある（分けて流すと片方しか流れない）。"
+                            "クラスの名前を変える:\n" + "\n".join(bad) + "\n")
         # 読み込めなかった名前（unittest が作る失敗のテスト）などは担当が知らないので、ここで流す
         for t in [t for t in self.tests if t.id() not in index]:
             if not result.shouldStop:
@@ -321,6 +374,7 @@ class ParallelSuite:
         queue, got = collections.deque(chunks(todo, first=self.first)), []
         base = Path(tempfile.mkdtemp(prefix="ckt-"))  # 短く（中に置く socket のパスは 104〜108 バイトまで）
         workers, sel = [], selectors.DefaultSelector()
+        self.extras = set()
         try:
             for n in range(min(self.jobs, len(queue))):
                 w = Worker(n, base, self.conf)
@@ -333,12 +387,22 @@ class ParallelSuite:
                 for w in sorted(ready | {w for w in live if w.proc.poll() is not None}, key=lambda w: w.n):
                     dead = w.proc.poll() is not None  # 読む前に見る（見たあとに書かれた分を落とさない）
                     msgs, eof = w.read()
+                    if msgs:
+                        w.heard = w.told = time.monotonic()
                     for m in msgs:
                         self.handle(w, m, index, queue, result, got)
                     if eof or dead:
                         sel.unregister(w.r)
                         live.discard(w)
                         self.finish(w, index, queue, result, got)
+                for w in live:
+                    if w.running and time.monotonic() - w.told > STALL:
+                        w.told = time.monotonic()
+                        sys.stderr.write(f"\nまだ終わらない。{w.doing()}\n")
+                        sys.stderr.flush()
+        except KeyboardInterrupt:
+            sys.stderr.write("".join(f"\n止めたときに流していた。{w.doing()}" for w in workers if w.running) + "\n")
+            raise
         finally:
             for w in workers:
                 w.close()
@@ -367,12 +431,16 @@ class ParallelSuite:
             result.take(index[m["done"]], m)
         elif "extra" in m:
             kind, name, text = m["extra"]
-            result.add(kind, Named(name), text)
-        elif queue and not result.shouldStop:
-            w.give(queue.popleft())
+            if (kind, name, text) not in self.extras:  # setUpClass の結果は、かたまりの数だけ来る。直列と同じく 1 回にする
+                self.extras.add((kind, name, text))
+                result.add(kind, Named(name), text)
         else:
+            got.extend(m["not_run"])
             w.ids = []
-            w.close()
+            if queue and not result.shouldStop:
+                w.give(queue.popleft())
+            else:
+                w.close()
 
     def finish(self, w, index, queue, result, got):
         """担当の管が閉じた。流し終えて普通に終わったのでなければ、エラーにする。"""
@@ -417,4 +485,9 @@ def main(module="__main__", first=()):
     if "-h" in rest or "--help" in rest:
         print(f"--jobs N   N 個のプロセスに分けて流す（1 なら分けない。既定は CPU の半分までで上限 {MAX_JOBS}、"
               f"{SERIAL_UPTO} 件以下なら 1）\n")
-    unittest.main(module=module, argv=[sys.argv[0]] + rest, verbosity=1, testRunner=runner_class(jobs, module, first))
+    res = unittest.main(module=module, argv=[sys.argv[0]] + rest, verbosity=1, exit=False,
+                        testRunner=runner_class(jobs, module, first)).result
+    # 3.12 からの unittest は、1 件も流れなければ、失敗があっても 5 で終わる（担当が全部すぐ死んだときなど）。失敗は必ず 1 にする
+    if not res.wasSuccessful():
+        sys.exit(1)
+    sys.exit(5 if sys.version_info >= (3, 12) and not res.testsRun and not res.skipped else 0)
