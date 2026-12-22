@@ -16,6 +16,7 @@ claude-roster fork dev-a dev-b     # dev-a の会話を分けて、新しい役�
 claude-roster new dev-c --cwd ~/work/dev-c --model sonnet   # 新しい会話の役割 dev-c を standby に開く（すぐ restart・sleep・wake が効く）
 claude-roster new dev-d --cwd ~/work/blog --config-dir ~/work/blog/.config   # 設定の置き場（CLAUDE_CONFIG_DIR）を指定して開く
 claude-roster rename dev-a dev-x   # 寝ている役割 dev-a を dev-x に付け替える（会話と ID はそのまま）
+claude-roster forget dev-a         # 寝ている役割 dev-a を名簿から消す（会話の記録などは残す）
 claude-roster reboot [--dry-run]   # kitty ごと起動し直して元に戻す（kitty の中の claude が自分で呼べる。全員が idle か、人の返事を待っているときだけ）
 claude-roster show [--from FILE]   # 名簿の中身
 ```
@@ -518,6 +519,36 @@ OLD のプロファイルの鍵をほかの役割と共有している（`dev.b`
 名簿のロックは待ちの上限つき（`CLAUDE_ROSTER_RENAME_LOCK_WAIT`、既定 10 秒）で取り、最後まで持つ。下の置き場のロック（relay・
 claude-waits・ワークシート・プロファイルの台帳）は入れ子にせず、1 つずつ短く持つ。relay・claude-waits・ワークシートは名簿と
 同じ上限で待つ（プロファイルの台帳のロックは claude-browser と同じく上限なしで待つ）。kitty の役割はロックを取ってから読む。kitty へは書かない（ls で読むだけ）。
+
+## forget
+
+`claude-roster forget ROLE [--json] [--dry-run]`
+
+もう使わない役割を名簿から消す。寝かせた役割は、期限も手の `save` も見ずに名簿に残り続けるので、片付ける手段が要るため。
+**寝ている役割だけ**を受け付ける。動いている役割は `claude-roster sleep ROLE` → `claude-roster forget ROLE`。
+
+断る（exit 3。何も変えない）:
+
+- 名簿に無い・名簿が無い。
+- 動いている（kitty に印のペインがある・その ID の claude か claude-wait が動いている・`claude-state` の生きている記録がある。rename と同じ見方）。
+- 寝ている印が無い（ペインが無いだけ）。落ちた・誤って閉じただけかもしれないので、先に `claude-roster sleep ROLE` で印を付ける
+  （ペインの無い役割には印だけが付く）。
+- 付け替えの途中（`rename` の控えにその名前がある）・`reboot` の最中。
+
+名簿が読めない・ロックを取れないときは exit 1（rename と同じ）。
+
+消すのは名簿の項目だけ: `sessions`、タブの `roles` と `rows`（空になったタブも。統括のタブは残す）、`leads` のその役割の行と、
+その役割を統括にしている行、ほかの項目の `dup_of`。ほかの役割の `forked_from` は残す（分けた側が元の会話の ID を名乗るのを
+見分けるのに使う）。書く前に、消したあとの名簿が読める形かを確認する。前の名簿は世代の控え（`roster.json.1` …）に残る。
+
+消さないもの: 会話の記録・`claude-browser` のプロファイル・relay の受信箱・claude-waits の待ち・ワークシート・設定ファイル。残っているものと、
+設定の中で名前が書いてあるキーを注意に出す。**同じ名前で `new`・`fork` すると、新しい役割がそれを引き継ぐ。**
+
+出力には、会話を手で開き直す 1 行（`cd <フォルダ> && [env CLAUDE_CONFIG_DIR=<置き場>] claude --resume <ID>`）を出す。
+`--json` なら、人の行は標準エラーへ回し、標準出力に JSON を 1 行:
+`{"ok", "dry_run", "role", "session_id", "cwd", "config_dir", "reopen", "notes"}`。
+
+`restore`（`--from` なし）と `wake` は、名簿のロックを取ってから名簿を読み直すので、待っている間に消された役割を開かない。
 
 ## 設定
 

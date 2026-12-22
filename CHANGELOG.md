@@ -6,12 +6,17 @@
 
 ## [Unreleased]
 
+### 追加
+
+- `claude-roster forget ROLE [--json] [--dry-run]`: 寝ている役割を名簿から消す。寝かせた役割は期限も手の `save` も見ずに残り続け、消すには名簿の JSON を手で直すしかなかったため。消すのは名簿の項目だけ（タブ・段組み・`leads` の行も）で、会話の記録・プロファイル・relay の受信箱・claude-waits の待ち・ワークシートは残し、残っているものと、設定ファイルに名前が書いてある所を注意に出す（同じ名前で `new`・`fork` すると引き継ぐ）。会話を開き直す 1 行（`claude --resume`）も出す。動いている役割・寝ている印の無い役割・`rename` の途中・`reboot` の最中は断る（[docs/roster.md](docs/roster.md#forget)）。
+
 ### 変更
 
 - `claude-browser login wait`（macOS だけ）: ログインを頼むとき、Chrome を前に出すようにした。**入力先も Chrome に移る**（ログインのあとも kitty には戻さない）。macOS には「常に最前面」が無く、Chrome が kitty の後ろに隠れたまま、頼まれたことに気づけなかったため。前に出すのは 1 回の `wait` で 1 回だけ。`login check`・`open`・`show`・`move` と、Linux の動きは変わらない（[docs/browser-login.md](docs/browser-login.md#wait)）。
 
 ### 修正
 
+- `claude-roster` の `restore`（`--from` なし）と `wake`: 名簿のロックを取ってから名簿を読み直すようにした。ほかの命令が名簿を書き終わるのを待つ間に、名簿から消えた・名前の変わった役割を、前に読んだ名簿で開くことがあったため。
 - `claude-mode`: モードの色が、名前の一部が同じ別の役割のペイン（`dev` を塗るときの `dev-2` など）にも付くことがあったのを直した。`claude-state` の記録が無いペインを `kitten @ set-colors --match var:role=<役割>` で当てていて、kitty がこれを正規表現の部分一致で比べるため。`kitten @ ls` で役割の名前がちょうど同じペインを探し、id で当てる（[docs/mode.md](docs/mode.md)）。
 - `claude-roster` が作るセッションファイル: 名前に括弧かバックスラッシュを含む役割の `focus_matching_window` が、kitty の検索式として読めなかったのを直した。ほかの名前の行は変わらない。
 

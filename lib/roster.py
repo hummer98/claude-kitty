@@ -1469,6 +1469,38 @@ def config_mentions(data, role, path=""):
     return out
 
 
+# ---- forget -----------------------------------------------------------------
+
+def forget_roster(roster, role):
+    """名簿から role を消した名簿を返す（書き換える）。sessions の項目・tabs の roles と rows・leads の role の行と、
+    role を統括にしている行・ほかの項目の dup_of。空になったタブは消す（段組みのあるタブ = 統括のタブは残す）。
+    ほかの項目の forked_from は残す（分けた側が、起動の直後に元の会話の ID を名乗るのを見分けるのに使うため）。"""
+    roster["sessions"].pop(role, None)
+    for e in roster["sessions"].values():
+        if e.get("dup_of") == role:
+            e.pop("dup_of")
+    for t in roster.get("tabs", []):
+        t["roles"] = [r for r in t.get("roles", []) if r != role]
+        if isinstance(t.get("rows"), list):
+            t["rows"] = _remove_role(t["rows"], role)
+    roster["tabs"] = [t for t in roster.get("tabs", []) if t.get("roles") or "rows" in t]
+    if isinstance(roster.get("leads"), dict):
+        roster["leads"] = {r: v for r, v in roster["leads"].items() if role not in (r, v)}
+    return roster
+
+
+def reopen_command(entry, claude=None):
+    """名簿の項目の会話を、手で開き直す 1 行（会話の ID が無ければ None）。claude: 設定の roster.claude の包み。"""
+    sid = (entry or {}).get("session_id")
+    if not sid:
+        return None
+    cmd = [claude or "claude", "--resume", sid]
+    if entry.get("config_dir"):
+        cmd = ["env", f"CLAUDE_CONFIG_DIR={entry['config_dir']}"] + cmd
+    line = shlex.join(cmd)
+    return f"cd {shlex.quote(entry['cwd'])} && {line}" if entry.get("cwd") else line
+
+
 # ---- sleep / wake ----------------------------------------------------------
 
 def sleep_refusal(role, left, pinned, entry, pane, session_json, state_word, force=False, leads=()):
