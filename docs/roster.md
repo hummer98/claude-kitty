@@ -14,6 +14,8 @@ claude-roster sleep dev-a          # 1 人を寝かせる（claude を止めて�
 claude-roster wake dev-a           # 寝かせた役割を開き直し、同じ会話を resume する
 claude-roster fork dev-a dev-b     # dev-a の会話を分けて、新しい役割 dev-b のペインで開く（dev-a はそのまま）
 claude-roster new dev-c --cwd ~/work/dev-c --model sonnet   # 新しい会話の役割 dev-c を standby に開く（すぐ restart・sleep・wake が効く）
+claude-roster new dev-d --cwd ~/work/blog --config-dir ~/work/blog/.config   # 設定の置き場（CLAUDE_CONFIG_DIR）を指定して開く
+claude-roster rename dev-a dev-x   # 寝ている役割 dev-a を dev-x に付け替える（会話と ID はそのまま）
 claude-roster reboot [--dry-run]   # kitty ごと起動し直して元に戻す（kitty の中の claude が自分で呼べる。全員が idle か、人の返事を待っているときだけ）
 claude-roster show [--from FILE]   # 名簿の中身
 ```
@@ -401,7 +403,7 @@ NEW は claude-wait から開いていないので、そのままでは `restart
 
 ## new
 
-`claude-roster new ROLE --cwd DIR [--model M] [--prompt TEXT | --prompt-file FILE] [--json] [--dry-run] [--force]`
+`claude-roster new ROLE --cwd DIR [--config-dir CDIR] [--model M] [--prompt TEXT | --prompt-file FILE] [--json] [--dry-run] [--force]`
 
 新しい会話（新しいセッション ID）の役割 ROLE を、DIR で standby のタブに開く。fork と違って元の会話は持たない。
 ペインは restore・wake と同じく claude-wait から開くので、**開いた直後から `restart`・`sleep`・`wake` が効く**。
@@ -410,6 +412,7 @@ NEW は claude-wait から開いていないので、そのままでは `restart
    寝ている役割なら「`claude-roster wake ROLE`。新しい会話にするなら、起こしてから /clear」と案内する）・統括（`view.left`）と同じ名前
    （統括を standby に開くと並べ方の前提が崩れる）・設定の `roster.ignore` にある（保存が名簿に載せないので）。
    DIR が無い・フォルダでない・名前に制御文字がある（**フォルダは作らない**。CLAUDE.md や `.claude/settings.json` も先に用意しておく）。
+   `--config-dir` の CDIR が無い・フォルダでない・名前に制御文字がある（置き場も作らない）。
    作った ID がどこかで開かれている（uuid4 なので実際には起きない）。
 2. exit 1: `--cwd` が無い（呼ぶ側のいまのフォルダを既定にすると、呼んだ役割と同じフォルダで開く取り違えになるため、何を足せばよいかを
    文で返す）・最初の文の誤り（fork と同じ規則）・kitty が無い・`kitten @ launch` の失敗。
@@ -420,15 +423,21 @@ NEW は claude-wait から開いていないので、そのままでは `restart
    `bash -lic 'claude-wait ROLE ID [--model M] --new [--prompt-file F]'` を開く（`--var role=ROLE --cwd DIR`）。設定の `roster.claude` が
    DIR に当たれば、restore と同じく `CLAUDE_WAIT_CLAUDE` で渡す。モデルは `--model`、無ければ設定の `roster.models[ROLE]`、
    どちらも無ければ付けない（claude がフォルダの settings か既定で決める）。
+   `--config-dir CDIR` を付けると、`env CLAUDE_CONFIG_DIR=CDIR claude-wait …` で開き（restore・wake と同じ形）、名簿の項目に
+   `config_dir` を書く。restart・sleep → wake・restore も同じ置き場で開き、claude-wait は会話記録の有無と同じ ID が動いているかを
+   その置き場で見る。CDIR の `~` と相対パスは絶対パスに直す（相対パスは呼んだシェルのいまのフォルダから。`--cwd` からではない）。空の CDIR は断る（exit 3）。既定の置き場（`~/.claude`）を指定したときは付けない（save と同じ形。そのため kitty の環境に別の `CLAUDE_CONFIG_DIR` があると、そちらで起きる）。
+   付けなければ今までどおり（kitty の環境の置き場）。`roster.claude` の包みと一緒なら両方を渡し、包みが中で置き場を決め直すときは
+   包みの決めたほうが効く（new は包みの中を見ない。claude-wait の会話記録の確認は CDIR を見たまま）。
 5. 開いたらすぐ名簿に足す（standby のタブ。ID を先に決めているので `session_id` も書く。`absent_since` は付けない）。名簿のファイルが
    無ければ書かず、「claude-roster save で載せる」と出す。名簿のロックは開く前から書き終わりまで持つ。
-6. 最大 15 秒（`CLAUDE_ROSTER_NEW_WAIT`）、そのペインで ID の claude が動き出すのを待つ（`~/.claude/sessions` の記録）。
-   見えなくても exit 0（DIR が別の `CLAUDE_CONFIG_DIR` を使うと見えないことがある。次の save がペインから拾う）。
-7. 出力: 計画の行（完全な ID・フォルダ・モデル・最初の文の頭・打つ命令）、`開いた: ROLE（window N。名簿に足した）`、
+6. 最大 15 秒（`CLAUDE_ROSTER_NEW_WAIT`）、そのペインで ID の claude が動き出すのを待つ（`~/.claude/sessions` と、`--config-dir` を
+   付けたときはその置き場の `sessions` の記録）。見えなくても exit 0（DIR が別の `CLAUDE_CONFIG_DIR` を使うと見えないことがある。
+   次の save がペインから拾う）。
+7. 出力: 計画の行（完全な ID・フォルダ・モデル・設定の置き場（`--config-dir` のとき）・最初の文の頭・打つ命令）、`開いた: ROLE（window N。名簿に足した）`、
    `セッション ID: <ID>（claude の起動を確認した | N 秒で見えなかった。ペインを見る）`。
    `--json` なら、人の行は標準エラーへ回し、成功したときだけ標準出力に JSON を 1 行:
    `{"ok", "dry_run", "role", "session_id", "window_id", "cwd", "model", "tab", "confirmed", "roster", "same_cwd", "prompt", "prompt_delivered"}`
-   （`window_id` は `kitten @ launch` の出力が数字でなければ `null`。`roster` は `added`／`none`。`prompt_delivered` は文なしなら `null`）。
+   （`--config-dir` を付けたときだけ `config_dir` も。既定の置き場を指定したときは `null`。`window_id` は `kitten @ launch` の出力が数字でなければ `null`。`roster` は `added`／`none`。`prompt_delivered` は文なしなら `null`）。
    断り・失敗は、ほかの命令と同じく終了コードと標準エラーの文だけ。
 
 最初の 1 通: `--prompt TEXT` か `--prompt-file FILE`（fork と同じ規則）。new は文を `$XDG_RUNTIME_DIR/claude-wait/<ID>.prompt`（本人だけ）に
@@ -446,6 +455,69 @@ claude-wait の `--new`: 最初の 1 回だけ `--session-id` で新しく始め
 置き場が分からない（`roster.claude` の包みで開いていて `CLAUDE_CONFIG_DIR` が無いなど）・置き場かその下のフォルダのどれかを
 読めないときは `--resume` のまま。`--new` の最初の 1 回でない始め直しのときは「会話記録が無いので、同じ ID で新しく始めます」と 1 行出し、
 claude がすぐ（5 秒以内に）0 でない値で終わったら（会話記録のある ID として断られた形）、`--resume` でもう一度開く。
+
+## rename
+
+`claude-roster rename OLD NEW [--sweep] [--json] [--dry-run]`、`claude-roster rename --abandon`
+
+寝ている役割（名簿にあり、ペインも claude も無い）OLD の名前を NEW に付け替える。会話とセッション ID はそのまま。
+動いている役割は付け替えない（kitty の印・claude-state の記録・作業中の hook と競り合うため）。動いているなら 3 手で:
+`claude-roster sleep OLD` → `claude-roster rename OLD NEW` → `claude-roster wake NEW`。wake で開き直すと、claude-wait の引数・
+ペインの印と題が NEW になる。名簿の `name`（Claude Code のセッション名）は書き換えないので、wake のとき claude-wait が
+「/rename NEW と打って」と案内する（設定の `state.session_title` が有効なら、開いたときに hook がセッション名を NEW にそろえる）。
+
+付け替えるもの:
+
+- 名簿: sessions の鍵、タブの roles と段組み（rows）、leads の鍵と値、ほかの項目の `forked_from.role`・`dup_of`。
+- relay: `inbox/OLD/`・`delivered/OLD/`・`wake/OLD/<ID>.json`（中の role 欄も）・`wake/OLD.pending.json`・`wake/OLD.sent.json` を NEW の側へ。
+- claude-waits: 持ち主が OLD の待ちの role と、宛先が OLD の届け残り（outbox の owner）。
+- ワークシート: 期限内のものの役割（meta の role）。
+- claude-browser: プロファイルのフォルダ `role-OLD` と台帳の鍵（runtime の残りの記録は消す。次に開くとき作り直す）。
+
+付け替えないもの（該当があれば「注意」に出す）: 設定ファイル（OLD が書いてあるキーの名前を出す）・名簿の世代の控え
+（`roster.json.1` …。`restore --from` で古い世代を開くと OLD で開く）・作業フォルダ・履歴（ログ）・外のツールの記録・文書。
+
+断る（exit 3。何も変えない）:
+
+1. NEW が使えない名前（英数字とハイフン。先頭は英数字）・OLD と同じ・大文字と小文字だけが違う（プロファイルの鍵が同じになる）。
+2. NEW がもう使われている: 名簿・kitty のペイン・claude-state の記録・relay の未読の受信箱と動いているセッションの起こす記録・
+   持ち主が NEW の動いている待ち・プロファイル `role-NEW`（届いて渡した履歴の `delivered/NEW` だけなら断らない）。
+   名簿と kitty のほかの役割と、名前の小文字かプロファイルの鍵（`role-<名前>` を小文字にし、英数字と `-` `_` 以外を落としたもの。
+   `dev.b` と `devb` は同じ鍵）が重なる。
+3. OLD か NEW が統括（`view.left`）・`roster.ignore` にある。OLD が `view.leads`・`view.pinned` にある（先に設定を NEW に直す）。
+4. OLD が動いている: kitty に OLD の印のペインがある・その ID の claude か claude-wait が動いている・role が OLD の生きている
+   claude-state の記録がある。文に上の 3 手を出す。
+5. 設定の `relay.receivers` に OLD があって NEW が無い（付け替えると relay を受け取れなくなる。先に NEW を足す）。
+6. reboot の最中。
+7. ガード（`guard_hook`）の起動の記録の owner か coop の with が OLD で、そのゲームが動いている。
+8. OLD が名簿に無い（全部済んだあとの打ち直しもこれで断る）。OLD の claude-browser の Chrome が動いている（先に `claude-browser close`）。
+
+続きから: 付け替えを始める前に名簿の置き場に控え `rename.pending.json`（OLD・NEW・ID）を書き、全部済んだら消す。途中で
+失敗したら（exit 1。ロックの時間切れも）、同じ命令を打ち直すと、済んだ所を飛ばして残りを移す。
+
+- 違う付け替えの控えが残っているときは断り、終わっていない付け替えの命令を出す。控えがある間は、`new`・`fork` も控えの
+  OLD・NEW の名前では開かない。
+- 打ち直しでも、名簿に OLD と NEW の両方がいる・名簿の OLD（OLD がいなければ NEW）の会話の ID が控えと違う、なら断る
+  （NEW の項目を上書きしない・無関係な役割を吸い込まない）。途中で `wake NEW` していたら、`sleep NEW` → 同じ rename を案内する。
+- 同じ名前のファイルが NEW の側にもあれば、中身が同じなら OLD の側を消す。中身が違うもの・プロファイルのフォルダや台帳の鍵が
+  両方にあるものは、打ち直しでは片付かないので、両方のパスを出して exit 1。手でどちらかを消すか移してから打ち直す。
+- やめるときは `claude-roster rename --abandon`: 控えを消すだけで、この命令は何も移さない。いまの状態（名簿にどちらがいるか、
+  OLD と NEW のそれぞれに relay・待ち・ワークシート・プロファイルの何が残っているか）を出す。名簿が読めなくても控えは消せる
+  （状態は出せる分だけ）。名簿に NEW がいれば、relay・待ち・ワークシートの残りは `--sweep` で移せる。プロファイルは `--sweep` では
+  移らないので、OLD の側に残っていれば手で移すか、もう一度 `rename OLD NEW` を打つ。
+- フォルダか台帳の鍵の片方でも衝突していれば、プロファイルはフォルダも台帳も runtime の記録も動かさない。
+
+OLD のプロファイルの鍵をほかの役割と共有している（`dev.b` と `devb`）ときは、そのプロファイルは移さず・消さず、注意に出す
+（NEW の claude-browser は新しいプロファイルで開く）。Chrome が動いているかも、そのときは見ない。
+
+`--sweep`: 付け替えのあと（名簿に NEW がいて OLD がいない）に OLD 宛てに届いた残り（relay・待ち・ワークシート）を NEW へ移すだけ。
+名簿とプロファイルは触らない。設定の `relay.receivers` から OLD を外すまでは、OLD 宛ての relay が届きうる。
+
+`--dry-run` は何も変えずに、移すものの数を出す。`--json` は成功したときだけ標準出力に 1 行
+`{"ok", "dry_run", "old", "new", "session_id", "resumed", "sweep", "moved", "notes"}`（人の行は標準エラー）。
+名簿のロックは待ちの上限つき（`CLAUDE_ROSTER_RENAME_LOCK_WAIT`、既定 10 秒）で取り、最後まで持つ。下の置き場のロック（relay・
+claude-waits・ワークシート・プロファイルの台帳）は入れ子にせず、1 つずつ短く持つ。relay・claude-waits・ワークシートは名簿と
+同じ上限で待つ（プロファイルの台帳のロックは claude-browser と同じく上限なしで待つ）。kitty の役割はロックを取ってから読む。kitty へは書かない（ls で読むだけ）。
 
 ## 設定
 

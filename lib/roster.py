@@ -1346,13 +1346,26 @@ def same_cwd_note(role, cwd, roles):
             "（同じフォルダの設定・メモリ・会話記録の置き場を使う）")
 
 
-def new_entry(role, sid, cwd, model, model_source, window_id):
+def new_config_dir_refusal(cdir, isdir=os.path.isdir):
+    """new の --config-dir（設定の置き場）が使えないなら理由（置き場は作らない）。"""
+    if has_control(cdir):
+        return f"設定の置き場の名前に制御文字がある: {cdir!r}"
+    if not isdir(cdir):
+        return f"設定の置き場が無い（かフォルダでない）: {cdir}（new は置き場を作らないので、先に用意する）"
+    return None
+
+
+def new_entry(role, sid, cwd, model, model_source, window_id, config_dir=None):
     """名簿に足す新しい会話の役割の項目。ID は new が先に決めるので最初から書く。
 
-    absent_since は付けない（ペインはあるので。付けると、次の save の前に kitty が落ちたとき restore が飛ばす）。"""
-    return {"session_id": sid, "cwd": cwd, "name": role, "kind": None, "status": None, "state": "waiting",
-            "pid": None, "model": model, "model_source": model_source if model else None,
-            "window_id": window_id, "tab": STANDBY}
+    absent_since は付けない（ペインはあるので。付けると、次の save の前に kitty が落ちたとき restore が飛ばす）。
+    config_dir（--config-dir）は付けたときだけ書く（restore・wake・restart が同じ置き場で開くため。save と同じ形）。"""
+    e = {"session_id": sid, "cwd": cwd, "name": role, "kind": None, "status": None, "state": "waiting",
+         "pid": None, "model": model, "model_source": model_source if model else None,
+         "window_id": window_id, "tab": STANDBY}
+    if config_dir:
+        e["config_dir"] = config_dir
+    return e
 
 
 def launched_window_id(stdout):
@@ -1361,10 +1374,13 @@ def launched_window_id(stdout):
     return int(t) if t.isdigit() else None
 
 
-def new_plan_lines(role, sid, cwd, model, note, prompt, shown, dry_run):
-    """new の計画の人の行。shown: 見せる kitten @ の引数（最初の文のファイルは置き換え済み）。"""
+def new_plan_lines(role, sid, cwd, model, note, prompt, shown, dry_run, config_dir=None):
+    """new の計画の人の行。shown: 見せる kitten @ の引数（最初の文のファイルは置き換え済み）。
+    config_dir: --config-dir の置き場（付けたときだけ 1 行出す）。"""
     head = f"{role}: 新しい会話 {sid} を {cwd} / モデル {model or '既定'} で standby に開く"
     lines = [head + ("（--dry-run なので ID は仮。実行のときに作り直す）" if dry_run else "")]
+    if config_dir:
+        lines.append(f"  設定の置き場: {config_dir}（CLAUDE_CONFIG_DIR）")
     if note:
         lines.append("  " + note)
     if prompt is not None:
@@ -1373,6 +1389,79 @@ def new_plan_lines(role, sid, cwd, model, note, prompt, shown, dry_run):
         lines.append(f"  最初の文: {ps[0][:60]}{more}（{len(prompt)} 文字、{len(ps)} 行）")
     lines.append("  kitten @ " + shlex.join(shown))
     return lines
+
+
+# ---- rename -----------------------------------------------------------------
+
+def rename_name_refusal(old, new, left, ignore, leads=(), pinned=()):
+    """名前だけで決まる rename の断り（理由）。よければ None。
+
+    NEW は fork・new と同じ形。大文字と小文字だけが違う付け替えは断る（claude-browser のプロファイルの鍵が同じになり、
+    大文字小文字を分けないファイルシステムではフォルダが重なるため）。統括（view.left）・roster.ignore は OLD も NEW も
+    断る。OLD が view.leads・view.pinned にあるときも断る（設定が OLD を指したままになるので、先に設定を直してもらう）。"""
+    if not valid_role(old):
+        return f"名前が使えない: {old!r}"
+    if not isinstance(new, str) or not FORK_ROLE_RE.match(new):
+        return f"名前が使えない: {new!r}（英数字とハイフン。先頭は英数字）"
+    if old == new:
+        return "OLD と NEW が同じ"
+    if old.lower() == new.lower():
+        return f"{old} と {new} は大文字と小文字だけが違う（プロファイルの鍵が同じになるので付け替えない）"
+    for r in (old, new):
+        if r == left:
+            return f"{r} は統括（view.left）の名前なので、rename では付け替えない"
+        if r in (ignore or ()):
+            return f"{r} は roster.ignore にあるので、rename では付け替えない"
+    for key, names in (("view.leads", leads), ("view.pinned", pinned)):
+        if old in (names or ()):
+            return f"{old} は設定の {key} にある（先に設定の {key} を {new} に直してから）"
+    return None
+
+
+def rename_roster(roster, old, new):
+    """名簿の役割 OLD を NEW に付け替えた名簿を返す（書き換える）。sessions の鍵（順は保つ）・tabs の roles と rows・
+    leads の鍵と値・ほかの項目の forked_from.role と dup_of。項目の name（Claude Code のセッション名）は書き換えない
+    （次に開くとき、claude-wait の /rename の案内と state.session_title が NEW にそろえる）。NEW が名簿にいれば ValueError。"""
+    sess = roster["sessions"]
+    if new in sess:
+        # 最後の守り: 同じ鍵に上書きすると、NEW の項目（会話の ID ごと）が名簿から消える
+        raise ValueError(f"名簿に {new} がもういる（付け替えると {new} の項目を失う）")
+    roster["sessions"] = {(new if r == old else r): e for r, e in sess.items()}
+    for e in roster["sessions"].values():
+        ff = e.get("forked_from")
+        if isinstance(ff, dict) and ff.get("role") == old:
+            e["forked_from"] = dict(ff, role=new)
+        if e.get("dup_of") == old:
+            e["dup_of"] = new
+    for t in roster.get("tabs", []):
+        t["roles"] = [new if r == old else r for r in t.get("roles", [])]
+        if isinstance(t.get("rows"), list):
+            t["rows"] = [[new if r == old else r for r in row] for row in t["rows"]]
+    if isinstance(roster.get("leads"), dict):
+        roster["leads"] = {(new if r == old else r): (new if v == old else v) for r, v in roster["leads"].items()}
+    return roster
+
+
+def config_mentions(data, role, path=""):
+    """設定（JSON）の中で、役割の名前 role が書いてある所（"relay.receivers"・"roster.models" のようなキーの道）。
+    値が role の文字列・role を含むリスト・role を鍵にした辞書を拾う（設定は書き換えないので、注意に出すだけ）。"""
+    out = []
+    if isinstance(data, dict):
+        for k, v in data.items():
+            p = f"{path}.{k}" if path else str(k)
+            if k == role and p not in out:
+                out.append(path or str(k))
+            out += [x for x in config_mentions(v, role, p) if x not in out]
+    elif isinstance(data, list):
+        for v in data:
+            if v == role:
+                if path not in out:
+                    out.append(path)
+            else:
+                out += [x for x in config_mentions(v, role, path) if x not in out]
+    elif data == role and path:
+        out.append(path)
+    return out
 
 
 # ---- sleep / wake ----------------------------------------------------------
