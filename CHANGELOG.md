@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+### 変更
+
+- `claude-browser login wait`（macOS だけ）: ログインを頼むとき、Chrome を前に出すようにした。**入力先も Chrome に移る**（ログインのあとも kitty には戻さない）。macOS には「常に最前面」が無く、Chrome が kitty の後ろに隠れたまま、頼まれたことに気づけなかったため。前に出すのは 1 回の `wait` で 1 回だけ。`login check`・`open`・`show`・`move` と、Linux の動きは変わらない（[docs/browser-login.md](docs/browser-login.md#wait)）。
+
 ### 修正
 
 - `claude-mode`: モードの色が、名前の一部が同じ別の役割のペイン（`dev` を塗るときの `dev-2` など）にも付くことがあったのを直した。`claude-state` の記録が無いペインを `kitten @ set-colors --match var:role=<役割>` で当てていて、kitty がこれを正規表現の部分一致で比べるため。`kitten @ ls` で役割の名前がちょうど同じペインを探し、id で当てる（[docs/mode.md](docs/mode.md)）。

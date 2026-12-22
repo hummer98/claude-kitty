@@ -88,7 +88,7 @@ claude-kitty doctor                       # kitty のペインで。NG が無け
 
 | 使える | 試験的（動くはずだが未確認） | 使えない |
 |---|---|---|
-| `claude-view` の並べ替え、`claude-kitty` の起動、`claude-browser` の open・shot・url・close、`claude-show` の画像、`claude-guard`・`claude-lang-check`・`claude-session-stats`、`claude-kitty doctor` | `claude-state` の色と `claude-state watch`（launchd）、`claude-wait`、`claude-roster`、`view.guard`（`lsappinfo`）、`claude-browser` の重ね置き（CoreGraphics + CDP。「常に最前面」は無く、前に出すのは `--focus browser` のときだけ。置けなければ普通の窓で開く） | 仮想デスクトップへの移動・最大化（`kitty.desktop`・`kitty.maximize`）、窓の「常に最前面」、systemd のユニット（代わりに launchd） |
+| `claude-view` の並べ替え、`claude-kitty` の起動、`claude-browser` の open・shot・url・close、`claude-show` の画像、`claude-guard`・`claude-lang-check`・`claude-session-stats`、`claude-kitty doctor` | `claude-state` の色と `claude-state watch`（launchd）、`claude-wait`、`claude-roster`、`view.guard`（`lsappinfo`）、`claude-browser` の重ね置き（CoreGraphics + CDP。「常に最前面」は無く、前に出すのは `--focus browser` のときと `login wait` が頼むときだけ。置けなければ普通の窓で開く） | 仮想デスクトップへの移動・最大化（`kitty.desktop`・`kitty.maximize`）、窓の「常に最前面」、systemd のユニット（代わりに launchd） |
 
 ## claude-kitty
 

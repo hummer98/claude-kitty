@@ -338,6 +338,7 @@ class Cli(BrowserTmp):
         self.b.chrome_port = lambda key: 9222
         self.b.mark_waiting = lambda on, env=None, **kw: self.marks.append(on)
         self.b.login_history = lambda port, target_id: []  # 本物の node・CDP に届かないように
+        self.real_front = self.b.bring_to_front
         self.b.bring_to_front = lambda key, st, target, coop: (self.fronts.append((target["id"], coop)), None)[1]
         self.b.show_allowed = lambda env: (True, None, None)
         self.b.caller_alive_check = lambda: (lambda: True)
@@ -494,11 +495,45 @@ class Cli(BrowserTmp):
                 self.b.cmd_login_wait(argparse.Namespace(timeout=bad), "role-a")
 
 
+class FrontOncePerWait(Cli):
+    """1 回の login wait で Chrome を前に出す回数（macOS は 1 回、Linux は 0 回）。タブが移っても出し直さない。"""
+
+    def fronts_in_wait(self, mac):
+        calls = []
+
+        def node(port, *a, check=True):
+            calls.append(a)
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+        self.b.bring_to_front = self.real_front
+        self.b.node = node
+        self.b.is_mac = lambda: mac
+        self.b.kwin_active_window = lambda: None
+        self.b.own_window_id = lambda: None
+        login = page("T", "https://app.example.com/login", probe(pw=1))
+        idp = page("P", "https://accounts.google.com/signin", probe(user=1))
+        app = page("T", "https://app.example.com/")
+        self.pages([login], [app, idp], [app, idp], [app], [login], [app], [app])
+        self.wait()
+        self.check()
+        return [c for c in calls if c[0] == "front"]
+
+    def test_mac_once(self):
+        self.assertEqual(self.fronts_in_wait(True), [("front", "T")])
+
+    def test_linux_never(self):
+        self.assertEqual(self.fronts_in_wait(False), [])
+
+
 class BringToFront(BrowserTmp):
     def setUp(self):
         super().setUp()
         self.calls = []
-        self.b.node = lambda port, *a, check=True: self.calls.append(("node", a))
+        self.front_rc = 0
+
+        def node(port, *a, check=True):
+            self.calls.append(("node", a))
+            return types.SimpleNamespace(returncode=self.front_rc if a[0] == "front" else 0, stdout="", stderr="cdp: boom")
+        self.b.node = node
         self.b.kwin_active_window = lambda: (self.calls.append(("active",)), "K1")[1]
         self.b.kwin_restore_active = lambda wid, cls: self.calls.append(("restore", wid, cls))
         self.b.ACTIVATE_SETTLE = 0
@@ -533,10 +568,50 @@ class BringToFront(BrowserTmp):
         self.b.own_window_id = lambda: None
         self.assertEqual(self.run_(False), ["active", "node", "restore"])
 
-    def test_mac_warns_and_does_not_call_kwin(self):
+    def node_calls(self, name):
+        return [c[1] for c in self.calls if c[0] == "node" and c[1][0] == name]
+
+    def test_mac_brings_chrome_to_front_once_at_the_end(self):
         self.b.is_mac = lambda: True
-        self.assertEqual(self.run_(False), ["node", "prepare", "place"])
-        self.assertIn("macOS", self.err.getvalue())
+        self.assertEqual(self.run_(False), ["node", "prepare", "place", "node"])  # KWin は呼ばない
+        self.assertEqual(self.calls[-1], ("node", ("front", "T")))
+        self.assertEqual(len(self.node_calls("front")), 1)
+        self.assertIn("入力先も Chrome に移る", self.err.getvalue())
+        self.assertNotIn("隠れている", self.err.getvalue())
+
+    def test_mac_front_does_not_depend_on_placement(self):
+        self.b.is_mac = lambda: True
+
+        def fail(st, *prep):
+            raise SystemExit(1)
+        for name, setup in (("置けない", lambda: setattr(self.b, "placement", fail)),
+                            ("kitty の外", lambda: setattr(self.b, "own_window_id", lambda: None))):
+            with self.subTest(name):
+                self.calls.clear()
+                setup()
+                self.run_(True)
+                self.assertEqual(self.node_calls("front"), [("front", "T")])
+
+    def test_mac_front_failure_is_one_line(self):
+        self.b.is_mac = lambda: True
+        self.front_rc = 1
+        self.run_(True)
+        lines = [x for x in self.err.getvalue().splitlines() if "前に出せなかった" in x]
+        self.assertEqual(len(lines), 1)
+        self.assertIn("cdp: boom", lines[0])
+
+    def test_linux_never_sends_front(self):
+        for front in (False, True):
+            self.run_(front)
+        self.assertEqual(self.node_calls("front"), [])
+
+    def test_mac_restore_does_not_send_front(self):
+        self.b.is_mac = lambda: True
+        self.b.load_state = lambda key: dict(self.PLACED)
+        self.b.show_allowed = lambda env: (True, None, None)
+        self.restore()
+        self.assertIn(("place",), self.calls)
+        self.assertEqual(self.node_calls("front"), [])
 
     def test_placement_failure_does_not_stop(self):
         def fail(st, *prep):
