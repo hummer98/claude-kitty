@@ -680,6 +680,8 @@ def restore(args, view, conf, rost):
     # 走らないのに standby へ入れると、名簿のタブにも出ず見えなくなる
     rearrange = bool((left in present or left in launch) and main)
     pins = [p for p in view["pinned"] if p != left] if rearrange else []
+    tidy = exclude is None  # reboot の作業プロセス（exclude）では、戻ったかの確認の前に standby の形へ手を入れない
+    to_standby = 0
     for role in launch:
         # 統括は名簿の統括のタブ（無ければ新しいタブ）へ。ほかは standby に入れて claude-view rows で前に出す
         title = (main["title"] or "main") if role == left and main else R.target_tab(rost, role, pins)
@@ -688,11 +690,15 @@ def restore(args, view, conf, rost):
         print("足す: " + role + (f"（タブ {title}）"))
         if args.dry_run:
             print("  kitten @ " + " ".join(a))
+            to_standby += title == R.STANDBY
+            if to_standby == 2 and title == R.STANDBY:
+                print("  （standby の 2 人目からの足す場所は、前の人を足したあとの段を見て決めるので、実行すると変わる）")
             r = None
         else:
             r = kitten(sock, *a)
             if title == R.STANDBY:
-                standby_new_row(sock, place, r.stdout)
+                if tidy:
+                    standby_new_row(sock, place, r.stdout)
                 if role != launch[-1]:
                     try:
                         data = ls(sock) or data  # 次の役を足す場所を、いま足したペインも入れて決める
@@ -715,7 +721,7 @@ def restore(args, view, conf, rost):
             time.sleep(0.5)
         run_view(sock, left, None, args.dry_run)
     lock.close()
-    if not args.dry_run and exclude is None:  # reboot の作業プロセス（exclude）では、戻ったかの確認の前に手を入れない
+    if not args.dry_run and tidy:
         equalize_standby(sock, view, left, launch)
     return 0, launch, skipped
 

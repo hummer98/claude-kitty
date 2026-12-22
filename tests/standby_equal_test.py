@@ -70,6 +70,7 @@ import json, os, re, sys
 D = os.path.dirname(os.path.abspath(__file__))
 a = sys.argv[1:]
 if a == ["--version"]:
+    open(D + "/asked_version", "w").close()
     print(open(D + "/version").read())
     sys.exit(0)
 assert a[:2] == ["@", "--to"], a
@@ -350,6 +351,14 @@ class Base(unittest.TestCase):
     def saved(self):
         return json.loads((self.d / "data/roster.json").read_text())
 
+    def wait_for(self, cond, p, t=15):
+        deadline = time.monotonic() + t
+        while not cond():
+            if p.poll() is not None or time.monotonic() > deadline:
+                p.kill()
+                self.fail(f"待った形にならない: {p.communicate()}")
+            time.sleep(0.02)
+
     def assert_quiet(self, equalize=1):
         """入力先を動かす命令が 0 件で、等分は standby の中のペインに equalize 回だけ。"""
         self.assertEqual(self.calls("focus-window") + self.calls("detach-window") + self.calls("goto-layout"), [])
@@ -481,6 +490,53 @@ class Add(Base):
         self.assertEqual(json.loads((self.d / "data/roster.json.2").read_text())["left"], "old")  # 世代は 1 つだけ回す
 
 
+    def test_fork_is_in_roster_before_waiting_for_id(self):
+        # 等分・ID の待ちの途中で止められても、開いた役割は名簿に残る（会話の ID はまだ無い）
+        self.put_n(3)
+        self.roster(["s10", "s11", "s12", "src"], sleeping=["src"])
+        p = subprocess.Popen([sys.executable, str(ROOT / "bin/claude-roster"), "fork", "src", "dev-f", "--cwd",
+                              str(self.d / "forked")], env=dict(self.env, CLAUDE_ROSTER_FORK_WAIT="15"),
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        try:
+            self.wait_for(lambda: any("equalize" in c for c in self.calls()), p)
+            self.assertIsNone(p.poll())  # まだ終わっていない（ID を待つ前か、待っている間）
+        finally:
+            p.kill()
+            p.communicate()
+        self.assertIn("dev-f", self.saved()["sessions"])
+        self.assertIsNone(self.saved()["sessions"]["dev-f"].get("session_id"))
+        self.assertIn("dev-f", next(t for t in self.saved()["tabs"] if t["title"] == "standby")["roles"])
+
+    def reopen(self, exclude):
+        """動いている kitty への restore を、reboot の作業プロセスと同じ引数（exclude）で呼ぶ。"""
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            mod = load_bin()
+            view, conf = mod.load_view_config(os.environ), mod.roster_conf()
+            args = mod.argparse.Namespace(roles=[], dry_run=False, include_absent=False, include_sleeping=False,
+                                          force=True, to=f"unix:{self.sock}", exclude=exclude, started=None, source=None)
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                return mod.restore(args, view, conf, mod.load_roster())
+
+    def test_reboot_worker_does_not_touch_the_shape(self):
+        # 1 段に 2 人の standby に足す: ふつうは下の段へ動かして等分。reboot の作業プロセスでは、足すだけ
+        for exclude, actions in ((None, 2), (set(), 0)):
+            with self.subTest(exclude=exclude):
+                (self.d / "k/calls").unlink(missing_ok=True)
+                self.put({"horizontal": True, "bias": 0.7, "one": 10, "two": 11}, {"10": "s10", "11": "s11"})
+                self.roster(["s10", "s11", "r0"])
+                self.assertEqual(self.reopen(exclude)[:2], (0, ["r0"]))
+                self.assertEqual(len(self.calls("launch")), 1)
+                self.assertEqual(len(self.calls("action")), actions, self.calls("action"))
+
+    def test_restore_dry_run_tells_places_will_change(self):
+        note = "2 人目からの足す場所"
+        for n, count in ((1, 0), (2, 1), (4, 1)):
+            with self.subTest(n=n):
+                self.put_n(1)
+                self.roster(["s10", *(f"r{i}" for i in range(n))])
+                self.assertEqual(self.run_("restore", "--dry-run").stdout.count(note), count)
+
+
 class Skip(Base):
     """しない条件 1 つずつ: 等分は送らず、注意を 1 行。足した役割と終了コードは変わらない。"""
 
@@ -531,6 +587,24 @@ class Skip(Base):
             t0 = time.monotonic()
             self.check("claude-view が並べ替えの途中")
             self.assertLess(time.monotonic() - t0, 9)  # 待つのは 5 秒まで
+
+    def test_maximized_while_waiting_for_lock(self):
+        # ロックを待つ間に最大化された: 取ったあとに読み直して、等分を送らない
+        self.put_n(3)
+        with open(self.d / "rt/claude-view.lock", "w") as fh:
+            fcntl.flock(fh, fcntl.LOCK_EX)
+            p = subprocess.Popen([sys.executable, str(ROOT / "bin/claude-roster"), "new", "dev-x", "--cwd", str(self.d / "work")],
+                                 env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            self.addCleanup(lambda: p.poll() is None and p.kill())
+            # 版を聞くのは、最初に並びを読んだあと・ロックの前
+            self.wait_for((self.d / "k/asked_version").exists, p)
+            tabs = self.tabs()
+            tabs[1]["layout"] = "stack"
+            (self.d / "k/tabs.json").write_text(json.dumps(tabs))
+        out, err = p.communicate(timeout=30)
+        self.assertEqual(p.returncode, 0, out + err)
+        self.assertIn("最大化中", err)
+        self.assert_quiet(equalize=0)
 
     def test_guard_in_front(self):
         # 保護する窓が前面か（KWin・lsappinfo）は試験の画面によるので、そこだけ差し替えて同じプロセスで呼ぶ
