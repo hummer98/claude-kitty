@@ -1421,8 +1421,11 @@ def rename_name_refusal(old, new, left, ignore, leads=(), pinned=()):
 def rename_roster(roster, old, new):
     """名簿の役割 OLD を NEW に付け替えた名簿を返す（書き換える）。sessions の鍵（順は保つ）・tabs の roles と rows・
     leads の鍵と値・ほかの項目の forked_from.role と dup_of。項目の name（Claude Code のセッション名）は書き換えない
-    （次に開くとき、claude-wait の /rename の案内と state.session_title が NEW にそろえる）。"""
+    （次に開くとき、claude-wait の /rename の案内と state.session_title が NEW にそろえる）。NEW が名簿にいれば ValueError。"""
     sess = roster["sessions"]
+    if new in sess:
+        # 最後の守り: 同じ鍵に上書きすると、NEW の項目（会話の ID ごと）が名簿から消える
+        raise ValueError(f"名簿に {new} がもういる（付け替えると {new} の項目を失う）")
     roster["sessions"] = {(new if r == old else r): e for r, e in sess.items()}
     for e in roster["sessions"].values():
         ff = e.get("forked_from")

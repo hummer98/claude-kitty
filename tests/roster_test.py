@@ -3847,9 +3847,8 @@ json.dump(roster.exit_payload(pid, {SID_A!r}, time.time()), open({str(self.d / '
         return cfg
 
     def test_new_config_dir_dry_run_json_and_wrapper(self):
+        cfg = self.cfg_env()  # 既定の置き場も試験のフォルダの下（HOME）に向ける
         self.new_setup()
-        cfg = self.d / "proj/.config"
-        cfg.mkdir(parents=True)
         # 設定の roster.claude（包み）と一緒でも、両方を環境で渡す
         c = json.loads((self.d / "config.json").read_text())
         c["roster"] = {"claude": {str(self.d / "dev-c"): "/h/bin/claude-wrap"}}
@@ -4357,8 +4356,210 @@ class RenameLive(unittest.TestCase):
         (self.relay / "inbox" / O).mkdir()
         (self.relay / "inbox" / O / f"{late}.json").write_text('{"body": "別"}')
         r = self.roster("rename", O, N, "--sweep", ok=(1,))
-        self.assertIn("同じ名前のファイル", r.stderr)
+        # 打ち直しでは解けないので、手で片付ける両方のパスを出す
+        self.assertIn(f"{self.relay / 'inbox' / O / (late + '.json')} と {self.relay / 'inbox' / N / (late + '.json')}", r.stderr)
+        self.assertIn("手で消すか移して", r.stderr)
         self.assertTrue((self.relay / "inbox" / O / f"{late}.json").exists())
+
+    # -- 続きから・控え --
+
+    def add_sleeping(self, role, sid):
+        rost = self.saved()
+        rost["sessions"][role] = {"session_id": sid, "cwd": str(self.d / "work"), "name": role, "sleeping": True,
+                                  "state": "sleeping", "slept_at": time.time()}
+        next(t for t in rost["tabs"] if t["title"] == "standby")["roles"].append(role)
+        (self.d / "data/roster.json").write_text(json.dumps(rost))
+
+    def test_rename_resume_refuses_when_roster_disagrees(self):
+        O, N = self.OLD, self.NEW
+        pend = self.d / "data/rename.pending.json"
+        # 名簿に OLD と NEW の両方がいる控え（NEW の項目を上書きしない）
+        self.add_sleeping(N, SID_D)
+        pend.write_text(json.dumps({"old": O, "new": N, "session_id": SID_C}))
+        before = self.snap()
+        r = self.roster("rename", O, N, ok=(3,))
+        self.assertIn(f"名簿に {O} と {N} の両方がいる", r.stderr)
+        self.assertEqual(self.snap(), before)
+        self.assertEqual({O, N} & set(self.saved()["sessions"]), {O, N})
+        # 控えの ID と名簿の OLD の ID が違う
+        rost = self.saved()
+        del rost["sessions"][N]
+        next(t for t in rost["tabs"] if t["title"] == "standby")["roles"].remove(N)
+        (self.d / "data/roster.json").write_text(json.dumps(rost))
+        pend.write_text(json.dumps({"old": O, "new": N, "session_id": SID_D}))
+        before = self.snap()
+        r = self.roster("rename", O, N, ok=(3,))
+        self.assertIn(f"名簿の {O} の会話 {SID_C[:8]} が、控えの会話 {SID_D[:8]} と違う", r.stderr)
+        self.assertEqual(self.snap(), before)
+        # 名簿に OLD がいなくて、NEW の ID が控えと違う（無関係な役割を吸い込まない）
+        rost = self.saved()
+        rost["sessions"][N] = rost["sessions"].pop(O)
+        rost["sessions"][N]["session_id"] = SID_D
+        for t in rost["tabs"]:
+            t["roles"] = [N if x == O else x for x in t["roles"]]
+        (self.d / "data/roster.json").write_text(json.dumps(rost))
+        pend.write_text(json.dumps({"old": O, "new": N, "session_id": SID_C}))
+        before = self.snap()
+        r = self.roster("rename", O, N, ok=(3,))
+        self.assertIn(f"名簿の {N} の会話 {SID_D[:8]} が、控えの会話 {SID_C[:8]} と違う", r.stderr)
+        self.assertEqual(self.snap(), before)
+        self.assertTrue((self.relay / "inbox" / O).exists())
+
+    def test_rename_roster_refuses_to_overwrite(self):
+        rost = {"version": R.VERSION, "sessions": {"a": {"session_id": SID_A}, "b": {"session_id": SID_B}},
+                "tabs": [{"title": "standby", "roles": ["a", "b"]}]}
+        with self.assertRaises(ValueError):
+            R.rename_roster(rost, "a", "b")
+        self.assertEqual(set(rost["sessions"]), {"a", "b"})
+
+    def test_new_and_fork_refuse_names_in_pending(self):
+        (self.d / "data/rename.pending.json").write_text(json.dumps({"old": "dev-x", "new": "dev-y", "session_id": None}))
+        (self.d / "dev-y").mkdir()
+        for role in ("dev-x", "dev-y"):
+            with self.subTest(role=role):
+                r = self.roster("new", role, "--cwd", str(self.d / "dev-y"), "--dry-run", ok=(3,))
+                self.assertIn("付け替えの途中（dev-x → dev-y）", r.stderr)
+        self.assertIn("付け替えの途中", self.roster("fork", "a", "dev-y", "--dry-run", ok=(3,)).stderr)
+        self.roster("new", "dev-z", "--cwd", str(self.d / "dev-y"), "--dry-run")  # 控えに無い名前は通る
+
+    def test_rename_resume_after_wake_points_to_sleep_new(self):
+        O, N = self.OLD, self.NEW
+        self.env["CLAUDE_ROSTER_RENAME_FAIL"] = "roster"
+        self.roster("rename", O, N, ok=(1,))
+        self.env.pop("CLAUDE_ROSTER_RENAME_FAIL")
+        # 途中で wake NEW 済み（NEW のペインがいる）
+        self.write_ls([win(1, "lead", []), win(2, "a", []), win(3, N, [])])
+        r = self.roster("rename", O, N, ok=(3,))
+        self.assertIn(f"claude-roster sleep {N} → claude-roster rename {O} {N} をもう一度", r.stderr)
+        self.assertNotIn(f"sleep {O}", r.stderr)
+
+    def test_rename_resume_after_relay_and_worksheet_steps(self):
+        O, N = self.OLD, self.NEW
+        for step, done, rest in (("relay", self.relay / "inbox" / N, self.waits / "k-old.json"),
+                                 ("worksheet", self.ws / ("A" * 22) / "meta.json", self.profiles / f"role-{O}")):
+            with self.subTest(step=step):
+                self.env["CLAUDE_ROSTER_RENAME_FAIL"] = step
+                old_name, new_name = (O, N) if step == "relay" else (N, "dev-c")
+                self.roster("rename", old_name, new_name, ok=(1,))
+                self.env.pop("CLAUDE_ROSTER_RENAME_FAIL")
+                if step == "relay":
+                    self.assertTrue(done.exists())
+                    self.assertEqual(json.loads(rest.read_text())["role"], O)  # waits はまだ
+                else:
+                    self.assertEqual(json.loads(done.read_text())["role"], "dev-c")
+                    self.assertTrue((self.profiles / f"role-{N}").exists())  # browser はまだ
+                self.roster("rename", old_name, new_name)
+                self.assertFalse((self.d / "data/rename.pending.json").exists())
+        self.assertTrue((self.profiles / "role-dev-c").exists())
+        self.assertEqual(json.loads((self.waits / "k-old.json").read_text())["role"], "dev-c")
+
+    def test_rename_abandon(self):
+        O, N = self.OLD, self.NEW
+        self.assertIn("控えが無い", self.roster("rename", "--abandon", ok=(3,)).stderr)
+        self.env["CLAUDE_ROSTER_RENAME_FAIL"] = "relay"
+        self.roster("rename", O, N, ok=(1,))
+        self.env.pop("CLAUDE_ROSTER_RENAME_FAIL")
+        before = self.snap()
+        out = self.roster("rename", "--abandon").stdout
+        self.assertIn(f"付け替えの控え（{O} → {N}）を捨てた", out)
+        self.assertIn(f"名簿: {N}", out)
+        self.assertIn(f"{O}: claude-waits の待ち・ワークシート・プロファイル role-{O}", out)
+        self.assertIn(f"{N}: relay の inbox 1", out)
+        self.assertFalse((self.d / "data/rename.pending.json").exists())
+        after = self.snap()
+        before.pop("data/rename.pending.json")
+        self.assertEqual(after, before)  # 控えを消すだけ
+        self.assertIn("単独で", self.roster("rename", O, N, "--abandon", ok=(1,)).stderr)
+
+    # -- プロファイルの鍵 --
+
+    def test_rename_refuses_new_whose_key_clashes(self):
+        self.add_sleeping("dev.q", SID_D)  # 鍵は role-devq
+        before = self.snap()
+        r = self.roster("rename", self.OLD, "devq", ok=(3,))
+        self.assertIn("dev.q と名前の小文字かプロファイルの鍵 role-devq が重なる", r.stderr)
+        self.assertEqual(self.snap(), before)
+
+    def test_rename_shared_key_keeps_profile(self):
+        # OLD（dev.q）の鍵 role-devq を devq と共有: プロファイルは移さず・消さず、Chrome が動いていても断らない
+        self.add_sleeping("dev.q", SID_D)
+        self.add_sleeping("devq", SID_B)
+        prof = self.profiles / "role-devq"
+        prof.mkdir()
+        (self.d / "rt/claude-browser/role-devq.json").write_text("{}")
+        p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", f"--user-data-dir={prof}"])
+        self.addCleanup(lambda: (p.kill(), p.wait()))
+        out = self.roster("rename", "dev.q", "dev-r").stdout
+        self.assertIn("プロファイル role-devq は devq と共有なので移さない", out)
+        self.assertTrue(prof.exists())
+        self.assertFalse((self.profiles / "role-dev-r").exists())
+        self.assertTrue((self.d / "rt/claude-browser/role-devq.json").exists())
+        self.assertIn("dev-r", self.saved()["sessions"])
+
+    def test_move_browser_ledger_clash_keeps_runtime(self):
+        import rename as RN
+        root, st = self.profiles, self.d / "rt/claude-browser"
+        led = json.loads((root / "ledger.json").read_text())
+        led["role-dev-b"] = {"notes": ["新"]}
+        (root / "ledger.json").write_text(json.dumps(led))
+        conflicts = []
+        RN.move_browser(root, st, self.OLD, self.NEW, conflicts=conflicts)
+        self.assertIn((f"{root / 'ledger.json'} の鍵 role-dev-a", f"{root / 'ledger.json'} の鍵 role-dev-b"), conflicts)
+        self.assertTrue((st / "role-dev-a.json").exists())  # 衝突のあいだは runtime の記録を残す
+        self.assertEqual(json.loads((root / "ledger.json").read_text())["role-dev-b"], {"notes": ["新"]})
+        # フォルダの衝突も同じ
+        (root / "role-dev-b").mkdir(exist_ok=True)
+        (root / "role-dev-c").mkdir()
+        conflicts = []
+        RN.move_browser(root, st, "dev-b", "dev-c", conflicts=conflicts)
+        self.assertEqual(conflicts, [(str(root / "role-dev-b"), str(root / "role-dev-c"))])
+        # 台帳の書き換えは 0600 の一時ファイルから
+        (root / "ledger.json").write_text(json.dumps({"role-x1": {}}))
+        RN.move_browser(root, st, "x1", "x2")
+        self.assertEqual(oct((root / "ledger.json").stat().st_mode & 0o777), oct(0o600))
+
+    # -- ロック・合わせ方・最後の見回し --
+
+    def test_rename_relay_lock_timeout_is_retryable(self):
+        import fcntl
+        self.env["CLAUDE_ROSTER_RENAME_LOCK_WAIT"] = "0.3"
+        with open(self.relay / ".lock", "w") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            r = self.roster("rename", self.OLD, self.NEW, ok=(1,))
+        self.assertIn("ロックを取れない", r.stderr)
+        self.assertIn(f"claude-roster rename {self.OLD} {self.NEW} をもう一度", r.stderr)
+        self.assertTrue((self.d / "data/rename.pending.json").exists())
+        # ワークシートのロックも上限つき
+        with open(self.ws / ".lock", "w") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            r = self.roster("rename", self.OLD, self.NEW, ok=(1,))
+        self.assertIn("ワークシートのロックを取れない", r.stderr)
+        self.roster("rename", self.OLD, self.NEW)
+        self.assertFalse((self.d / "data/rename.pending.json").exists())
+
+    def test_rename_merges_pending_sent_and_fixes_other_outbox(self):
+        O, N = self.OLD, self.NEW
+        (self.relay / "wake" / f"{N}.pending.json").write_text(json.dumps({"20261222T000009000000-x": {"t": 9}}))
+        (self.relay / "wake" / f"{N}.sent.json").write_text(json.dumps([5.0]))
+        k = json.loads((self.waits / "k-other.json").read_text())
+        k["outbox"].append({"id": "o2", "owner": O, "body": "b2", "t": 2, "what": "w"})
+        (self.waits / "k-other.json").write_text(json.dumps(k))
+        self.roster("rename", O, N)
+        pend = json.loads((self.relay / "wake" / f"{N}.pending.json").read_text())
+        self.assertEqual(set(pend), {self.INBOX_ID, "20261222T000009000000-x"})
+        self.assertEqual(json.loads((self.relay / "wake" / f"{N}.sent.json").read_text()), [1.0, 5.0])
+        k = json.loads((self.waits / "k-other.json").read_text())
+        self.assertEqual((k["role"], [x["owner"] for x in k["outbox"]]), ("a", ["a", N]))
+
+    def test_rename_final_sweep_moves_late_arrival(self):
+        hook = self.d / "bin/rename-hook"
+        late = self.relay / "inbox" / self.OLD / "20261222T000002000000-local.json"
+        hook.write_text(f"#!/bin/bash\n[ \"$1\" = browser ] && mkdir -p {late.parent} && echo '{{\"body\": \"x\"}}' > {late}\nexit 0\n")
+        hook.chmod(0o755)
+        self.env["CLAUDE_ROSTER_RENAME_TEST_HOOK"] = str(hook)
+        self.roster("rename", self.OLD, self.NEW)
+        self.assertFalse(late.exists())
+        self.assertTrue((self.relay / "inbox" / self.NEW / late.name).exists())
 
 
 class StatusShells(unittest.TestCase):

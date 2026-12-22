@@ -425,7 +425,7 @@ NEW は claude-wait から開いていないので、そのままでは `restart
    どちらも無ければ付けない（claude がフォルダの settings か既定で決める）。
    `--config-dir CDIR` を付けると、`env CLAUDE_CONFIG_DIR=CDIR claude-wait …` で開き（restore・wake と同じ形）、名簿の項目に
    `config_dir` を書く。restart・sleep → wake・restore も同じ置き場で開き、claude-wait は会話記録の有無と同じ ID が動いているかを
-   その置き場で見る。CDIR の `~` と相対パスは絶対パスに直す（相対パスは呼んだシェルのいまのフォルダから。`--cwd` からではない）。空の CDIR は断る（exit 3）。既定の置き場（`~/.claude`）を指定したときは付けない（save と同じ形）。
+   その置き場で見る。CDIR の `~` と相対パスは絶対パスに直す（相対パスは呼んだシェルのいまのフォルダから。`--cwd` からではない）。空の CDIR は断る（exit 3）。既定の置き場（`~/.claude`）を指定したときは付けない（save と同じ形。そのため kitty の環境に別の `CLAUDE_CONFIG_DIR` があると、そちらで起きる）。
    付けなければ今までどおり（kitty の環境の置き場）。`roster.claude` の包みと一緒なら両方を渡し、包みが中で置き場を決め直すときは
    包みの決めたほうが効く（new は包みの中を見ない。claude-wait の会話記録の確認は CDIR を見たまま）。
 5. 開いたらすぐ名簿に足す（standby のタブ。ID を先に決めているので `session_id` も書く。`absent_since` は付けない）。名簿のファイルが
@@ -458,7 +458,7 @@ claude がすぐ（5 秒以内に）0 でない値で終わったら（会話記
 
 ## rename
 
-`claude-roster rename OLD NEW [--sweep] [--json] [--dry-run]`
+`claude-roster rename OLD NEW [--sweep] [--json] [--dry-run]`、`claude-roster rename --abandon`
 
 寝ている役割（名簿にあり、ペインも claude も無い）OLD の名前を NEW に付け替える。会話とセッション ID はそのまま。
 動いている役割は付け替えない（kitty の印・claude-state の記録・作業中の hook と競り合うため）。動いているなら 3 手で:
@@ -482,6 +482,8 @@ claude がすぐ（5 秒以内に）0 でない値で終わったら（会話記
 1. NEW が使えない名前（英数字とハイフン。先頭は英数字）・OLD と同じ・大文字と小文字だけが違う（プロファイルの鍵が同じになる）。
 2. NEW がもう使われている: 名簿・kitty のペイン・claude-state の記録・relay の未読の受信箱と動いているセッションの起こす記録・
    持ち主が NEW の動いている待ち・プロファイル `role-NEW`（届いて渡した履歴の `delivered/NEW` だけなら断らない）。
+   名簿と kitty のほかの役割と、名前の小文字かプロファイルの鍵（`role-<名前>` を小文字にし、英数字と `-` `_` 以外を落としたもの。
+   `dev.b` と `devb` は同じ鍵）が重なる。
 3. OLD か NEW が統括（`view.left`）・`roster.ignore` にある。OLD が `view.leads`・`view.pinned` にある（先に設定を NEW に直す）。
 4. OLD が動いている: kitty に OLD の印のペインがある・その ID の claude か claude-wait が動いている・role が OLD の生きている
    claude-state の記録がある。文に上の 3 手を出す。
@@ -491,9 +493,20 @@ claude がすぐ（5 秒以内に）0 でない値で終わったら（会話記
 8. OLD が名簿に無い（全部済んだあとの打ち直しもこれで断る）。OLD の claude-browser の Chrome が動いている（先に `claude-browser close`）。
 
 続きから: 付け替えを始める前に名簿の置き場に控え `rename.pending.json`（OLD・NEW・ID）を書き、全部済んだら消す。途中で
-失敗したら（exit 1）、同じ命令を打ち直すと、済んだ所を飛ばして残りを移す。違う付け替えの控えが残っているときは断り、
-終わっていない付け替えの命令を出す。同じ名前のファイルが NEW の側にもあれば、中身が同じなら OLD の側を消し、違えば残して
-exit 1（打ち直す）。
+失敗したら（exit 1。ロックの時間切れも）、同じ命令を打ち直すと、済んだ所を飛ばして残りを移す。
+
+- 違う付け替えの控えが残っているときは断り、終わっていない付け替えの命令を出す。控えがある間は、`new`・`fork` も控えの
+  OLD・NEW の名前では開かない。
+- 打ち直しでも、名簿に OLD と NEW の両方がいる・名簿の OLD（OLD がいなければ NEW）の会話の ID が控えと違う、なら断る
+  （NEW の項目を上書きしない・無関係な役割を吸い込まない）。途中で `wake NEW` していたら、`sleep NEW` → 同じ rename を案内する。
+- 同じ名前のファイルが NEW の側にもあれば、中身が同じなら OLD の側を消す。中身が違うもの・プロファイルのフォルダや台帳の鍵が
+  両方にあるものは、打ち直しでは片付かないので、両方のパスを出して exit 1。手でどちらかを消すか移してから打ち直す。
+- やめるときは `claude-roster rename --abandon`: 控えを消すだけで何も移さず、どこまで移ったか（名簿にどちらがいるか、
+  OLD と NEW のそれぞれに relay・待ち・ワークシート・プロファイルの何が残っているか）を出す。名簿に NEW がいれば、残りは
+  `--sweep` で移せる。
+
+OLD のプロファイルの鍵をほかの役割と共有している（`dev.b` と `devb`）ときは、そのプロファイルは移さず・消さず、注意に出す
+（NEW の claude-browser は新しいプロファイルで開く）。Chrome が動いているかも、そのときは見ない。
 
 `--sweep`: 付け替えのあと（名簿に NEW がいて OLD がいない）に OLD 宛てに届いた残り（relay・待ち・ワークシート）を NEW へ移すだけ。
 名簿とプロファイルは触らない。設定の `relay.receivers` から OLD を外すまでは、OLD 宛ての relay が届きうる。
@@ -501,7 +514,7 @@ exit 1（打ち直す）。
 `--dry-run` は何も変えずに、移すものの数を出す。`--json` は成功したときだけ標準出力に 1 行
 `{"ok", "dry_run", "old", "new", "session_id", "resumed", "sweep", "moved", "notes"}`（人の行は標準エラー）。
 名簿のロックは待ちの上限つき（`CLAUDE_ROSTER_RENAME_LOCK_WAIT`、既定 10 秒）で取り、最後まで持つ。下の置き場のロック（relay・
-claude-waits・ワークシート・プロファイルの台帳）は入れ子にせず、1 つずつ短く持つ。kitty へは書かない（ls で読むだけ）。
+claude-waits・ワークシート・プロファイルの台帳）は入れ子にせず、1 つずつ短く、同じ上限で持つ。kitty へは書かない（ls で読むだけ）。
 
 ## 設定
 

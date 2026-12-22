@@ -15,7 +15,7 @@
   claude-roster new ROLE --cwd DIR [--config-dir CDIR] [--model M] [--prompt TEXT | --prompt-file FILE] [--json] [--dry-run] [--force]
                                                     新しい会話の ROLE を DIR で standby に開く（claude-wait から開くので、
                                                     すぐに restart・sleep・wake が効く。名簿に載せ、ID とペインの id を出す）
-  claude-roster rename OLD NEW [--sweep] [--json] [--dry-run]
+  claude-roster rename OLD NEW [--sweep] [--json] [--dry-run] | rename --abandon
                                                     寝ている役割 OLD を NEW に付け替える（会話と ID はそのまま。名簿・relay・
                                                     claude-waits・ワークシート・claude-browser のプロファイル）
   claude-roster reboot [--wait 秒] [--force] [--dry-run] [--allow-bg]
@@ -1071,7 +1071,7 @@ def cmd_fork(args, view, conf):
     taken = roles_in(data) | set((rost or {}).get("sessions", {}))
     busy = busy_sessions(sessions)
     word, rec = state_info(sid) if sid and (pane or {}).get("state") == "running" else ("", None)
-    why = R.fork_refusal(src, new, entry, pane, sj, word, taken, busy, rec)
+    why = rename_pending_refusal(new) or R.fork_refusal(src, new, entry, pane, sj, word, taken, busy, rec)
     if why:
         die(why, 3)
     src_sid = R.fork_source_sid(pane, entry)
@@ -1211,7 +1211,8 @@ def cmd_new(args, view, conf):
     by_pid = {s["pid"]: s for s in sessions}
     by_sid = {s.get("sessionId"): s for s in sessions}
     taken = roles_in(data) | set((rost or {}).get("sessions", {}))
-    why = R.new_refusal(role, view["left"], conf["ignore"], taken, (rost or {}).get("sessions", {}).get(role))
+    why = (R.new_refusal(role, view["left"], conf["ignore"], taken, (rost or {}).get("sessions", {}).get(role))
+           or rename_pending_refusal(role))
     if why:
         die(why, 3)
     cwd = os.path.abspath(os.path.expanduser(args.cwd))
@@ -1326,11 +1327,13 @@ def cmd_new(args, view, conf):
 # 記録・作業中の hook と競り合うので断り、sleep → rename → wake の 3 手を出す（wake で開き直せば claude-wait の引数・
 # /rename の案内・state.session_title が全部 NEW でそろう）。名簿の外のデータの付け替えは lib/rename.py。
 
-RENAME_STEPS = ("roster", "relay", "waits", "worksheet", "browser")
-
 
 def rename_test_point(name):
-    """試験用: $CLAUDE_ROSTER_RENAME_FAIL が name なら、その段のあとで失敗させる（続きからの試験のため）。本番では設定しない。"""
+    """試験用: $CLAUDE_ROSTER_RENAME_TEST_HOOK <name> を動かし（段の間に届くものを置くため）、$CLAUDE_ROSTER_RENAME_FAIL が
+    name なら、その段のあとで失敗させる（続きからの試験のため）。本番では設定しない。"""
+    hook = ENV.get("CLAUDE_ROSTER_RENAME_TEST_HOOK")
+    if hook:
+        subprocess.run([hook, name])
     if ENV.get("CLAUDE_ROSTER_RENAME_FAIL") == name:
         raise RuntimeError(f"試験の失敗（{name} のあと）")
 
@@ -1414,16 +1417,77 @@ def game_owned_by(role):
     return None
 
 
+def rename_pending():
+    return read_json_dict(rename_pending_path())
+
+
+def rename_pending_refusal(role):
+    """new・fork が、付け替えの途中（控えがある）の名前を使おうとしたら理由。"""
+    pend = rename_pending()
+    if pend and role in (pend.get("old"), pend.get("new")):
+        return (f"{role} は付け替えの途中（{pend.get('old')} → {pend.get('new')}）。"
+                f"claude-roster rename {pend.get('old')} {pend.get('new')} をもう一度打って終えてから")
+    return None
+
+
+def conflict_text(conflicts):
+    """打ち直しでは解けない衝突の文（手で片付ける OLD の側と NEW の側のパス）。"""
+    return "・".join(f"{a} と {b}" for a, b in conflicts)
+
+
+def cmd_rename_abandon(args, out):
+    """控えを消すだけ（何も移さない）。どこまで移ったかを出す。"""
+    import rename as RN
+    lock = rename_lock(envf("CLAUDE_ROSTER_RENAME_LOCK_WAIT", 10))
+    if lock is None:
+        die("名簿のロックを取れない（少し待ってもう一度）")
+    pend = rename_pending()
+    if pend is None:
+        die("付け替えの控えが無い（捨てるものが無い）", 3)
+    old, new = pend.get("old"), pend.get("new")
+    if not (R.valid_role(old) and R.valid_role(new)):
+        rename_pending_path().unlink(missing_ok=True)
+        print("控えの形が違うので消した", file=out)
+        return 0
+    rost = load_roster() or {"sessions": {}}
+    place, _note = browser_place()
+    lines = [f"付け替えの控え（{old} → {new}）を捨てた（何も移していない。いまの状態）:",
+             f"  名簿: {', '.join(r for r in (old, new) if r in rost['sessions']) or 'どちらもいない'}"]
+    lines += ["  " + x for x in RN.state_lines(ENV, old, new, place[0] if place else None)]
+    lines.append(f"  続けるなら残りを手で片付けるか、名簿に {new} がいれば claude-roster rename {old} {new} --sweep")
+    rename_pending_path().unlink(missing_ok=True)
+    for line in lines:
+        print(line, file=out)
+    if args.json:
+        print(json.dumps({"ok": True, "abandoned": {"old": old, "new": new}, "state": lines[1:]}, ensure_ascii=False))
+    lock.close()
+    return 0
+
+
 def cmd_rename(args, view, conf):
     """寝ている役割 OLD を NEW に付け替える（会話とセッション ID はそのまま）。"""
     import rename as RN
-    old, new = args.old, args.new
+    from relay import Refused
     out = sys.stderr if args.json else sys.stdout
+    if args.abandon:
+        if args.old or args.new or args.sweep or args.dry_run:
+            die("--abandon は単独で使う（claude-roster rename --abandon）")
+        return cmd_rename_abandon(args, out)
+    if not (args.old and args.new):
+        die("OLD と NEW を指定する（claude-roster rename OLD NEW）")
+    old, new = args.old, args.new
     leads, pinned = view.get("leads") or (), view.get("pinned") or ()
     why = R.rename_name_refusal(old, new, view["left"], conf["ignore"], leads, pinned)
     if why:
         die(why, 3)
-    lock = None if args.dry_run else rename_lock(envf("CLAUDE_ROSTER_RENAME_LOCK_WAIT", 10))
+    wait = envf("CLAUDE_ROSTER_RENAME_LOCK_WAIT", 10)
+    # ロックの前に済ませられるもの（プロファイルの置き場・kitty の役割）は先に
+    place, bnote = (None, None) if args.sweep else browser_place()
+    kitty_roles = set()
+    for _sock, data in kitties():
+        note_pane_config_dirs(data)
+        kitty_roles |= roles_in(data)
+    lock = None if args.dry_run else rename_lock(wait)
     if lock is None and not args.dry_run:
         die("名簿のロックを取れない（自動の保存か、ほかの命令が名簿を書いている。少し待ってもう一度）")
     rb = reboot_lock()  # 付け替えの間は reboot を始めさせない（--dry-run は見るだけなので、すぐ放す）
@@ -1435,16 +1499,13 @@ def cmd_rename(args, view, conf):
     rost = load_roster()
     if rost is None:
         die("名簿が無い（先に claude-roster save）", 3)
-    pend = read_json_dict(rename_pending_path())
+    pend = rename_pending()
     if pend is not None and (pend.get("old"), pend.get("new")) != (old, new):
         die(f"前の付け替え（{pend.get('old')} → {pend.get('new')}）が終わっていない。"
-            f"claude-roster rename {pend.get('old')} {pend.get('new')} をもう一度打って終える", 3)
+            f"claude-roster rename {pend.get('old')} {pend.get('new')} をもう一度打って終える"
+            "（やめるなら claude-roster rename --abandon）", 3)
     resume = pend is not None
     sess = rost["sessions"]
-    kitty_roles = set()
-    for _sock, data in kitties():
-        note_pane_config_dirs(data)
-        kitty_roles |= roles_in(data)
     if args.sweep:
         # 付け替えのあとに OLD 宛てに届いた残りを NEW へ移すだけ（名簿とプロファイルは触らない）
         if old in sess or new not in sess or resume:
@@ -1453,29 +1514,48 @@ def cmd_rename(args, view, conf):
         if old in kitty_roles:
             die(f"{old} の印のペインが kitty にある（{old} の名前で動いているセッションがいる）", 3)
         sid = None
-    else:
-        if not resume and old not in sess:
-            die(f"{old} は名簿に無い（claude-roster show で見る）", 3)
-        e = sess.get(old) or {}
-        sid = e.get("session_id") or (pend or {}).get("session_id")
+    elif resume:
+        sid = pend.get("session_id")
+        # 控えと名簿が食い違うなら、無関係な役割を吸い込まない・NEW の項目を上書きしない
+        if old in sess and new in sess:
+            die(f"名簿に {old} と {new} の両方がいる（付け替えると {new} の項目を失う）。"
+                "控えを捨てるなら claude-roster rename --abandon", 3)
+        cur = sess.get(old) if old in sess else sess.get(new)
+        if cur is not None and cur.get("session_id") != sid:
+            who = old if old in sess else new
+            die(f"名簿の {who} の会話 {(cur.get('session_id') or '-')[:8]} が、控えの会話 {(sid or '-')[:8]} と違う"
+                "（別の役割かもしれないので付け替えない。控えを捨てるなら claude-roster rename --abandon）", 3)
+        why = running_why(new, sid, kitty_roles) if new in sess else None
+        if why:
+            die(f"{new} は動いている（{why}）。付け替えの途中で開いている: "
+                f"claude-roster sleep {new} → claude-roster rename {old} {new} をもう一度", 3)
         why = running_why(old, sid, kitty_roles)
         if why:
             die(f"{old} は動いている（{why}）。寝ている役割だけを付け替える: "
                 f"claude-roster sleep {old} → claude-roster rename {old} {new} → claude-roster wake {new}", 3)
-        if not resume:
-            taken = []
-            if new in sess:
-                taken.append(f"名簿に {new} がいる")
-            if new in kitty_roles:
-                taken.append(f"kitty に {new} の印のペインがある")
-            if running_why(new, None, set()):
-                taken.append(f"{new} の claude-state の記録がある")
-            taken += RN.relay_blockers(ENV, new) + RN.waits_blockers(ENV, new)
-            place, _note = browser_place()
-            if place:
-                taken += RN.browser_blockers(place[0], new)
-            if taken:
-                die(f"{new} はもう使われている（{'・'.join(taken)}）", 3)
+    else:
+        if old not in sess:
+            die(f"{old} は名簿に無い（claude-roster show で見る）", 3)
+        sid = sess[old].get("session_id")
+        why = running_why(old, sid, kitty_roles)
+        if why:
+            die(f"{old} は動いている（{why}）。寝ている役割だけを付け替える: "
+                f"claude-roster sleep {old} → claude-roster rename {old} {new} → claude-roster wake {new}", 3)
+        taken = []
+        if new in sess:
+            taken.append(f"名簿に {new} がいる")
+        if new in kitty_roles:
+            taken.append(f"kitty に {new} の印のペインがある")
+        if running_why(new, None, set()):
+            taken.append(f"{new} の claude-state の記録がある")
+        clash = RN.key_clash(new, (set(sess) | kitty_roles) - {old})
+        if clash:
+            taken.append(f"{', '.join(sorted(clash))} と名前の小文字かプロファイルの鍵 {RN.key_or_none(new)} が重なる")
+        taken += RN.relay_blockers(ENV, new) + RN.waits_blockers(ENV, new)
+        if place:
+            taken += RN.browser_blockers(place[0], new)
+        if taken:
+            die(f"{new} はもう使われている（{'・'.join(taken)}）", 3)
     try:
         from config import load_relay_config
         receivers = load_relay_config(ENV)["receivers"]
@@ -1487,17 +1567,19 @@ def cmd_rename(args, view, conf):
     f = game_owned_by(old)
     if f:
         die(f"起動の記録 {f} の持ち主が {old} で、そのゲームが動いている（ゲームを止めてから）", 3)
-    place, bnote = (None, None) if args.sweep else browser_place()
-    if place:
+    # OLD の鍵をほかの役割と共有しているなら、そのプロファイルは OLD だけのものではないので、移さず・消さず・Chrome も見ない
+    shared = RN.key_shared(old, (set(sess) | kitty_roles) - {old, new}) if place else []
+    if place and not shared:
         pids = RN.browser_running(place[0], old, proc.processes())
         if pids:
-            die(f"{old} の claude-browser の Chrome が動いている（pid {', '.join(map(str, pids))}）。"
-                f"先に {old} のペインで claude-browser close（寝ている役割なら、Chrome だけ残っている）", 3)
+            die(f"{old} の claude-browser の Chrome が動いている（プロファイル {RN.profile_key(old)}、"
+                f"pid {', '.join(map(str, pids))}）。先に claude-browser close（寝ている役割なら、Chrome だけ残っている）", 3)
 
     # ---- 付け替える（dry_run なら数えるだけ） ----
     dry = args.dry_run
     moved, conflicts = {}, []
     verb = "する" if dry else "した"
+    again = f"claude-roster rename {old} {new}{' --sweep' if args.sweep else ''}"
     if not dry and not args.sweep and not resume:
         rename_pending_path().write_text(json.dumps({"old": old, "new": new, "session_id": sid, "started": time.time()}))
     try:
@@ -1511,27 +1593,30 @@ def cmd_rename(args, view, conf):
             else:
                 moved["roster"] = 0  # 前の付け替えで済んでいる
             rename_test_point("roster")
-        moved["relay"] = RN.move_relay(ENV, old, new, dry=dry, conflicts=conflicts)
+        moved["relay"] = RN.move_relay(ENV, old, new, dry=dry, conflicts=conflicts, timeout=wait)
         rename_test_point("relay")
-        moved["waits"] = RN.move_waits(ENV, old, new, dry=dry)
+        moved["waits"] = RN.move_waits(ENV, old, new, dry=dry, timeout=wait)
         rename_test_point("waits")
-        moved["worksheet"] = RN.move_worksheets(ENV, old, new, dry=dry)
+        moved["worksheet"] = RN.move_worksheets(ENV, old, new, dry=dry, timeout=wait)
         rename_test_point("worksheet")
-        if place:
+        if place and not shared:
             moved["browser"] = RN.move_browser(place[0], place[1], old, new, dry=dry, conflicts=conflicts)
         rename_test_point("browser")
         left_over = [] if dry else RN.leftovers(ENV, old)
         if left_over:  # 付け替えの間に届いたもの（最後の見回し）。もう一度移す
-            RN.move_relay(ENV, old, new, conflicts=conflicts)
-            RN.move_waits(ENV, old, new)
-            RN.move_worksheets(ENV, old, new)
+            RN.move_relay(ENV, old, new, conflicts=conflicts, timeout=wait)
+            RN.move_waits(ENV, old, new, timeout=wait)
+            RN.move_worksheets(ENV, old, new, timeout=wait)
             left_over = RN.leftovers(ENV, old)
-    except (OSError, ValueError, RuntimeError) as e:
-        die(f"途中で失敗した: {e}（claude-roster rename {old} {new}{' --sweep' if args.sweep else ''} をもう一度打つと、続きから終える）")
-    if left_over or conflicts:
-        what = "・".join(left_over + [f"同じ名前のファイル {c}" for c in conflicts])
-        die(f"{old} の名前の残りを移せなかった（{what}）。claude-roster rename {old} {new}"
-            f"{' --sweep' if args.sweep else ''} をもう一度")
+    except (OSError, ValueError, RuntimeError, Refused) as e:
+        die(f"途中で失敗した: {e}（{again} をもう一度打つと、続きから終える）")
+    conflicts = list(dict.fromkeys(conflicts))
+    if conflicts:
+        die(f"同じ名前で中身の違うものが {old} の側と {new} の側の両方にある（打ち直しでは片付かない）: "
+            f"{conflict_text(conflicts)}。どちらかを手で消すか移してから {again} をもう一度"
+            "（やめるなら claude-roster rename --abandon）")
+    if left_over:
+        die(f"{old} の名前の残りを移せなかった（{'・'.join(left_over)}）。{again} をもう一度")
     if not dry and not args.sweep:
         rename_pending_path().unlink(missing_ok=True)
 
@@ -1550,6 +1635,8 @@ def cmd_rename(args, view, conf):
         b = moved["browser"]
         lines.append("  claude-browser: " + ("、".join(f"{k} {v}" for k, v in b.items() if v) + f" を付け替え{verb}"
                                               if any(b.values()) else "付け替えるものなし"))
+    elif shared:
+        lines.append(f"  claude-browser: プロファイル {RN.profile_key(old)} は {', '.join(sorted(shared))} と共有なので移さない")
     elif bnote:
         lines.append(f"  claude-browser: 見ていない（{bnote}）")
     notes = []
@@ -1564,6 +1651,9 @@ def cmd_rename(args, view, conf):
     if old in receivers:
         notes.append(f"設定の relay.receivers から {old} を外す。外すまでに {old} 宛てに届いたものは "
                      f"claude-roster rename {old} {new} --sweep で {new} へ移せる")
+    if shared:
+        notes.append(f"{old} のプロファイル {RN.profile_key(old)} はほかの役割（{', '.join(sorted(shared))}）と鍵が同じなので、"
+                     f"そのまま残した。{new} の claude-browser は新しいプロファイル {RN.key_or_none(new)} で開く（ログインはし直し）")
     if not args.sweep:
         notes.append(f"wake {new} で開くと、Claude Code のセッションの名前を {new} にそろえる案内が出る"
                      "（state.session_title が有効なら hook がそろえる）")
@@ -2436,7 +2526,8 @@ def main(argv=None):
     p.add_argument("--allow-bg", action="store_true", help="背景セッション（kind=bg）も止める（実物では確認していない）")
     p.add_argument("--dry-run", action="store_true")
     p = sub.add_parser("rename", parents=[common])
-    p.add_argument("old"); p.add_argument("new")
+    p.add_argument("old", nargs="?"); p.add_argument("new", nargs="?")
+    p.add_argument("--abandon", action="store_true", help="途中で止まった付け替えの控えを捨てる（何も移さない。いまの状態を出す）")
     p.add_argument("--sweep", action="store_true", help="付け替えのあとに OLD 宛てに届いた残りを NEW へ移すだけ")
     p.add_argument("--json", action="store_true", help="成功したとき、標準出力に JSON 1 行（人の行は標準エラー）")
     p.add_argument("--dry-run", action="store_true")
