@@ -250,7 +250,7 @@ def key_shared(old, others):
 def move_browser(root, state_dir, old, new, dry=False, conflicts=None):
     """プロファイルのフォルダと台帳の鍵を移し、runtime の残り（<鍵>.json・.log・.login-wait.lock）を消す。
     runtime の記録は窓のクラスとプロファイルのパスを OLD の鍵で持つので、移さずに消す（Chrome が止まっているときだけ呼ぶ）。
-    フォルダか台帳の鍵が NEW の側にもあれば、移さずに conflicts へ入れ、runtime の記録も消さない。
+    フォルダか台帳の鍵が NEW の側にもあれば、conflicts へ入れて、フォルダ・台帳・runtime の記録のどれも動かさない。
     OLD の鍵をほかの役割と共有しているとき（sanitize で同じ鍵）は呼ばない（呼ぶ側が注意に出す）。
     {"profile": 0/1, "ledger": 0/1, "runtime": 消した数} を返す。"""
     conflicts = [] if conflicts is None else conflicts
@@ -260,25 +260,26 @@ def move_browser(root, state_dir, old, new, dry=False, conflicts=None):
     if ko == kn:
         return got
     src, dst = root / ko, root / kn
-    clash = False
-    if src.exists():
-        if dst.exists():
-            conflicts.append((str(src), str(dst)))
-            clash = True
-        else:
-            got["profile"] = 1
-            if not dry:
-                os.replace(src, dst)
     ledger = root / "ledger.json"
+    # 先に両方の衝突を見る（フォルダだけ・台帳だけが移った半端な形にしない）
+    clash = False
+    if src.exists() and dst.exists():
+        conflicts.append((str(src), str(dst)))
+        clash = True
+    try:
+        cur0 = json.loads(ledger.read_text()) if ledger.exists() else None
+    except (OSError, ValueError):
+        cur0 = None
+    if isinstance(cur0, dict) and ko in cur0 and kn in cur0:
+        conflicts.append((f"{ledger} の鍵 {ko}", f"{ledger} の鍵 {kn}"))
+        clash = True
+    if clash:
+        return got  # 片付くまでフォルダ・台帳・runtime の記録のどれも動かさない（どちらのものか、人が見て決める）
+    if src.exists():
+        got["profile"] = 1
+        if not dry:
+            os.replace(src, dst)
     if ledger.exists():
-        try:
-            cur0 = json.loads(ledger.read_text())
-        except (OSError, ValueError):
-            cur0 = None
-        if isinstance(cur0, dict) and ko in cur0 and kn in cur0:
-            conflicts.append((f"{ledger} の鍵 {ko}", f"{ledger} の鍵 {kn}"))
-            clash = True
-
         def change(cur):
             if not isinstance(cur, dict) or ko not in cur or kn in cur:
                 return None
@@ -288,10 +289,7 @@ def move_browser(root, state_dir, old, new, dry=False, conflicts=None):
             cur[kn] = e
             return cur
         if dry:
-            try:
-                got["ledger"] = int(change(json.loads(ledger.read_text())) is not None)
-            except (OSError, ValueError):
-                pass
+            got["ledger"] = int(change(cur0) is not None)
         else:
             with open(root / "ledger.lock", "w") as lock:  # claude-browser の update_ledger と同じロック
                 fcntl.flock(lock, fcntl.LOCK_EX)
@@ -305,8 +303,6 @@ def move_browser(root, state_dir, old, new, dry=False, conflicts=None):
                         tmp.write(json.dumps(new_ledger, ensure_ascii=False, indent=1))
                     os.replace(tmp.name, ledger)
                     got["ledger"] = 1
-    if clash:
-        return got  # 片付くまで runtime の記録は残す（どちらのプロファイルの記録か、人が見て決める）
     for suffix in (".json", ".log", ".login-wait.lock"):
         f = state_dir / f"{ko}{suffix}"
         if f.exists():

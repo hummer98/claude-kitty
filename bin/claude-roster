@@ -1449,12 +1449,22 @@ def cmd_rename_abandon(args, out):
         rename_pending_path().unlink(missing_ok=True)
         print("控えの形が違うので消した", file=out)
         return 0
-    rost = load_roster() or {"sessions": {}}
+    # 名簿が読めなくても控えは消せるように（状態の行は出せる分だけ）
+    try:
+        rost = R.check_roster(json.loads((roster_dir() / "roster.json").read_text()))
+        roster_line = ", ".join(r for r in (old, new) if r in rost["sessions"]) or "どちらもいない"
+    except FileNotFoundError:
+        roster_line = "名簿が無い"
+    except (OSError, ValueError) as e:
+        roster_line = f"読めない（{e}）"
     place, _note = browser_place()
-    lines = [f"付け替えの控え（{old} → {new}）を捨てた（何も移していない。いまの状態）:",
-             f"  名簿: {', '.join(r for r in (old, new) if r in rost['sessions']) or 'どちらもいない'}"]
+    lines = [f"付け替えの控え（{old} → {new}）を捨てた。この命令は何も移さない。いまの状態:",
+             f"  名簿: {roster_line}"]
     lines += ["  " + x for x in RN.state_lines(ENV, old, new, place[0] if place else None)]
     lines.append(f"  続けるなら残りを手で片付けるか、名簿に {new} がいれば claude-roster rename {old} {new} --sweep")
+    if place and RN.key_or_none(old) and (place[0] / RN.profile_key(old)).exists():
+        lines.append(f"  プロファイル {RN.profile_key(old)} は --sweep では移らない。手で移すか、もう一度 "
+                     f"claude-roster rename {old} {new} を打つ")
     rename_pending_path().unlink(missing_ok=True)
     for line in lines:
         print(line, file=out)
@@ -1481,12 +1491,8 @@ def cmd_rename(args, view, conf):
     if why:
         die(why, 3)
     wait = envf("CLAUDE_ROSTER_RENAME_LOCK_WAIT", 10)
-    # ロックの前に済ませられるもの（プロファイルの置き場・kitty の役割）は先に
+    # ロックの前に済ませられるもの（プロファイルの置き場）は先に
     place, bnote = (None, None) if args.sweep else browser_place()
-    kitty_roles = set()
-    for _sock, data in kitties():
-        note_pane_config_dirs(data)
-        kitty_roles |= roles_in(data)
     lock = None if args.dry_run else rename_lock(wait)
     if lock is None and not args.dry_run:
         die("名簿のロックを取れない（自動の保存か、ほかの命令が名簿を書いている。少し待ってもう一度）")
@@ -1496,6 +1502,11 @@ def cmd_rename(args, view, conf):
     if args.dry_run:
         rb.close()
         rb = None
+    # kitty はロックの中で読む（読んでからロックを取るまでの間に wake OLD が終わると、OLD のペインを見落とすため）
+    kitty_roles = set()
+    for _sock, data in kitties():
+        note_pane_config_dirs(data)
+        kitty_roles |= roles_in(data)
     rost = load_roster()
     if rost is None:
         die("名簿が無い（先に claude-roster save）", 3)

@@ -4461,7 +4461,8 @@ class RenameLive(unittest.TestCase):
         self.env.pop("CLAUDE_ROSTER_RENAME_FAIL")
         before = self.snap()
         out = self.roster("rename", "--abandon").stdout
-        self.assertIn(f"付け替えの控え（{O} → {N}）を捨てた", out)
+        self.assertIn(f"付け替えの控え（{O} → {N}）を捨てた。この命令は何も移さない。いまの状態:", out)
+        self.assertIn(f"プロファイル role-{O} は --sweep では移らない", out)
         self.assertIn(f"名簿: {N}", out)
         self.assertIn(f"{O}: claude-waits の待ち・ワークシート・プロファイル role-{O}", out)
         self.assertIn(f"{N}: relay の inbox 1", out)
@@ -4470,6 +4471,28 @@ class RenameLive(unittest.TestCase):
         before.pop("data/rename.pending.json")
         self.assertEqual(after, before)  # 控えを消すだけ
         self.assertIn("単独で", self.roster("rename", O, N, "--abandon", ok=(1,)).stderr)
+        # 名簿が読めなくても控えは消せる
+        pend = self.d / "data/rename.pending.json"
+        pend.write_text(json.dumps({"old": O, "new": N, "session_id": SID_C}))
+        (self.d / "data/roster.json").write_text("{壊れた")
+        out = self.roster("rename", "--abandon").stdout
+        self.assertIn("名簿: 読めない", out)
+        self.assertFalse(pend.exists())
+
+    def test_rename_reads_kitty_inside_lock(self):
+        # 名簿のロックを待っている間に wake OLD が終わった（OLD のペインが出た）: ロックの中で読み直して断る
+        import fcntl
+        with open(self.d / "data/.lock", "w") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            p = subprocess.Popen([sys.executable, str(ROOT / "bin/claude-roster"), "rename", self.OLD, self.NEW],
+                                 env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            time.sleep(1.0)  # rename がロックを待っている（前の作りなら、この間に kitty を読み終えている）
+            self.assertIsNone(p.poll())
+            self.write_ls([win(1, "lead", []), win(2, "a", []), win(3, self.OLD, [])])
+        out, err = p.communicate(timeout=30)
+        self.assertEqual(p.returncode, 3, out + err)
+        self.assertIn("kitty に印のペインがある", err)
+        self.assertIn(self.OLD, self.saved()["sessions"])
 
     # -- プロファイルの鍵 --
 
@@ -4513,6 +4536,10 @@ class RenameLive(unittest.TestCase):
         conflicts = []
         RN.move_browser(root, st, "dev-b", "dev-c", conflicts=conflicts)
         self.assertEqual(conflicts, [(str(root / "role-dev-b"), str(root / "role-dev-c"))])
+        # フォルダだけの衝突でも、台帳の鍵は動かさない（半端に移さない）
+        led = json.loads((root / "ledger.json").read_text())
+        self.assertEqual((led.get("role-dev-b"), "role-dev-c" in led), ({"notes": ["新"]}, False))
+        self.assertTrue((root / "role-dev-a").exists())  # 台帳の衝突のときはフォルダも動かさない
         # 台帳の書き換えは 0600 の一時ファイルから
         (root / "ledger.json").write_text(json.dumps({"role-x1": {}}))
         RN.move_browser(root, st, "x1", "x2")
