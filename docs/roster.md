@@ -10,6 +10,7 @@ claude-roster status               # 名簿といまの差（いない役割・I
 claude-roster restore              # 名簿の役割のうち、いないものを開いて並べ直す（kitty が無ければ kitty ごと）
 claude-roster restore dev-a        # その役割だけ開く
 claude-roster restart dev-a --model sonnet   # 1 人を、同じペインで開き直す（idle か、何も実行せず人の返事を待っているときだけ）
+claude-roster restart dev-a        # dev-a の claude が自分で打つと予約になり、いまのターンが終わってから開き直す
 claude-roster sleep dev-a          # 1 人を寝かせる（claude を止めてペインを閉じ、名簿に残す。idle のときだけ）
 claude-roster wake dev-a           # 寝かせた役割を開き直し、同じ会話を resume する
 claude-roster fork dev-a dev-b     # dev-a の会話を分けて、新しい役割 dev-b のペインで開く（dev-a はそのまま）
@@ -136,7 +137,8 @@ systemctl --user daemon-reload && systemctl --user enable --now claude-roster-sa
 
 1 人を同じペインで開き直す。send-text と send-key は使わず、SIGTERM と claude-wait の「続きの指示」で行う。
 
-1. 設定の `view.guard` のプロセス（全画面のアプリなど）が動いていれば、前面かどうかにかかわらず止めない（exit 2。`--dry-run` は注意を出して計画を見せる）。
+1. 設定の `view.guard` のプロセス（全画面のアプリなど）が動いていても通す（1 人の claude を同じペインで開き直すだけで、窓を開かず、
+   並べ替えもしないため。sleep・reboot は断る）。自分を指定したときは、その場で止めずに予約になる（下の「自分を開き直す」）。
 2. そのペインの claude が idle であること: `~/.claude/sessions` の `status` が `idle`、かつ `claude-state get` が空・idle・done、
    または下の「開き直してよい待受中」（exit 3）。
    背景のシェル（終わらない待ちのループなど）が残っていると `status` は `shell` のままになる。そのときは断りの文に
@@ -144,8 +146,9 @@ systemctl --user daemon-reload && systemctl --user enable --now claude-roster-sa
    [waitfor.md](waitfor.md#長く続く背景のシェルを見る)）。
 3. その claude が、続きの指示に対応した claude-wait（`$XDG_RUNTIME_DIR/claude-wait/<ID>.waiter` の pid と、claude の親の pid が一致）から
    開かれていること。そうでなければ止めない（止めてもシェルに戻るだけなので）。
-4. `$XDG_RUNTIME_DIR/claude-wait/<ID>.next` に cwd・モデル・claude-wait の pid・時刻を書き、止める直前にもう一度 idle（2 と同じ規則）と保護するプロセスを確認してから
-   SIGTERM を送る。モデルは `--model` > 名簿、フォルダは `--cwd` > 名簿。
+4. `$XDG_RUNTIME_DIR/claude-wait/<ID>.next` に cwd・モデル・claude-wait の pid・時刻を書き、止める直前にもう一度、同じプロセス・同じ会話・同じ claude-wait のままで
+   idle（2 と同じ規則）かを確認してから SIGTERM を送る。`.next` を書く前から開き直しの確認までは、役割ごとの「止める」ロック（sleep と共通）と
+   reboot のロックを持つ（restart どうしは共有）。同じ役割を restart・sleep が止めている途中か、reboot が進行中（予約して待っている間も）なら exit 3。モデルは `--model` > 名簿、フォルダは `--cwd` > 名簿。
 5. claude-wait は claude が終わったあと、自分宛て（pid が一致）で 5 分以内の `.next` があれば消して読み、シェルに戻らずに、
    その cwd とモデルで、指示の中の ID（いまの会話。/clear のあとは claude-wait の引数の ID と違う）を resume し直す
    （前のプロセスが確実に終わるのを待ってから）。`.waiter` と `.next` の名前は claude-wait の引数の ID。
@@ -197,13 +200,40 @@ host が止まっても前面が残っていれば、少し待って前面も止
   `kind=interactive` で開いた。それでも `--allow-bg` は要る（背景の会話も止めることを明示する）。無ければ exit 3。
 - `--dry-run` は止めるもの（host の pid と `claude stop` の jobId、前面の pid）と開き直す ID を出す。`--allow-bg` が無ければ、要ると
   添えて exit 0（計画を見せるのが `--dry-run` の役目で、`--allow-bg` が要るのは実行のときだけ。ふつうの kind=bg の `--dry-run` は、
-  止める pid を決められないので前のまま exit 3）。保護するプロセスが動いていても、`--dry-run` は注意を出して計画を見せる。
+  止める pid を決められないので前のまま exit 3）。
 - 名簿の ID は、次の保存で新しい ID になる（保存は前面の claude の記録の ID を読むため）。
 
 組が見つからない（host が死んでいる・`parkedJobId` だけがある）ときは、ふつうのペインとして前面を止め、前面の ID を開き直す。
 
 止めたあと開き直したのを確認できない・前面を止められないときも、続きの指示を消して exit 1（あとで人が前面を終えたときに、
 勝手に別の ID が開かないように）。
+
+### 自分を開き直す（予約）
+
+`claude-roster restart <自分の役割> [--model M] [--cwd DIR] [--wait 秒] [--dry-run]`
+
+claude が自分の役割を指定すると（見つけ方は [reboot](#reboot) の「呼んだ claude」と同じ）、いまはターンの途中なので、その場では止めない。
+**切り離した作業プロセス**（reboot と同じ切り離し）を起こして「予約した」ですぐ戻り（exit 0）、作業プロセスがターンの終わりを待って、
+上と同じ手順で開き直す。版を上げた Claude Code や、書き換えた設定・モデルで、自分を同じ会話のまま開き直すときに使う。
+
+**入力欄の打ちかけの文は、開き直すと消える。**
+
+- 予約の前に見るもの（だめなら予約せず exit 3）: 上の 3（claude-wait）、ペインとセッションの記録、開き直すフォルダ、切り離す手段。背景に
+  移った会話と背景セッション（kind=bg）は予約できない（別の claude か端末から `--allow-bg` で開き直す）。idle かどうかは見ない。
+- 待つ: 2 と同じ規則で idle が 3 秒続くまで。背景のコマンド・サブエージェントの実行中、許可の確認や質問の画面が出ている間は待つ。
+  上限は 1800 秒（`--wait 秒` で変える。ほかの役割を指定したときは効かず、注意を出す）。過ぎたら、止めずにやめる。
+  判断待ちの判定（[pending.md](pending.md)）が残っていれば、その結果も待つ（最大 60 秒。過ぎたら進む）。
+- 待つ間か止める直前に、予約のときと違うものになっていたら、止めずにやめる: claude のプロセス（pid と起動時刻）・会話の ID（`/clear`）・
+  背景に移った・claude-wait・ペイン（window id と、その前面の claude）・役割の名前。ペインと名前は idle になったときと止める直前に見る。
+  セッションの記録が一瞬空になった・`kitten @ ls` が失敗したのは「変わった」とみなさず、次の回に見直す。
+- 予約は 1 人に 1 つ（2 つ目は exit 3）。予約中でも、その場の restart・sleep はほかから打てる（予約のほうが気づいてやめる）。
+- 取り消す: 予約の出力にある `touch …/restart-<時刻>-<pid>.cancel`。
+- 知らせ: うまくいったときはログだけ（開き直した会話に余計なターンを起こさない）。止める前にやめたら本人へ、止め始めたあとの失敗は
+  本人に届かないので統括（`view.left`）へ、`claude-relay send local/<役割>` で 1 通。送れない（`relay.receivers` に無いなど）か、
+  統括自身の予約で止め始めたあとに失敗したときは、音なしのデスクトップの通知。
+- `--dry-run` は、予約になることと対象を出すだけ（ファイルも残さない）。
+- 記録: `$XDG_RUNTIME_DIR/claude-roster/restart-<時刻>-<pid>` の `.json`（計画。フォルダ・モデル・`--timeout` は予約のときの値を使う）・
+  `.log`・`.state.json`・`.result.json`。
 
 ## sleep / wake
 
@@ -214,13 +244,14 @@ host が止まっても前面が残っていれば、少し待って前面も止
 1. 統括（`view.left`）と常時表示（`view.pinned`）の役割は寝かせない（exit 3。`--force` でも断る）。タブごとの統括（`view.leads` に書いた役割）も
    同じく断る（exit 3。そのタブの知らせの回し先と並べ方の基準が無くなるので）。こちらは `--force` で寝かせる。いまどのタブの統括かは見ず、
    `view.leads` に書いてあれば断る（`view.left` と同じ役割は `view.left` として扱う）。`--dry-run` も同じ判定で断る。
-   保護するプロセス（`view.guard`）が動いていれば止めない（exit 2）。
+   保護するプロセス（`view.guard`）が動いていれば止めない（exit 2。restart と違う）。
 2. そのペインの claude が idle であること（restart と同じ: `~/.claude/sessions` の `status` が `idle`、`claude-state get` が空・idle・done。
    exit 3）。`--force` で idle の確認を省く（1 のタブごとの統括を断るのも省く）。claude がいない（シェルや待っているだけの）ペインは断る。
 3. その claude を開いた claude-wait が続きの指示に対応していれば、`<ID>.next` に「終わる」の指示（`"action": "exit"`。
    `session_id` は null）を書く。claude-wait は claude が終わったあと、シェルに戻らずに終わる（ペインが閉じる）。
    前の版の claude-wait はこの指示を ID の形で断ってシェルに戻るだけで、同じ会話を開き直すことは無い。
-4. 止める直前にもう一度 idle と保護するプロセスを確かめ、claude に SIGTERM を送る（restart と同じ。send-text の /exit は使わない。
+   ここから終わりまで、restart と同じ「止める」ロックを持つ（同じ役割を restart が止めている途中なら exit 3）。
+4. 止める直前にもう一度 idle と保護するプロセスを確認し、claude に SIGTERM を送る（send-text の /exit は使わない。
    打ち込む先を取り違えないように）。背景セッション（kind=bg）は `--allow-bg` を付けたときだけ。host を止めたあとに前面が残っていれば、
    止める前に覚えた起動時刻と同じプロセスのとき（claude-wait がいればその子のときも）だけ前面も止める。
 5. `--timeout`（既定 30 秒）で止まらなければ、続きの指示を消し、ペインは閉じず名簿も変えない（exit 1）。
@@ -260,8 +291,8 @@ kitty そのものを終わらせて起動し直し、元の配置・会話に�
 
 | 条件 | 終了コード |
 |---|---|
-| 設定の `view.guard` のプロセスが動いている（前面かどうかによらない。restart・sleep と同じ。`--force` でも断る） | 2 |
-| ほかの reboot が進行中（`$XDG_RUNTIME_DIR/claude-roster/reboot.lock` を作業プロセスが最後まで持つ） | 3 |
+| 設定の `view.guard` のプロセスが動いている（前面かどうかによらない。sleep と同じ。1 人だけ開き直す restart は断らない。`--force` でも断る） | 2 |
+| ほかの reboot が進行中（`$XDG_RUNTIME_DIR/claude-roster/reboot.lock` を作業プロセスが最後まで持つ）か、restart が 1 人を止めて開き直している途中（同じロックを短い間持つ。文は同じ「進行中」） | 3 |
 | 切り離して動かす手段が無い | 3 |
 | 統括（`view.left`）のペインが kitty に無い（段組みを名簿に残せないので） | 3 |
 | 背景セッション（kind=bg）の claude がいる（`--allow-bg` で、restart と同じく JSON の pid を止める） | 3 |
@@ -299,7 +330,7 @@ kitty の外から呼んだときは呼んだ claude がいないので、作業
    2. 保護するプロセスと、全員（呼んだ claude も）の idle をもう一度確認する（`--wait` の秒数まで待つ）。だめならやめる。
    3. 名簿のロックを持ち（自動の保存が途中の名簿を書かないように）、名簿をもう一度保存する。
    4. 各 claude を止める: claude-wait から開いたものは `<ID>.next` に「終わる」の指示（sleep と同じ）を書き、claude-wait が開き直さずに
-      終わるようにする。止める直前にもう一度（restart と同じ）、全員の idle と保護するプロセスを確かめ、だめならやめる（書いた指示は消す）。
+      終わるようにする。止める直前にもう一度、全員の idle（restart と同じ規則）と保護するプロセスを確認し、だめならやめる（書いた指示は消す）。
       SIGTERM は全員に続けて送り（順番に意味は無い）、会話記録が書き終わるよう、全員が終わるのを待つ（30 秒）。
    5. kitty に SIGTERM を送る（確認のダイアログを出さずに終わる。kitty 0.51 で `confirm_os_window_close 1` でも出ないのを計測した）。
       送る前に pid の起動時刻が計画のときと同じかを見る。20 秒で終わらなければ SIGKILL。
@@ -363,7 +394,7 @@ kitty は動いていて一部だけ欠けているときも同じ `claude-roste
    シェルに戻った）なら名簿の ID で分ける。その ID がどこかで開かれていれば断る。claude-wait が待っているだけのペインも断る。
    NEW のフォルダが、名簿か kitty にいるほかの役割（SRC を含む）のフォルダと同じときも断る（2 人が同じメモリと同じ会話記録の
    置き場に書くため。パスは realpath でそろえる）。フォルダが分からない・名前に制御文字があるときも exit 3。
-2. 保護する窓（`view.guard`）が前面にあるときは開かない（restore・wake と同じ。`--force` で実行、exit 2）。restart・sleep と違って
+2. 保護する窓（`view.guard`）が前面にあるときは開かない（restore・wake と同じ。`--force` で実行、exit 2）。sleep と違って
    止めるものが無いので、保護するプロセスが背面で動いているだけなら開く。
 3. NEW のフォルダ（既定は SRC のフォルダの親/NEW、`--cwd` で指定）を作る。**すでにあるものは上書きせず、足りないものだけ作る**
    （フォルダと CLAUDE.md を先に用意しておいてよい）。`.claude/settings.json` が無ければ作る:
@@ -541,7 +572,9 @@ reboot: `CLAUDE_ROSTER_DETACH`（`systemd-run`・`double-fork`・`none`。既定
 `CLAUDE_ROSTER_REBOOT_KITTY_TIMEOUT`（20）、`CLAUDE_ROSTER_REBOOT_VERIFY_WAIT`（30）、`CLAUDE_ROSTER_KITTY_WAIT`（restore が新しい kitty を待つ秒、20）。
 ほかの `CLAUDE_ROSTER_REBOOT_*`・`CLAUDE_ROSTER_SYSTEMD_RUN` は試験用（`CLAUDE_ROSTER_REBOOT_TEST_HOOK` は段階の名前で呼ぶ差し込み。本番では設定しない）。
 restart: `CLAUDE_ROSTER_CLAUDE`（背景に移った会話の host を止める `claude stop` のコマンド。既定は設定の `roster.claude`、無ければ `claude`）。
-試験用: `CLAUDE_ROSTER_RESTART_TEST_HOOK`（止める直前の確認の前に `before-recheck` で呼ぶ差し込み。本番では設定しない）、
+自分の予約: `CLAUDE_ROSTER_RESTART_SETTLE`（idle が続く秒、既定 3）、`CLAUDE_ROSTER_RESTART_JUDGE_WAIT`（判断待ちの判定を待つ秒、60）、
+`CLAUDE_ROSTER_RESTART_POLL`（見る間隔の秒、1）。`CLAUDE_ROSTER_DETACH`・`CLAUDE_ROSTER_RELAY_CMD` は reboot と共通。
+試験用: `CLAUDE_ROSTER_RESTART_TEST_HOOK`（止める直前の確認の前に `before-recheck`、SIGTERM のあとに `after-term` で呼ぶ差し込み。本番では設定しない）、
 `CLAUDE_ROSTER_RESTART_REOPEN_WAIT`（止めたあと開き直しを待つ秒、既定 30）。
 new: `CLAUDE_ROSTER_NEW_WAIT`（開いたあと ID の claude を待つ秒、既定 15。0 で待たない。0 のときは最初の文のファイルを消さず、
 渡ったかは確認しない = `prompt_delivered: null`）。claude-wait: `CLAUDE_WAIT_FRESH_FAIL`（始め直しが断られたと見なす早さの秒、既定 5）。fork: `CLAUDE_ROSTER_FORK_WAIT`（同じく 15）。
@@ -553,6 +586,7 @@ new: `CLAUDE_ROSTER_NEW_WAIT`（開いたあと ID の claude を待つ秒、既
 `python3 tests/roster_test.py`（kitty も claude も使わない。偽の kitten と偽の claude で、restart の停止から開き直しまでを通す）。
 `python3 tests/reboot_test.py`（reboot。偽の kitty（sleep の pid の socket）・偽の起動役・偽の claude-relay・notify-send・osascript・
 systemd-run で、予約から切り離し・止める・kitty を終わらせる・restore・確認・知らせるまでを通す）。
+`python3 tests/restart_self_test.py`（自分を指定した restart の予約と、restart・sleep・reboot の止める区間のロック）。
 
 kitty を使った確認は、本物の kitty に触れないよう、見えない画面（`cage` の headless backend）に別の `XDG_RUNTIME_DIR`・別のクラスの
 kitty を起動し、ダミーの名簿と偽の claude で行う:
@@ -572,6 +606,9 @@ env -u DISPLAY XDG_RUNTIME_DIR=$S/rt WAYLAND_DISPLAY=wayland-0 KITTY_CONFIG_DIRE
   `claude-wait` で開き直せば使える）。
 - ふつうの背景セッション（kind=bg）の restart（SIGTERM）は、実物では確認していない（単体テストだけ）ので、`--allow-bg` が要る。
   背景に移った会話の restart（`claude stop <jobId>`）は実物で確認した（2026-12、linux）が、これも `--allow-bg` が要る。
+- 自分の予約（restart）は、偽の kitty と偽の claude でだけ通した（本物の systemd-run の作業プロセスが残ることも、まだ）。
+- 自分の予約が、同じ会話から打った reboot の進行中に当たると、やめたことを本人に知らせる 1 通が新しいターンを起こし、reboot が待つ
+  idle が延びることがある（両方を続けて打たない。reboot だけで全員が開き直る）。
 - idle の判定は Claude Code の status と claude-state で、背景の shell・monitor のタスク（claude-state は数えない）は見ない。
   背景で長いコマンドや Monitor を回している役割は、止める前に確認する。
 - kitty を `claude-roster restore` 以外の方法（ふつうのセッションファイルで新しい claude）で起動し直すと、5 分後の自動の保存で
