@@ -12,6 +12,8 @@
 
 ### 変更
 
+- `claude-roster` の `new`・`fork`・`wake`・`restore`: 動いている kitty の standby タブに役割を足したあと、standby を等分にするようにした。足すたびに前のペインが割れて、段が 3 段・4 段と増え、後から足したペインほど細くなっていたため。足す場所も、段が `view.max_rows`（既定 2）より少なければ下の段、足りていれば人数の少ない段の右端にする。入力先・前面のタブ・ほかのタブは、途中も動かない。何人足しても最後に 1 回。最大化中・統括（`view.left`・`view.leads`）が standby にいる・保護する窓が前面・ほかの `claude-view` が並べ替え中・kitty が 0.47.2 より古いときは、足すだけで注意を 1 行出す。終了コードは変わらない（[docs/roster.md](docs/roster.md#standby-に足したあとの等分)）。
+- `claude-roster fork`: 新しい会話の ID を待つ前に、名簿に項目を書くようにした（待っている間に止められても、開いた役割が名簿に残る）。
 - `claude-browser login wait`（macOS だけ）: ログインを頼むとき、Chrome を前に出すようにした。**入力先も Chrome に移る**（ログインのあとも kitty には戻さない）。macOS には「常に最前面」が無く、Chrome が kitty の後ろに隠れたまま、頼まれたことに気づけなかったため。前に出すのは 1 回の `wait` で 1 回だけ。`login check`・`open`・`show`・`move` と、Linux の動きは変わらない（[docs/browser-login.md](docs/browser-login.md#wait)）。
 
 ### 修正

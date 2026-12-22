@@ -247,6 +247,38 @@ def tab_plan(rows, back=None):
     return ops
 
 
+def side_slot(tab, fraction, max_rows=None):
+    """統括のいないタブ（standby）に 1 人足す場所。(隣にするペインの window id, "vsplit"／"hsplit", 下の段へ動かすか)。
+
+    前にあるペインを割ると、そのペインだけが細かく割れて段が増えていくので、足す相手を選ぶ:
+    - 段が max_rows（view.max_rows。None は上限なし）より少なければ、下に段を足す。最後の段が 1 人ならそのペインを
+      上下に割る。2 人以上なら、1 人を割っても段にならないので、いったん右端に足して「下の段へ動かす」を True にする
+      （layout_action move_to_screen_edge bottom。動かせなくても、右端に足しただけの崩れない形で残る）。
+    - 段が足りていれば、人数の少ない段（同じなら上）の右端に足す。段の切り直しはしない。
+    ペインが 1 つも無ければ None。位置の読めないタブは KeyError・ValueError（tab_rows と同じ）。
+    """
+    rows = tab_rows(tab, fraction)
+    if not rows:
+        return None
+    if max_rows is None or len(rows) < max_rows:
+        last = rows[-1]
+        return (last[0], "hsplit", False) if len(last) == 1 else (last[-1], "vsplit", True)
+    return min(rows, key=len)[-1], "vsplit", False
+
+
+def rows_even(tab, fraction, slack=0.02):
+    """段の高さと、段の中の幅がそろっているか（等分のあとの確認。splits の木の形によっては等分にしてもそろわない）。"""
+    rows = tab_rows(tab, fraction)
+    if sum(map(len, rows)) < 2:
+        return True  # 1 つだけのタブの木は片側が空で、割合が半分に読める
+    for row in rows:
+        for wid in row:
+            _x, _y, w, h = fraction(tab, wid)
+            if abs(w - 1 / len(row)) > slack or abs(h - 1 / len(rows)) > slack:
+                return False
+    return True
+
+
 def is_stack(tab):
     """タブが stack レイアウト（ユーザーが toggle_layout stack で入力中のペインを最大化している）か。"""
     return str(tab.get("layout") or "").partition(":")[0] == "stack"

@@ -58,7 +58,7 @@ import proc  # noqa: E402
 import reboot as RB  # noqa: E402
 import roster as R  # noqa: E402
 from rundir import live_kitty_sockets, runtime_dir  # noqa: E402
-from view import overlay_ids, pin_rows  # noqa: E402
+from view import is_stack, overlay_ids, pin_rows, rows_even, side_slot, tab_lead  # noqa: E402
 
 ENV = os.environ
 KITTEN = kitten_path(ENV)
@@ -333,8 +333,9 @@ def load_roster(path=None, set_aside=False):
         return None
 
 
-def write_roster(data, generations):
-    """roster.json に書く。中身が前と意味のある違いがあれば、前のものを roster.json.1 … へ回す。"""
+def write_roster(data, generations, rotate=True):
+    """roster.json に書く。中身が前と意味のある違いがあれば、前のものを roster.json.1 … へ回す。
+    rotate=False: 回さない（同じ命令の 2 回目の書き込み。途中の形で世代を 1 つ使わないため）。"""
     d = roster_dir()
     cur = d / "roster.json"
     old = None
@@ -343,7 +344,7 @@ def write_roster(data, generations):
     except (OSError, ValueError):
         pass
     changed = R.signature(old) != R.signature(data)
-    if changed and old is not None:
+    if changed and rotate and old is not None:
         for i in range(generations - 1, 0, -1):
             src = cur if i == 1 else d / f"roster.json.{i - 1}"
             if src.exists():
@@ -446,6 +447,128 @@ def run_view(sock, left, rows, dry):
     if r.returncode == 2:
         print("claude-roster: 保護する窓が前面なので並べ直さなかった。あとで claude-view " + shown, file=sys.stderr)
     return r.returncode
+
+
+# ---- standby の等分 ---------------------------------------------------------------
+# claude-view equalize --window は、作業用のタブへ移して組み直すので、途中で入力先と前面のタブが動く。人が打っている
+# 間に足されることもあるので、ここでは focus-window と、--match の無い action（入力先のペインに効く）を送らない。
+# 足す場所を選んで段の形を保ち、最後に layout_action equalize を 1 回送るだけにする。
+
+EQUALIZE_SINCE = (0, 47, 2)  # layout_action equalize が入った kitty の版（kitty の変更履歴）
+
+
+def standby_tab(data):
+    """kitten @ ls の standby のタブ（印つきの「● standby」も。足すときと同じタブ = R.tab_matches）。無ければ None。"""
+    match = R.tab_matches(data).get(R.STANDBY)
+    return next((t for osw in data or [] for t in osw.get("tabs", []) if match and f"id:{t.get('id')}" == match), None)
+
+
+def standby_skip(tab, view, left):
+    """standby を「統括のいない、段のタブ」として扱えない理由。扱えるなら None。"""
+    lead = tab_lead(tab, left, [view["left"], *(view.get("leads") or ())])
+    if lead is not None:
+        return f"統括の {lead} が standby にいる"
+    if is_stack(tab):
+        return "standby が最大化中（stack）"
+    layout = str(tab.get("layout") or "").partition(":")[0]
+    return None if layout == "splits" else f"standby が {layout or '不明'} のレイアウト"
+
+
+def standby_place(data, view, left):
+    """standby に 1 人足す場所（view.side_slot）。standby がまだ無い・段として読めないなら None（今までどおり前のペインの下）。"""
+    tab = standby_tab(data)
+    if tab is None or standby_skip(tab, view, left):
+        return None
+    try:
+        return side_slot(tab, tab_pane_fraction, view.get("max_rows"))
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def view_lock(wait=5.0):
+    """claude-view の並べ替えのロック（bin/claude-view の take_lock と同じファイル）。wait 秒で取れなければ None。"""
+    fh = open(RT / "claude-view.lock", "w")
+    deadline = time.monotonic() + wait
+    while True:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fh
+        except OSError:
+            if time.monotonic() >= deadline:
+                fh.close()
+                return None
+            time.sleep(0.1)
+
+
+def standby_new_row(sock, place, launched):
+    """段の右端に足したペイン（launched は kitten @ launch の出力）を、下の新しい段へ動かす（place が求めるときだけ）。
+
+    move_to_screen_edge は、そのタブで前にあるペインを動かす。開いたばかりのペインが前にあるときだけ送る（人が standby に
+    いれば、前にあるのは人のペインなので送らない）。動かせなくても、段の右端に足しただけの形で残るので、何も言わない。"""
+    wid = R.launched_window_id(launched)
+    if not place or not place[2] or wid is None:
+        return
+    try:
+        lock = view_lock()
+        if lock is None:
+            return
+        with lock:
+            tab = standby_tab(ls(sock)) or {}
+            if any(w.get("id") == wid and w.get("is_active") for w in tab.get("windows", [])):
+                kitten(sock, "action", "--match", f"id:{wid}", "layout_action", "move_to_screen_edge", "bottom", check=False)
+    except (Exception, SystemExit):  # noqa: BLE001  equalize_standby と同じ（足した役割と終了コードを変えない）
+        pass
+
+
+def kitty_version():
+    """kitten の版（(0, 51, 0) の形）。読めなければ None。"""
+    r = subprocess.run([KITTEN, "--version"], capture_output=True, text=True, timeout=10)
+    m = re.search(r"(\d+)\.(\d+)\.(\d+)", r.stdout or "")
+    return tuple(map(int, m.groups())) if m else None
+
+
+def equalize_standby(sock, view, left, roles):
+    """roles を足し終わった standby のタブを等分にする。入力先・前面のタブ・ほかのタブは動かさない。
+
+    足すことはもう済んでいるので、できないとき・失敗したときも、注意を 1 行出すだけで続ける。roles がだれも standby に
+    いなければ（統括のタブへ出したあとなど）何もしない。"""
+    try:
+        why = _equalize_standby(sock, view, left, set(roles))
+    except (Exception, SystemExit) as e:  # noqa: BLE001  足した役割と終了コードを変えないため、どんな失敗でもここで止める
+        why = f"{type(e).__name__}: {e}"
+    if why:
+        print(f"claude-roster: 注意: {why}。足した役割はそのまま", file=sys.stderr)
+
+
+def _equalize_standby(sock, view, left, roles):
+    no = "standby を等分にしなかった"
+    tab = standby_tab(ls(sock))
+    if tab is None or not roles & roles_in([{"tabs": [tab]}]) or len(tab["windows"]) < 2:
+        return None
+    if guarded_in_front(view["guard"]):
+        return f"保護する窓（view.guard）が前面なので、{no}"
+    ver = kitty_version()
+    if ver is not None and ver < EQUALIZE_SINCE:
+        return f"kitty {'.'.join(map(str, ver))} には layout_action equalize が無いので（{'.'.join(map(str, EQUALIZE_SINCE))} から）、{no}"
+    lock = view_lock()
+    if lock is None:
+        return f"claude-view が並べ替えの途中なので、{no}"
+    with lock:
+        tab = standby_tab(ls(sock))  # ロックを待つ間に、並びも最大化も変わりうるので読み直す
+        if tab is None:
+            return f"standby のタブが読めないので、{no}"
+        why = standby_skip(tab, view, left)
+        if why:
+            return f"{why}ので、{no}" if why.endswith("いる") else f"{why}なので、{no}"
+        wid = next(w["id"] for w in tab["windows"] if (w.get("user_vars") or {}).get("role") in roles)
+        r = kitten(sock, "action", "--match", f"id:{wid}", "layout_action", "equalize", check=False)
+        if r.returncode:
+            return f"{no}（{r.stderr.strip() or 'kitten @ action の失敗'}）"
+        tab = standby_tab(ls(sock))
+    if tab is not None and not rows_even(tab, tab_pane_fraction):
+        # 段の途中のペインだけが上下に割れている形など。木を組み直さないとそろわない
+        return "standby を等分にしたが、段か幅がそろっていない（standby のペインで ctrl+shift+l = claude-view equalize --balance で並べ直せる）"
+    return None
 
 
 def cmd_restore(args, view, conf):
@@ -560,13 +683,21 @@ def restore(args, view, conf, rost):
     for role in launch:
         # 統括は名簿の統括のタブ（無ければ新しいタブ）へ。ほかは standby に入れて claude-view rows で前に出す
         title = (main["title"] or "main") if role == left and main else R.target_tab(rost, role, pins)
-        a = R.launch_args(role, rost["sessions"][role], wait_cmd, title, tabs.get(title))
+        place = standby_place(data, view, left) if title == R.STANDBY else None
+        a = R.launch_args(role, rost["sessions"][role], wait_cmd, title, tabs.get(title), place=place)
         print("足す: " + role + (f"（タブ {title}）"))
         if args.dry_run:
             print("  kitten @ " + " ".join(a))
             r = None
         else:
             r = kitten(sock, *a)
+            if title == R.STANDBY:
+                standby_new_row(sock, place, r.stdout)
+                if role != launch[-1]:
+                    try:
+                        data = ls(sock) or data  # 次の役を足す場所を、いま足したペインも入れて決める
+                    except (OSError, subprocess.SubprocessError):
+                        pass  # 場所が少しずれるだけなので、残りの役を足すほうを続ける
         if title not in tabs:
             # 開いたタブに、同じタブの役を続けて足す（--dry-run では新しいペインの id が無いので題で見せる）
             tabs[title] = R.launched_tab_match(r.stdout if r else "", title)
@@ -584,6 +715,8 @@ def restore(args, view, conf, rost):
             time.sleep(0.5)
         run_view(sock, left, None, args.dry_run)
     lock.close()
+    if not args.dry_run and exclude is None:  # reboot の作業プロセス（exclude）では、戻ったかの確認の前に手を入れない
+        equalize_standby(sock, view, left, launch)
     return 0, launch, skipped
 
 
@@ -1120,7 +1253,8 @@ def cmd_fork(args, view, conf):
     claude = R.claude_for(cwd, conf.get("claude")) or "claude"
     command = R.fork_command(src_sid, new, model, prompt, config_dir, claude)
     tabs = R.tab_matches(data)  # 印つきの「● standby」にも足す（restore と同じ当て方）
-    a = R.launch_args(new, {"cwd": cwd}, None, R.STANDBY, tabs.get(R.STANDBY), command=command)
+    place = standby_place(data, view, view["left"])
+    a = R.launch_args(new, {"cwd": cwd}, None, R.STANDBY, tabs.get(R.STANDBY), command=command, place=place)
     print(f"{new}: {src} の会話（{src_sid[:8]}）を分けて、{cwd} / モデル {model or '既定'} で開く（{src} はそのまま）")
     for name, p, what in items:
         print(f"  {name}: {p}（{what}）")
@@ -1139,7 +1273,7 @@ def cmd_fork(args, view, conf):
         print(f"  最初の文: {lines[0][:60]}{more}（{len(prompt)} 文字、{len(lines)} 行）")
         # 文そのものは出さない（長い・改行が入る）。打つ命令では <最初の文> に置き換えて見せる
         shown = R.launch_args(new, {"cwd": cwd}, None, R.STANDBY, tabs.get(R.STANDBY),
-                              command=R.fork_command(src_sid, new, model, "<最初の文>", config_dir, claude))
+                              command=R.fork_command(src_sid, new, model, "<最初の文>", config_dir, claude), place=place)
     print("  kitten @ " + shlex.join(shown))
     if args.dry_run:
         return 0
@@ -1156,7 +1290,13 @@ def cmd_fork(args, view, conf):
                 fh.write(json.dumps(settings, ensure_ascii=False, indent=2) + "\n")
         else:
             os.makedirs(p, exist_ok=True)
-    kitten(sock, *a)
+    r = kitten(sock, *a)
+    if rost is not None:
+        # ID を待つ前に一度書く（等分や待ちの途中で止められても、開いた役割が名簿に残るように）
+        R.add_forked(rost, new, R.fork_entry(src, src_sid, new, cwd, model, config_dir, time.time()))
+        write_roster(rost, conf["generations"])
+    standby_new_row(sock, place, r.stdout)
+    equalize_standby(sock, view, view["left"], [new])
     # 新しい ID が見えれば名簿に書く（見えなければ null のまま、次の save がペインから拾う）
     try:
         wait_s = float(ENV.get("CLAUDE_ROSTER_FORK_WAIT", "15"))
@@ -1168,11 +1308,9 @@ def cmd_fork(args, view, conf):
     else:
         print(f"新しいセッション ID は {wait_s:.0f} 秒で見えなかった（次の claude-roster save で入る）")
     if rost is not None:
-        e = R.fork_entry(src, src_sid, new, cwd, model, config_dir, time.time())
         if new_sid:
-            e["session_id"] = new_sid
-        R.add_forked(rost, new, e)
-        write_roster(rost, conf["generations"])
+            rost["sessions"][new]["session_id"] = new_sid
+            write_roster(rost, conf["generations"], rotate=False)
         print(f"開いた: {new}（名簿に足した）")
     else:
         print(f"開いた: {new}（名簿が無いので、claude-roster save で載せる）")
@@ -1272,9 +1410,11 @@ def cmd_new(args, view, conf):
     pfile = RT / "claude-wait" / f"{sid}.prompt"
     tabs = R.tab_matches(data)  # 印つきの「● standby」にも足す（restore と同じ当て方）
 
+    place = standby_place(data, view, view["left"])
+
     def launch_for(pf):
         cmd = R.pane_command(role, pentry, wait_cmd, new=True, prompt_file=pf)
-        return R.launch_args(role, {"cwd": cwd}, None, R.STANDBY, tabs.get(R.STANDBY), command=cmd)
+        return R.launch_args(role, {"cwd": cwd}, None, R.STANDBY, tabs.get(R.STANDBY), command=cmd, place=place)
 
     a = launch_for(str(pfile) if prompt is not None else None)
     shown = launch_for("<最初の文のファイル>" if prompt is not None else None)
@@ -1309,6 +1449,8 @@ def cmd_new(args, view, conf):
     else:
         result["roster"] = "none"
     lock.close()  # 名簿は書き終えた。ID の確認を待つ間、自動の保存を止めない
+    standby_new_row(sock, place, r.stdout)
+    equalize_standby(sock, view, view["left"], [role])
     try:
         wait_s = float(ENV.get("CLAUDE_ROSTER_NEW_WAIT", "15"))
     except ValueError:

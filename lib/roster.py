@@ -874,19 +874,21 @@ def session_file(roster, launch, wait_cmd, header="", pinned=(), max_rows=None):
     return "\n".join(lines) + "\n"
 
 
-def launch_args(role, entry, wait_cmd, tab_title, tab_match, command=None):
+def launch_args(role, entry, wait_cmd, tab_title, tab_match, command=None, place=None):
     """動いている kitty に 1 人足す kitten @ launch の引数（フォーカスは動かさない）。
 
     tab_match: 足す先のタブがあればその --match（tab_matches・launched_tab_match）。無ければ None で、
     tab_title の新しいタブを作る。
-    command: ペインで動かすコマンド（argv）。省けば pane_command（claude-wait で resume）。"""
+    command: ペインで動かすコマンド（argv）。省けば pane_command（claude-wait で resume）。
+    place: 足す場所 (隣にするペインの window id, "vsplit"／"hsplit")（view.side_slot）。無ければ、そのタブの前にあるペインの下。"""
     args = ["launch", "--keep-focus", "--title", role, "--var", f"role={role}"]
     if entry.get("slot"):
         args += ["--var", f"slot={entry['slot']}"]
     if entry.get("cwd"):
         args += ["--cwd", entry["cwd"]]
     if tab_match:
-        args += ["--type=window", "--match", tab_match, "--location=hsplit"]
+        args += ["--type=window", "--match", tab_match]
+        args += ["--next-to", f"id:{place[0]}", f"--location={place[1]}"] if place else ["--location=hsplit"]
     else:
         args += ["--type=tab", "--tab-title", tab_title]
     return args + (list(command) if command is not None else pane_command(role, entry, wait_cmd))

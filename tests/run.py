@@ -4294,6 +4294,7 @@ SIDE_TESTS = {
     "mode_test": "Mode",
     "reboot_test": "Reboot",
     "forget_test": "Forget",
+    "standby_equal_test": "StandbyEqual",
     "pending_test": "Pending",
     "copy_link_test": "CopyLink",
     "perm_watch_test": "PermWatch",
