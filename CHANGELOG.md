@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+## [0.9.24] - 2026-12-23
+
 ### 追加
 
 - `claude-roster forget ROLE [--json] [--dry-run]`: 寝ている役割を名簿から消す。寝かせた役割は期限も手の `save` も見ずに残り続け、消すには名簿の JSON を手で直すしかなかったため。消すのは名簿の項目だけ（タブ・段組み・`leads` の行も）で、会話の記録・プロファイル・relay の受信箱・claude-waits の待ち・ワークシートは残し、残っているものと、設定ファイルに名前が書いてある所を注意に出す（同じ名前で `new`・`fork` すると引き継ぐ）。会話を開き直す 1 行（`claude --resume`）も出す。動いている役割・寝ている印の無い役割・`rename` の途中・`reboot` の最中は断る（[docs/roster.md](docs/roster.md#forget)）。
@@ -800,7 +802,8 @@
 - 設定ファイル `~/.config/claude-kitty/config.json`（`view.left`・`view.restore`・`view.guard`）。
 - テスト `python3 tests/run.py`（標準ライブラリだけ。kitty や Chrome は偽物）。
 
-[Unreleased]: https://github.com/hummer98/claude-kitty/compare/v0.9.23...HEAD
+[Unreleased]: https://github.com/hummer98/claude-kitty/compare/v0.9.24...HEAD
+[0.9.24]: https://github.com/hummer98/claude-kitty/compare/v0.9.23...v0.9.24
 [0.9.23]: https://github.com/hummer98/claude-kitty/compare/v0.9.22...v0.9.23
 [0.9.22]: https://github.com/hummer98/claude-kitty/compare/v0.9.21...v0.9.22
 [0.9.21]: https://github.com/hummer98/claude-kitty/compare/v0.9.20...v0.9.21
