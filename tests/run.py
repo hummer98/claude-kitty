@@ -4293,6 +4293,7 @@ SIDE_TESTS = {
     "records_test": "Records",
     "mode_test": "Mode",
     "reboot_test": "Reboot",
+    "restart_self_test": "RestartSelf",
     "forget_test": "Forget",
     "standby_equal_test": "StandbyEqual",
     "pending_test": "Pending",

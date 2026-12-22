@@ -958,33 +958,43 @@ def wait_mark_lost(rec):
     return any(k in REOPEN_OK_WAITS for k in r["waits"]) and not pending_active(r)
 
 
-def restart_refusal(role, pane, session_json, state_word, guard_running, waiter, left=None, state_rec=None):
-    """起動し直してよいか。だめなら理由（文字列）、よければ None。
+def restart_blocked(role, pane, session_json, waiter):
+    """起動し直せない理由のうち、待っても解けないもの（文字列）。無ければ None。
 
+    自分を予約で開き直すとき（bin/claude-roster の RestartWorker）は、いまターンの途中なので、予約の前に見るのはこちらだけ。
     pane: pane_session() の結果。session_json: そのセッションの ~/.claude/sessions の JSON。
-    state_word: claude-state get の 1 語（無ければ ""）。guard_running: 保護するプロセスが動いているか。
-    waiter: そのセッションを開いた claude-wait の記録 {"pid"}（無ければ None）。
-    state_rec: claude-state の記録（waiting のとき、開き直してよい待ちかを見る。wait_refusal）。
-    """
-    if guard_running:
-        return "保護するプロセス（view.guard。全画面のアプリなど）が動いているので止めない"
+    waiter: そのセッションを開いた claude-wait の記録 {"pid"}（無ければ None）。"""
     if pane is None:
         return f"{role} のペインが kitty に無い（claude-roster restore {role} で開く）"
     if pane["state"] != "running" or not pane.get("session_id"):
         return f"{role} のペインで claude が動いていない（{pane['state']}）"
     if not session_json:
         return f"{role} のセッションの記録（~/.claude/sessions）が見つからない"
-    status = session_json.get("status")
-    if status != "idle":
-        hint = "。背景のシェルが残っているかもしれない（claude-roster status で見る）" if status == "shell" else ""
-        return f"{role} は idle でない（status={status}）{hint}"
-    why = wait_refusal(state_word, state_rec)
-    if why:
-        return f"{role} は idle でない（{why}）"
     if not waiter or not pane.get("waiter_pid") or waiter.get("pid") != pane["waiter_pid"]:
         return (f"{role} の claude は、続きの指示に対応した claude-wait から開かれていない"
                 "（止めるとシェルに戻るだけなので止めない。一度 /exit して claude-wait で開き直す）")
     return None
+
+
+def restart_not_idle(role, session_json, state_word, state_rec=None):
+    """起動し直せない理由のうち、待てば解けるもの（idle でない）。idle なら None。
+
+    state_word: claude-state get の 1 語（無ければ ""）。
+    state_rec: claude-state の記録（waiting のとき、開き直してよい待ちかを見る。wait_refusal）。"""
+    status = (session_json or {}).get("status")
+    if status != "idle":
+        hint = "。背景のシェルが残っているかもしれない（claude-roster status で見る）" if status == "shell" else ""
+        return f"{role} は idle でない（status={status}）{hint}"
+    why = wait_refusal(state_word, state_rec)
+    return f"{role} は idle でない（{why}）" if why else None
+
+
+def restart_refusal(role, pane, session_json, state_word, waiter, state_rec=None):
+    """いますぐ起動し直してよいか。だめなら理由（文字列）、よければ None。引数は上の 2 つと同じ。
+
+    保護するプロセス（view.guard）は見ない: 開き直すのは 1 人の claude だけで、窓は動かさず、全画面のアプリの邪魔をしない。"""
+    return (restart_blocked(role, pane, session_json, waiter)
+            or restart_not_idle(role, session_json, state_word, state_rec))
 
 
 def stop_target(pane, session_json, sessions, allow_bg=False):

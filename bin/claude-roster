@@ -4,8 +4,10 @@
   claude-roster save [--auto]                       いまの名簿を保存する（世代を残す。--auto はタイマー用）
   claude-roster restore [ROLE...] [--from FILE] [--dry-run] [--include-absent] [--include-sleeping] [--force]
                                                     名簿の役割のうち、kitty にいないものを開いて並べ直す
-  claude-roster restart ROLE [--model M] [--cwd DIR] 1 人を起動し直す（idle か、何も実行せず人の返事を待っている待受中のときだけ。
-                                                    保護するプロセスが動いている間はしない）
+  claude-roster restart ROLE [--model M] [--cwd DIR] [--wait 秒] [--dry-run]
+                                                    1 人を起動し直す（idle か、何も実行せず人の返事を待っている待受中のときだけ。
+                                                    保護するプロセスが動いていても通す）。自分を指定すると予約になり、
+                                                    このターンが終わってから、同じペイン・同じ会話で開き直す
   claude-roster sleep ROLE [--force] [--dry-run]    1 人を寝かせる（claude を止めてペインを閉じ、名簿に残す。idle のときだけ。
                                                     view.left・view.pinned・view.leads の役割は断る。view.leads だけ --force で通る）
   claude-roster wake ROLE [--dry-run]               寝かせた役割を開き直し、同じ会話を resume する
@@ -37,6 +39,7 @@ send-text は使わない。他のセッションの claude を止めるのは r
 """
 import argparse
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -66,6 +69,8 @@ CLAUDE_HOME = Path(ENV.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")  # C
 SESSIONS = Path(ENV.get("CLAUDE_SESSIONS_DIR") or CLAUDE_HOME / "sessions")
 PROJECTS = Path(ENV.get("CLAUDE_PROJECTS_DIR") or CLAUDE_HOME / "projects")
 RT = runtime_dir(ENV)  # 記録の置き場（claude-wait と同じ。lib/rundir.py）。kitty の socket は find_sockets で探す
+
+RESTART_WAIT = 1800.0  # 自分の開き直しの予約が、ターンの終わりを待つ秒数の既定（--wait）
 
 
 def die(msg, code=1):
@@ -766,10 +771,16 @@ def find_pane(data, role):
 
 
 def restart_test_point(name):
-    """試験用: $CLAUDE_ROSTER_RESTART_TEST_HOOK <name> を動かす（止める直前の確認の前に状態を変えるため）。本番では設定しない。"""
+    """試験用: $CLAUDE_ROSTER_RESTART_TEST_HOOK <name> を動かす（止める直前の確認の前に状態を変えるため）。終了コード 10 は例外、
+    11 は SystemExit を起こす（予約の作業プロセスが失敗を知らせるかを見るため）。本番では設定しない。"""
     hook = ENV.get("CLAUDE_ROSTER_RESTART_TEST_HOOK")
-    if hook:
-        subprocess.run([hook, name])
+    if not hook:
+        return
+    rc = subprocess.run([hook, name]).returncode
+    if rc == 10:
+        raise TestFault(f"試験の差し込み: {name}")
+    if rc == 11:
+        sys.exit(1)
 
 
 def claude_stop(argv, config_dir, timeout, cwd=None):
@@ -792,13 +803,193 @@ def claude_stop(argv, config_dir, timeout, cwd=None):
     return True, (r.stdout or "").strip()[:200]
 
 
+def role_lock(kind, role):
+    """役割ごとのロック（取れなければ None。待たない）。kind は 2 つ:
+    - "stop": restart・sleep が、続きの指示を書いてから開き直し（ペインを閉じる）の確認まで持つ。2 つが重なると、
+      片方の続きの指示をもう片方が上書き・削除し、止めたのに開き直らないことがあるため。
+    - "restart": 自分の予約の作業プロセスが最後まで持つ（同じ役割の予約を 1 つにする）。
+    役割の名前には / や空白も入りうるので、ファイルの名前はハッシュにする。中身は持ち主が書く（予約のログの場所）。"""
+    name = hashlib.sha256(role.encode()).hexdigest()[:32]
+    fh = open(reboot_dir() / f"{kind}-{name}.lock", "a+")  # "w" だと、取れなかった側が持ち主の書いた中身を消す
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        fh.close()
+        return None
+    return fh
+
+
+def role_lock_note(kind, role):
+    """ロックの持ち主が書いた 1 行（予約のログの場所）。無ければ ""。"""
+    name = hashlib.sha256(role.encode()).hexdigest()[:32]
+    try:
+        return (reboot_dir() / f"{kind}-{name}.lock").read_text().strip()
+    except OSError:
+        return ""
+
+
+def ls_quiet(sock):
+    """ls と同じだが、kitten が答えないときも例外にせず None（予約の待ちでは「不明」として次の回に見直す）。"""
+    try:
+        return ls(sock)
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def restart_check(t, with_pane=False):
+    """止めてよいか（止める直前と、予約の待つ間）。(段階, 理由)。よければ (None, None)。
+
+    段階: "changed"（計画のときと違う会話・プロセス・ペインになった。待っても戻らない）/ "busy"（idle でない。待てば解ける）/
+    "unknown"（読めなかった。Claude Code は記録を書き直すたびに一瞬空にするので、変わったことにはしない）/
+    "cancelled"（取り消しの印）。t は cmd_restart が作る計画。with_pane: kitty のペインも見る（予約のときだけ）。"""
+    role, sid, front = t["role"], t["sid"], t["front"]
+    if t.get("cancel") and Path(t["cancel"]).exists():
+        return "cancelled", "取り消しの印が置かれた"
+    sessions = live_sessions()
+    now_st = start_time(t["target"])
+    if now_st is None or now_st != t["start"]:
+        return "changed", f"claude（pid {t['target']}）が終わったか、別のプロセスになった"
+    if start_time(t["waiter_pid"]) != t["waiter_start"] or (front and ppid_of(front) != t["waiter_pid"]):
+        return "changed", "claude を開いた claude-wait が変わった"
+    rec = next((s for s in sessions if s.get("pid") == t["rec_pid"]), None)
+    if not rec or not rec.get("sessionId"):
+        return "unknown", "セッションの記録を読めない"
+    if rec["sessionId"] != sid:
+        return "changed", f"会話が変わった（{sid[:8]} → {rec['sessionId'][:8]}）"
+    if t["reserve"]:
+        # 予約したあとに ← や /bg で背景へ移ると、前面は同じ ID・idle のまま残る。前面だけを開き直すと続きが見えなくなる
+        moved = rec.get("parkedJobId") and rec["parkedJobId"] != t["parked_job"]
+        if rec.get("kind") == "bg" or moved or R.parked_record({"front_pid": front}, rec, sessions):
+            return "changed", "会話が背景に移った"
+    if rec.get("status") != "idle":
+        return "busy", R.restart_not_idle(role, rec, "")
+    word, state_rec = state_info(sid)
+    if t["had_state"] and not word:
+        return "unknown", "claude-state の答えが空（記録があったのに読めない）"
+    why = R.restart_not_idle(role, rec, word, state_rec)
+    if why:
+        return "busy", why
+    if t["bg"]:
+        # 背景に移った会話: host に加えて、前面も同じプロセス・同じ会話で idle のまま
+        front_now = next((s for s in sessions if s.get("pid") == front), None)
+        if t["front_start"] is None or start_time(front) != t["front_start"] or not R.parked_front_same(t["front_sj"], front_now):
+            return "changed", "前面の claude が変わった"
+        why = R.parked_front_refusal(role, front_now, *state_info(t["old_sid"]))
+        if why:
+            return "busy", why
+    if with_pane:
+        data = ls_quiet(t["socket"])
+        if data is None:
+            return "unknown", "kitten @ ls に答えない"
+        win = pane_by_id(data, t["wid"])
+        if win is None:
+            return "changed", f"ペイン（window {t['wid']}）が無くなった"
+        name = (win.get("user_vars") or {}).get("role")
+        if name != role:
+            return "changed", f"ペインの役割の名前が変わった（{role} → {name or '無し'}）"
+        there = R.pane_session(win, {}, {}).get("front_pid")
+        if there is None:
+            return "unknown", "ペインの前面のプロセスを読めない"
+        if there != front:
+            return "changed", "ペインの前面の claude が変わった"
+    return None, None
+
+
+def restart_stop(t, timeout):
+    """止めて、開き直したのを確認する（その場の restart と、自分の予約の両方が使う）。(段階, 文)。
+
+    段階: "ok" / "held"（ほかの操作が止めている途中）/ restart_check の段階（どちらも何も止めていない）/
+    "failed"（止め始めたあとの失敗）。止め始めたら t["stopping"] を立てる（例外のときに、呼ぶ側がどちらかを見分ける）。
+    ここにいる間は、reboot のロック（共有。別の役割の restart どうしはぶつからない）と、役割ごとの「止める」ロックを持つ。"""
+    # このロックは、断って終わる reboot・reboot --dry-run・rename・forget も一瞬取る。予約は打ち直す人がいないので、それだけで
+    # 取り消さないよう少し待つ（待つ間に変わったことは、取れたあとの直前の確認で見る）
+    whole = reboot_lock(envf("CLAUDE_ROSTER_RESTART_LOCK_WAIT", 5) if t["reserve"] else 0.0, shared=True)
+    if whole is None:
+        return "held", f"claude-roster の reboot・rename・forget のどれかが進行中なので止めない（reboot のログ: {reboot_dir()}/reboot-*.log）"
+    try:
+        mine = role_lock("stop", t["role"])
+        if mine is None:
+            return "held", f"ほかの claude-roster（restart か sleep）が {t['role']} を止めている途中なので止めない"
+        nxt = RT / "claude-wait" / f"{t['wait_id']}.next"
+        try:
+            return _restart_stop(t, timeout, nxt)
+        except BaseException:
+            nxt.unlink(missing_ok=True)  # 残すと、あとで人が前面を終えたときに勝手に開き直す
+            raise
+        finally:
+            mine.close()
+    finally:
+        whole.close()
+
+
+def _restart_stop(t, timeout, nxt):
+    sid, target, st, front, bg = t["sid"], t["target"], t["start"], t["front"], t["bg"]
+
+    def give_up(msg):
+        # 後で人が前面を終えたときに、勝手に開き直さない（別の ID が開かない）よう、続きの指示は消す。
+        # たいていは claude-wait が先に読んで消しているので、「消した」は実際に消したときだけ出す
+        try:
+            nxt.unlink()
+            msg += "（続きの指示は消した）"
+        except FileNotFoundError:
+            pass
+        return "failed", msg
+
+    tmp = nxt.with_name(f".{nxt.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(R.next_payload(t["waiter_pid"], t["wait_id"], sid, t["cwd"], t["model"], time.time())))
+    os.replace(tmp, nxt)
+    restart_test_point("before-recheck")
+    # 止める直前にもう一度: 同じプロセスのまま idle か（確認してから送るまでの間に動き出していないか）
+    stage, why = restart_check(t, with_pane=t["reserve"])
+    if stage:
+        nxt.unlink(missing_ok=True)
+        return stage, why
+    deadline = time.monotonic() + timeout
+    t["stopping"] = True
+    if bg:
+        # host は claude stop <jobId> で止める（実物で通った道。SIGTERM は実物で試していない）
+        ok, said = claude_stop(t["stop_argv"], t["config_dir"], timeout, t["cwd"])
+        if not ok:
+            return give_up(f"{shlex.join(t['stop_argv'])} が失敗した: {said}。前面は止めていない")
+        # host が消えるのを待つ時間は、claude stop が返ってから数え直す（stop が遅くても待つ時間が減らない。合計は --timeout の 2 倍まで）
+        deadline = time.monotonic() + timeout
+    else:
+        send_signal(target, signal.SIGTERM)
+    restart_test_point("after-term")
+    while time.monotonic() < deadline and start_time(target) == st:
+        time.sleep(0.3)
+    if start_time(target) == st:
+        return give_up(f"{timeout:.0f} 秒で止まらなかった" + ("。前面は止めていない" if bg else "。止まればシェルに戻る"))
+    if bg:
+        # host が止まっても、前面は agent view の画面に切り替わって残る（実物、2026-12）。止める前と同じプロセスで
+        # claude-wait の子のときだけ止める（claude-wait が続きの指示で新しい ID を開く）。自分で終わっていれば、それでよい
+        front_now_st = start_time(front)
+        if front_now_st is not None:
+            if not R.bg_front_stoppable(t["front_start"], front_now_st, ppid_of(front), t["waiter_pid"]):
+                return give_up(f"host は止めたが、前面（pid {front}）が止める前と別のプロセスか claude-wait の子でないので止めない")
+            send_signal(front, signal.SIGTERM)
+    elif t["kind"] == "bg" and front and front != target and start_time(front):
+        # ふつうの背景セッション（kind=bg）の前面。実物の背景に移った会話では、host が止まっても前面は agent view で
+        # 残った（2026-12）。この形は実物で確認していないので、少し待って残っていれば前面も止める
+        time.sleep(3)
+        if start_time(front) and ppid_of(front) == t["waiter_pid"]:
+            send_signal(front, signal.SIGTERM)
+    stopped = {target, front} if bg else {target}
+    reopen_wait = envf("CLAUDE_ROSTER_RESTART_REOPEN_WAIT", 30)
+    while time.monotonic() < deadline + reopen_wait:
+        s = R.reopened_record(live_sessions(), sid, stopped)
+        if s:
+            note = R.reopened_note(t["role"], s, bool(bg))
+            return "ok", f"開き直した: pid {s['pid']}" + (f"（{note}）" if note else "")
+        time.sleep(0.5)
+    return give_up("止めたが、まだ開き直したのを確認できない（ペインを見る）")
+
+
 def cmd_restart(args, view, conf):
+    if args.wait is not None and not 0 < args.wait < float("inf"):
+        die(f"--wait は 0 より大きい秒数: {args.wait}", 2)
     rost = load_roster()
     entry = (rost or {}).get("sessions", {}).get(args.role) or {}
-    if guard_running(view["guard"]):
-        if not args.dry_run:
-            die("保護するプロセス（view.guard。全画面のアプリなど）が動いているので止めない", 2)
-        print("注意: 保護するプロセス（view.guard）が動いているので、--dry-run でなければ止めない")
     sock, data = find_kitty(args.to, view["left"], (rost or {}).get("sessions", {}).keys())
     note_pane_config_dirs(data)  # まだ名簿に無いプロジェクトのペインでも、その置き場のセッションを読めるように
     if sock is None:
@@ -827,11 +1018,20 @@ def cmd_restart(args, view, conf):
     # 前面（古い ID）も idle であること（記録の status と claude-state の両方）。待受中は、何も実行しておらず
     # 人の返事を待っているだけなら通す（R.wait_refusal。開き直しても同じ会話を resume する）
     word, rec = state_info(sid) if sid else ("", None)
-    why = R.restart_refusal(args.role, pane, sj, word, False, waiter, state_rec=rec)
+    # 自分（このコマンドを呼んだ claude）のペインなら、いまはターンの途中。このターンが終わってから開き直す予約にする
+    me = restart_is_self(pane, sj, by_pid)
     front_rec = None
-    if not why and bg:
-        front_word, front_rec = state_info(old_sid)
-        why = R.parked_front_refusal(args.role, front_sj, front_word, front_rec)
+    if me:
+        why = R.restart_blocked(args.role, pane, sj, waiter)
+        if not why and (bg or sj.get("kind") == "bg" or sj.get("pid") != pane.get("front_pid")):
+            why = f"{args.role} は背景で動いている会話なので、自分の開き直しの予約はできない（別の claude か端末から --allow-bg で）"
+    else:
+        if args.wait is not None:
+            print("注意: --wait は自分を指定した予約のときだけ効く（ここでは待たない）", file=sys.stderr)
+        why = R.restart_refusal(args.role, pane, sj, word, waiter, state_rec=rec)
+        if not why and bg:
+            front_word, front_rec = state_info(old_sid)
+            why = R.parked_front_refusal(args.role, front_sj, front_word, front_rec)
     if why:
         die(why, 3)
     target = R.stop_target(pane, sj, sessions, allow_bg=args.allow_bg or bool(bg))
@@ -843,18 +1043,28 @@ def cmd_restart(args, view, conf):
     # 名簿の値は、名簿のセッションがいまのセッションと同じときだけ使う（保存のあとに入れ替わっていれば、いまの値）。
     # 背景に移った会話は、名簿に前面の古い ID が入っているので、どちらの ID でも同じ会話とみなす
     same = entry.get("session_id") in ({sid, old_sid} if bg else {sid})
-    cwd = args.cwd or (entry.get("cwd") if same else None) or sj.get("cwd") or (front_sj.get("cwd") if bg else None)
+    cwd = ((os.path.abspath(args.cwd) if args.cwd else None)  # 移るのは別のフォルダにいる claude-wait なので、絶対パスで渡す
+           or (entry.get("cwd") if same else None) or sj.get("cwd") or (front_sj.get("cwd") if bg else None))
     if cwd and not Path(cwd).is_dir():
-        die(f"フォルダが無い: {cwd}")
+        die(f"フォルダが無い: {cwd}", 3 if me else 1)
     model = args.model or (entry.get("model") if same else None) or pane.get("argv_model")
     front = pane.get("front_pid")
-    stop_argv = config_dir = None
+    t = {"role": args.role, "sid": sid, "old_sid": old_sid, "bg": bg, "front_sj": front_sj, "kind": sj.get("kind"),
+         "rec_pid": sj.get("pid"), "target": target, "start": start_time(target), "front": front,
+         "front_start": start_time(front), "wait_id": wait_id, "waiter_pid": waiter["pid"], "waiter_start": waiter.get("start"),
+         "cwd": cwd, "model": model, "wid": win.get("id"), "socket": sock, "stop_argv": None, "config_dir": None,
+         "reserve": me, "parked_job": sj.get("parkedJobId"),
+         # 予約のときに答えがあったのに待つ間は空なら、「動いていない」でなく「読めない」とみなす（restart_check）。記録の
+         # ファイルの有無では決めない（前の claude の古い記録だと答えは初めから空で、上限まで待ち続ける）
+         "had_state": me and bool(word)}
+    if me:
+        return reserve_restart(args, view, t)
     if bg:
         claude = ENV.get("CLAUDE_ROSTER_CLAUDE") or R.claude_for(cwd, conf.get("claude")) or "claude"
-        stop_argv = R.parked_stop_argv(claude, bg)
-        if not stop_argv:
+        t["stop_argv"] = R.parked_stop_argv(claude, bg)
+        if not t["stop_argv"]:
             die(f"背景の host の jobId（{bg.get('jobId')!r}）の形が違うので、claude stop で止められない", 3)
-        config_dir = config_dir_of(front) or ((entry.get("config_dir") or None) if same else None)
+        t["config_dir"] = config_dir_of(front) or ((entry.get("config_dir") or None) if same else None)
         for line in R.parked_plan_lines(args.role, old_sid, bg, target, front, cwd, model):
             print(line)
         if not args.allow_bg:
@@ -872,77 +1082,63 @@ def cmd_restart(args, view, conf):
         print(f"注意: {args.role} の待受中の手の印（claude-state waiting）は、開き直すと外れる（会話の問いはそのまま）")
     if args.dry_run:
         return 0
-    nxt = RT / "claude-wait" / f"{wait_id}.next"
+    stage, said = restart_stop(t, args.timeout)
+    if stage == "ok":
+        print(said)
+        return 0
+    if stage == "failed":
+        print(f"claude-roster: {said}", file=sys.stderr)
+        return 1
+    die(said if stage == "held" else f"止める直前に状態が変わったのでやめた（{said}）", 3)
 
-    def give_up(msg, code=1):
-        # 後で人が前面を終えたときに、勝手に開き直さない（別の ID が開かない）よう、続きの指示は消す。
-        # たいていは claude-wait が先に読んで消しているので、「消した」は実際に消したときだけ出す
-        try:
-            nxt.unlink()
-            msg += "（続きの指示は消した）"
-        except FileNotFoundError:
-            pass
-        print(f"claude-roster: {msg}", file=sys.stderr)
-        return code
 
-    tmp = nxt.with_name(f".{nxt.name}.{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(R.next_payload(waiter["pid"], wait_id, sid, cwd, model, time.time())))
-    os.replace(tmp, nxt)
-    restart_test_point("before-recheck")
-    # 止める直前にもう一度: 同じプロセスのまま idle か（確認してから送るまでの間に動き出していないか）
-    st = start_time(target)
-    front_st = start_time(front) if bg and front else None  # 前面を、host のあとで同じプロセスか比べる
-    now = live_sessions()
-    again = next((s for s in now if s.get("sessionId") == sid), None)
-    changed = (st is None or not again or again.get("status") != "idle" or R.wait_refusal(*state_info(sid)) is not None
-               or guard_running(view["guard"]))
-    if bg and not changed:
-        # 背景に移った会話: host が同じ pid のまま、前面も同じプロセス・同じ会話・claude-wait の子で idle のまま
-        front_now = next((s for s in now if s.get("pid") == front), None)
-        changed = (again.get("pid") != target or front_st is None or ppid_of(front) != waiter["pid"]
-                   or not R.parked_front_same(front_sj, front_now)
-                   or R.parked_front_refusal(args.role, front_now, *state_info(old_sid)) is not None)
-    if changed:
-        nxt.unlink(missing_ok=True)
-        die("止める直前に状態が変わったのでやめた", 3)
-    deadline = time.monotonic() + args.timeout
-    if bg:
-        # host は claude stop <jobId> で止める（実物で通った道。SIGTERM は実物で試していない）
-        ok, said = claude_stop(stop_argv, config_dir, args.timeout, cwd)
-        if not ok:
-            return give_up(f"{shlex.join(stop_argv)} が失敗した: {said}。前面は止めていない")
-        # host が消えるのを待つ時間は、claude stop が返ってから数え直す（stop が遅くても待つ時間が減らない。合計は --timeout の 2 倍まで）
-        deadline = time.monotonic() + args.timeout
-    else:
-        os.kill(target, signal.SIGTERM)
-    while time.monotonic() < deadline and start_time(target) == st:
-        time.sleep(0.3)
-    if start_time(target) == st:
-        return give_up(f"{args.timeout:.0f} 秒で止まらなかった" + ("。前面は止めていない" if bg else "。止まればシェルに戻る"))
-    if bg:
-        # host が止まっても、前面は agent view の画面に切り替わって残る（実物、2026-12）。止める前と同じプロセスで
-        # claude-wait の子のときだけ止める（claude-wait が続きの指示で新しい ID を開く）。自分で終わっていれば、それでよい
-        front_now_st = start_time(front)
-        if front_now_st is not None:
-            if not R.bg_front_stoppable(front_st, front_now_st, ppid_of(front), waiter["pid"]):
-                return give_up(f"host は止めたが、前面（pid {front}）が止める前と別のプロセスか claude-wait の子でないので止めない")
-            os.kill(front, signal.SIGTERM)
-    elif sj.get("kind") == "bg" and front and front != target and start_time(front):
-        # ふつうの背景セッション（kind=bg）の前面。実物の背景に移った会話では、host が止まっても前面は agent view で
-        # 残った（2026-12）。この形は実物で確認していないので、少し待って残っていれば前面も止める
-        time.sleep(3)
-        if start_time(front) and ppid_of(front) == waiter["pid"]:
-            os.kill(front, signal.SIGTERM)
-    stopped = {target, front} if bg else {target}
-    reopen_wait = envf("CLAUDE_ROSTER_RESTART_REOPEN_WAIT", 30)
-    while time.monotonic() < deadline + reopen_wait:
-        s = R.reopened_record(live_sessions(), sid, stopped)
-        if s:
-            note = R.reopened_note(args.role, s, bool(bg))
-            print(f"開き直した: pid {s['pid']}" + (f"（{note}）" if note else ""))
-            return 0
-        time.sleep(0.5)
-    return give_up("止めたが、まだ開き直したのを確認できない（ペインを見る）")
+def restart_is_self(pane, sj, by_pid):
+    """そのペインの claude が、このコマンドを呼んだ claude か（見つけ方は reboot の「呼んだ claude」と同じ）。
+    背景に移った会話では、呼んだのは前面でなく host なので、どちらの pid でも自分とみなす。"""
+    if not pane or pane.get("state") != "running":
+        return False
+    ids = {x for x in (pane.get("pid"), pane.get("front_pid"), (sj or {}).get("pid")) if x}
+    hint = ENV.get("CLAUDE_PID")
+    # ペインの pid も候補に足す: 記録が書き直しの途中で読めない瞬間でも、自分を他人と取り違えない
+    return RB.caller_pid(ancestors(os.getpid()), set(by_pid) | ids, int(hint) if hint and hint.isdigit() else None) in ids
+
+
+def reserve_restart(args, view, t):
+    """自分の開き直しを予約する。いまのターンが終わるのを待って止める仕事は、切り離した作業プロセス（RestartWorker）が
+    行う（自分を止めると、自分の子のこのコマンドも一緒に終わるため。reboot と同じ切り離し）。"""
+    role, wait_s = t["role"], RESTART_WAIT if args.wait is None else args.wait
+    methods = RB.detach_methods(proc.PLATFORM, detach_which, ENV.get("CLAUDE_ROSTER_DETACH"))
+    if not methods:
+        die("切り離して動かす手段が無い（systemd-run も fork も使えない）。自分を止めると続きを行えない", 3)
+    print(f"{role}: 自分なので、このターンが終わってから、{t['sid'][:8]} を止めて、{t['cwd']} / "
+          f"モデル {t['model'] or '既定'} で開き直す（pid {t['target']}。最大 {wait_s:.0f} 秒待つ）")
+    print("  開き直すと、入力欄の打ちかけの文は消える")
+    if args.dry_run:
+        print("  --dry-run なので予約しない")
+        return 0
+    from core import kitty_pid_from_socket
+    stamp = f"restart-{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}"  # systemd の unit の名前にもなるので、役割の名前は入れない
+    d = reboot_dir()
+    plan_path, state_path, log_path = d / f"{stamp}.json", d / f"{stamp}.state.json", d / f"{stamp}.log"
+    cancel = plan_path.with_suffix(".cancel")
+    t["cancel"] = str(cancel)
+    note_config_dirs([x for x in [ENV.get("CLAUDE_CONFIG_DIR")] if x and x.startswith("/")])  # 作業プロセスの環境からは消える
+    write_plan(plan_path, {"version": 1, "created": time.time(), "target": t, "wait": wait_s, "timeout": args.timeout,
+                           "left": view["left"], "config_dirs": list(_CONFIG_DIRS), "state": str(state_path),
+                           "log": str(log_path)})
+    kpid = kitty_pid_from_socket(t["socket"])
+    env = RB.worker_env(ENV, proc.environ(kpid) if kpid else None)
+    used, why = spawn_worker(methods, plan_path, state_path, log_path, env, "_restart-worker")
+    if not used:
+        cancel.write_text("")  # 印が遅れただけの作業プロセスが、断ったあとで止めないように
+        die(why + "（何も止めていない。予約は取り消した）")
+    st = read_state(state_path) or {}
+    if st.get("phase") == "refused":
+        die(st.get("why") or "予約できなかった", 3)
+    print(f"予約した（{used}）。このターンが終わったら開き直す（最大 {wait_s:.0f} 秒待つ）。やめた・失敗したときだけ知らせる。"
+          f"ログ: {log_path}")
+    print(f"取り消すには: touch {shlex.quote(str(cancel))}")
+    return 0
 
 
 def pane_by_id(data, wid):
@@ -1028,6 +1224,9 @@ def cmd_sleep(args, view, conf):
         print(f"  kill -TERM {target}")
         print(f"  kitten @ close-window --match id:{wid} --ignore-no-match（claude が終わったのを確かめてから）")
         return 0
+    stopping = role_lock("stop", role)  # 同じ役割の restart と、続きの指示を上書きし合わないように（終わりまで持つ）
+    if stopping is None:
+        die(f"ほかの claude-roster（restart）が {role} を止めている途中なので寝かせない", 3)
     nxt = RT / "claude-wait" / f"{wait_id}.next" if waiter else None
     if nxt:
         tmp = nxt.with_name(f".{nxt.name}.{os.getpid()}.tmp")
@@ -1974,13 +2173,14 @@ def reboot_dir():
     return d
 
 
-def reboot_lock(wait=0.0):
-    """reboot のロック（作業プロセスが最後まで持つ）。取れなければ None。"""
+def reboot_lock(wait=0.0, shared=False):
+    """reboot のロック（作業プロセスが最後まで持つ）。取れなければ None。
+    shared は restart の止める区間（restart どうしは重なってよく、reboot とだけ重ならない）。"""
     fh = open(reboot_dir() / "reboot.lock", "w")
     deadline = time.monotonic() + wait
     while True:
         try:
-            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fh, (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)
             return fh
         except OSError:
             if time.monotonic() >= deadline:
@@ -2148,9 +2348,15 @@ def wait_started(state_path, popen=None):
     return False
 
 
-def spawn_worker(methods, plan_path, state_path, log_path, env):
-    """切り離した作業プロセスを起こす。使えた手段の名前、だめなら (None, 理由)。"""
-    argv = [sys.executable, str(HERE / "bin/claude-roster"), "_reboot-worker", str(plan_path)]
+def write_plan(path, plan):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as fh:
+        fh.write(json.dumps(plan, ensure_ascii=False, indent=1))
+
+
+def spawn_worker(methods, plan_path, state_path, log_path, env, sub="_reboot-worker"):
+    """切り離した作業プロセス（sub: 起こすサブコマンド）を起こす。使えた手段の名前、だめなら (None, 理由)。"""
+    argv = [sys.executable, str(HERE / "bin/claude-roster"), sub, str(plan_path)]
     tried = []
     for name, exe in methods:
         if name == "systemd-run":
@@ -2259,9 +2465,7 @@ def cmd_reboot(args, view, conf):
             "wait": args.wait, "force": args.force, "allow_bg": args.allow_bg, "config_dirs": list(_CONFIG_DIRS),
             "notify": [r for r in dict.fromkeys([caller_role, left]) if r],
             "state": str(state_path), "log": str(log_path)}
-    fd = os.open(plan_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as fh:
-        fh.write(json.dumps(plan, ensure_ascii=False, indent=1))
+    write_plan(plan_path, plan)
     # 新しい kitty と全部のペインは作業プロセスの環境を受け継ぐので、いまの kitty 本体の環境を土台にする
     # （呼んだ claude の Bash の環境ではなく）。読めなければ許可した名前だけ（lib/reboot.py の worker_env）
     base = proc.environ(kpid)
@@ -2293,15 +2497,13 @@ def send_signal(pid, sig):
 
 
 class TestFault(Exception):
-    """試験用の差し込み（$CLAUDE_ROSTER_REBOOT_TEST_HOOK）が起こす例外。"""
+    """試験用の差し込み（$CLAUDE_ROSTER_REBOOT_TEST_HOOK・$CLAUDE_ROSTER_RESTART_TEST_HOOK）が起こす例外。"""
 
 
-class RebootWorker:
-    """切り離した作業プロセス。stdout と stderr はログ（plan["log"]）。
+class Worker:
+    """切り離した作業プロセスの共通の部分（記録・段階・知らせ）。stdout と stderr はログ（plan["log"]）。"""
 
-    段階: 止める前（ここでの失敗・SystemExit は「やめた」として知らせ、kitty には触らない）→ SIGTERM を 1 つでも
-    送ったあと（ここからの失敗は、kitty を終わらせて restore まで進める。半分止まった kitty を残さない）→ restore・確認。
-    名簿のロックは止めるあいだだけ持ち、どの道でも restore の前に放す（同じプロセスでも別の fd の flock はぶつかる）。"""
+    title = "claude-roster"  # デスクトップの通知の題
 
     def __init__(self, plan_path):
         self.plan_path = Path(plan_path)
@@ -2309,13 +2511,7 @@ class RebootWorker:
         self.log_path = self.plan["log"]
         self.state_path = Path(self.plan["state"])
         self.notified = False
-        self.stop_started = False
-        self.killed_kitty = False
         self.finished = False
-        self.rlock = None
-        self.stops, self.waiters, self.next_files = [], [], []
-        self.before_socks = None
-        self.rost = self.plan["roster"]
 
     def say(self, msg):
         print(f"[{time.strftime('%F %T')}] {msg}", flush=True)
@@ -2326,6 +2522,170 @@ class RebootWorker:
         tmp.write_text(json.dumps(d, ensure_ascii=False))
         os.replace(tmp, self.state_path)
         self.say(f"段階: {name}")
+
+    def send_relay(self, role, text):
+        """claude-relay で 1 通。受信箱に置けたら True。"""
+        cmd = ENV.get("CLAUDE_ROSTER_RELAY_CMD") or str(HERE / "bin/claude-relay")
+        try:
+            r = subprocess.run([cmd, "send", f"local/{role}", "-"], input=text, capture_output=True, text=True, timeout=30)
+        except (OSError, subprocess.SubprocessError) as e:
+            self.say(f"知らせられなかった: local/{role}: {e}")
+            return False
+        self.say(f"知らせた: local/{role}: {(r.stdout + r.stderr).strip()}（終了コード {r.returncode}）")
+        return r.returncode == 0
+
+    def failure_text(self, why):
+        return f"{why}\nログ: {self.log_path}"
+
+    def desktop(self, why):
+        """デスクトップの通知（音なしで、作業プロセス 1 つに 1 つだけ）。使えるものが無ければ黙る。"""
+        if self.notified:
+            return
+        self.notified = True
+        argv = RB.notify_argv(proc.PLATFORM, self.title, self.failure_text(why), shutil.which)
+        if not argv:
+            self.say("デスクトップの通知を出すコマンドが無い（黙る）")
+            return
+        try:
+            subprocess.run(argv, capture_output=True, timeout=10)
+            self.say("デスクトップに通知した")
+        except (OSError, subprocess.SubprocessError) as e:
+            self.say(f"デスクトップの通知に失敗: {e}")
+
+    def finish(self, result):
+        self.finished = True
+        self.phase("done", result=result)
+        rpath = self.state_path.with_name(self.state_path.name.replace(".state.json", ".result.json"))
+        rpath.write_text(json.dumps(result, ensure_ascii=False, indent=1))
+
+    def cancelled(self):
+        return self.plan_path.with_suffix(".cancel").exists()
+
+
+class RestartWorker(Worker):
+    """自分の開き直しの予約（_restart-worker）: ターンが終わるのを待ち、その場の restart と同じ道（restart_stop）で開き直す。
+
+    知らせるのは、やめた・失敗したときだけ（成功で知らせると、開き直した会話に余計なターンが起きる）。止める前にやめたら
+    本人へ、止め始めたあとの失敗は本人に届かないので統括（view.left）へ。届かなければデスクトップの通知。"""
+
+    title = "claude-roster restart"
+
+    def __init__(self, plan_path):
+        super().__init__(plan_path)
+        self.t = self.plan["target"]
+        self.role = self.t["role"]
+
+    def run(self):
+        if self.cancelled():
+            self.say("予約が取り消されていたので何もしない")
+            return 0
+        lock = None
+        try:
+            # 取るのは作業プロセスだけ（呼んだ側も取ると、渡す間に別の予約が割り込む）。取れてから「始まった」を書く
+            lock = role_lock("restart", self.role)
+            if lock is None:
+                log = role_lock_note("restart", self.role)
+                self.phase("refused", why=f"{self.role} の開き直しはもう予約してある" + (f"（ログ: {log}）" if log else ""))
+                return 3
+            lock.truncate(0)
+            lock.write(self.log_path)
+            lock.flush()
+            self.phase("started")
+            note_config_dirs(self.plan.get("config_dirs") or [])
+            return self.end(*self.wait_and_stop())
+        except (Exception, SystemExit) as e:  # noqa: BLE001  中の die も含めて、黙って終わらない
+            import traceback
+            traceback.print_exc()
+            if self.finished:
+                return 1
+            what = f"{type(e).__name__}: {e}" if not isinstance(e, SystemExit) else f"途中で止まった（終了コード {e.code}）"
+            return self.end("failed" if self.t.get("stopping") else "error", what)
+        finally:
+            if lock is not None:
+                lock.close()
+
+    def wait_and_stop(self):
+        """(段階, 理由)。段階は restart_stop のものと、"timeout"（待ちきれなかった）。"""
+        poll, settle = envf("CLAUDE_ROSTER_RESTART_POLL", 1), envf("CLAUDE_ROSTER_RESTART_SETTLE", 3)
+        deadline = time.monotonic() + self.plan["wait"]
+        idle_since = judge_until = last = None
+        while True:
+            stage, why = restart_check(self.t)
+            now = time.monotonic()
+            if stage in ("changed", "cancelled"):
+                return stage, why
+            if stage is None:
+                idle_since = now if idle_since is None else idle_since
+                # 背景のコマンドやサブエージェントの終わりの知らせで、idle のすぐあとに次のターンが始まることがある
+                if now - idle_since >= settle:
+                    if judge_until is None:
+                        judge_until = min(now + envf("CLAUDE_ROSTER_RESTART_JUDGE_WAIT", 60), max(now, deadline))
+                    if now < judge_until and self.judging():
+                        why = "判断待ちの判定（claude-state judge）の結果を待っている"
+                    else:
+                        stage, why = self.try_stop()
+                        if stage not in ("busy", "unknown"):
+                            return stage, why
+            if stage:
+                idle_since = judge_until = None
+                if time.monotonic() >= deadline:
+                    return "timeout", f"{self.plan['wait']:.0f} 秒待っても開き直せる状態にならない（{why}）"
+            if why and why != last:
+                self.say(f"待つ: {why}")
+            last = why
+            time.sleep(poll)
+
+    def judging(self):
+        """このターンの判断待ちの判定が残っているか（途中で開き直すと、一覧が 1 ターン古いまま戻る）。"""
+        try:
+            from kstate import state_dir
+            from pending import busy
+            return busy(state_dir(ENV), self.t["sid"])
+        except (OSError, ValueError):
+            return False
+
+    def try_stop(self):
+        stage, why = restart_check(self.t, with_pane=True)  # kitten を呼ぶのは、idle になったこのときと止める直前だけ
+        if stage:
+            return stage, why
+        self.phase("stopping")
+        return restart_stop(self.t, self.plan["timeout"])
+
+    def end(self, stage, why):
+        self.say(f"終わり（{stage}）: {why}")
+        if stage == "failed":
+            left = self.plan["left"]
+            text = (f"claude-roster restart の予約: {self.role} を止め始めたあとに失敗した: {why}。"
+                    f"{self.role} のペインを見る（シェルに戻っていれば claude-wait {self.role} {self.t['sid']}）。ログ: {self.log_path}")
+            # 統括自身の予約なら、止めた本人なので届かない
+            if self.role == left or not self.send_relay(left, text):
+                self.desktop(text.rpartition("。ログ: ")[0])
+        elif stage not in ("ok", "cancelled"):
+            text = (f"claude-roster restart の予約をやめた（{self.role} は止めていない）: {why}。"
+                    f"必要なら claude-roster restart {self.role} をもう一度。ログ: {self.log_path}")
+            if not self.send_relay(self.role, text):
+                self.desktop(text.rpartition("。ログ: ")[0])
+        self.finish({"stage": stage, "why": why})
+        return 0 if stage in ("ok", "cancelled") else 1
+
+
+class RebootWorker(Worker):
+    """kitty ごと起動し直す作業プロセス（_reboot-worker）。
+
+    段階: 止める前（ここでの失敗・SystemExit は「やめた」として知らせ、kitty には触らない）→ SIGTERM を 1 つでも
+    送ったあと（ここからの失敗は、kitty を終わらせて restore まで進める。半分止まった kitty を残さない）→ restore・確認。
+    名簿のロックは止めるあいだだけ持ち、どの道でも restore の前に放す（同じプロセスでも別の fd の flock はぶつかる）。"""
+
+    title = "claude-roster reboot"
+
+    def __init__(self, plan_path):
+        super().__init__(plan_path)
+        self.stop_started = False
+        self.killed_kitty = False
+        self.rlock = None
+        self.stops, self.waiters, self.next_files = [], [], []
+        self.before_socks = None
+        self.rost = self.plan["roster"]
 
     def test_point(self, name):
         """試験用: $CLAUDE_ROSTER_REBOOT_TEST_HOOK <name> を動かし、終了コードで例外を起こす（10 例外、11 SystemExit、
@@ -2342,35 +2702,11 @@ class RebootWorker:
             raise subprocess.TimeoutExpired(hook, 1)
 
     def relay(self, text):
-        cmd = ENV.get("CLAUDE_ROSTER_RELAY_CMD") or str(HERE / "bin/claude-relay")
         for role in self.plan.get("notify") or []:
-            try:
-                r = subprocess.run([cmd, "send", f"local/{role}", "-"], input=text, capture_output=True, text=True,
-                                   timeout=30)
-                self.say(f"知らせた: local/{role}: {(r.stdout + r.stderr).strip()}（終了コード {r.returncode}）")
-            except (OSError, subprocess.SubprocessError) as e:
-                self.say(f"知らせられなかった: local/{role}: {e}")
+            self.send_relay(role, text)
 
-    def desktop(self, why):
-        """デスクトップの通知（音なしで、1 回の reboot に 1 つだけ）。使えるものが無ければ黙る。"""
-        if self.notified:
-            return
-        self.notified = True
-        argv = RB.notify_argv(proc.PLATFORM, "claude-roster reboot", RB.failure_text(why, self.log_path), shutil.which)
-        if not argv:
-            self.say("デスクトップの通知を出すコマンドが無い（黙る）")
-            return
-        try:
-            subprocess.run(argv, capture_output=True, timeout=10)
-            self.say("デスクトップに通知した")
-        except (OSError, subprocess.SubprocessError) as e:
-            self.say(f"デスクトップの通知に失敗: {e}")
-
-    def finish(self, result):
-        self.finished = True
-        self.phase("done", result=result)
-        rpath = self.state_path.with_name(self.state_path.name.replace(".state.json", ".result.json"))
-        rpath.write_text(json.dumps(result, ensure_ascii=False, indent=1))
+    def failure_text(self, why):
+        return RB.failure_text(why, self.log_path)
 
     def release_roster_lock(self):
         if self.rlock is not None:
@@ -2392,9 +2728,6 @@ class RebootWorker:
         self.desktop("claude-roster reboot をやめた: " + why)
         self.finish({"aborted": why})
         return 1
-
-    def cancelled(self):
-        return self.plan_path.with_suffix(".cancel").exists()
 
     def run(self):
         if self.cancelled():
@@ -2741,6 +3074,9 @@ def main(argv=None):
     if raw[:1] == ["_reboot-worker"] and len(raw) == 2:  # reboot が起こす作業プロセス（人は呼ばない。一覧にも出さない）
         sys.stdout.reconfigure(line_buffering=True)
         return cmd_reboot_worker(raw[1])
+    if raw[:1] == ["_restart-worker"] and len(raw) == 2:  # 自分を指定した restart が起こす作業プロセス（同じく人は呼ばない）
+        sys.stdout.reconfigure(line_buffering=True)
+        return RestartWorker(raw[1]).run()
     sys.stdout.reconfigure(line_buffering=True)  # 子の claude-view の出力と順番が入れ替わらないように
     try:
         view = load_view_config(ENV)
@@ -2762,6 +3098,8 @@ def main(argv=None):
     p.add_argument("--allow-bg", action="store_true",
                    help="背景セッションの host も止める（背景に移った会話は claude stop <jobId> で、実物で確認した"
                         "（2026-12、linux）。ふつうの kind=bg の SIGTERM は実物では確認していない）")
+    p.add_argument("--wait", type=float, metavar="秒",
+                   help=f"自分を指定した予約が、このターンの終わりを待つ秒数（既定 {RESTART_WAIT:.0f}。ほかの役割には効かない）")
     p = sub.add_parser("sleep", parents=[common]); p.add_argument("role")
     p.add_argument("--force", action="store_true", help="idle の確認と、タブごとの統括（view.leads）を断るのを省く")
     p.add_argument("--timeout", type=float, default=30.0); p.add_argument("--dry-run", action="store_true")
