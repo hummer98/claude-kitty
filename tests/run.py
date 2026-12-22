@@ -4300,6 +4300,7 @@ SIDE_TESTS = {
     "worksheet_test": "Worksheet",
     "session_title_test": "SessionTitle",
     "show_docs_test": "ShowDocs",
+    "parallel_test": "Parallel",
 }
 
 
@@ -4319,4 +4320,6 @@ def _load_side_tests():
 _load_side_tests()
 
 if __name__ == "__main__":
-    unittest.main(verbosity=1)
+    import parallel
+    # 先に流すもの = 偽の claude や kitty を起こして待つ、時間のかかるテストの多いファイル
+    parallel.main(first=("reboot_test", "roster_test", "relay_test", "waits_test"))

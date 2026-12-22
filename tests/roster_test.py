@@ -23,16 +23,16 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "lib"))
+import proc as process  # noqa: E402（proc はこのファイルの関数の名前）
 import roster as R  # noqa: E402
 from view import WORK_TAB  # noqa: E402
 from geometry import tab_pane_fraction  # noqa: E402
 
-SID_L = "aaaaaaaa-0000-0000-0000-000000000001"
-SID_A = "aaaaaaaa-0000-0000-0000-000000000002"
-SID_B = "aaaaaaaa-0000-0000-0000-000000000003"
-SID_C = "aaaaaaaa-0000-0000-0000-000000000004"
-SID_D = "aaaaaaaa-0000-0000-0000-000000000005"
-SID_N = "bbbbbbbb-0000-0000-0000-000000000006"  # 背景に移った会話の続き（頭 8 文字が違う）
+# 会話の ID は流すプロセスごとに変える: claude-roster はマシン全体のプロセスの引数から「もう開いている ID」を探すので、
+# 決まった ID だと、同時に流れているほかのテストの偽の claude に当たる。頭 8 文字は表示の確認に使うので固定
+_RUN = "{0:04x}-{1:04x}-{2:04x}".format(*(uuid.uuid4().int >> n & 0xffff for n in (0, 16, 32)))
+SID_L, SID_A, SID_B, SID_C, SID_D = (f"aaaaaaaa-{_RUN}-{n:012d}" for n in range(1, 6))
+SID_N = f"bbbbbbbb-{_RUN}-{6:012d}"  # 背景に移った会話の続き（頭 8 文字が違う）
 JOB = SID_N[:8]
 
 
@@ -648,6 +648,8 @@ class ConfigDirBin(unittest.TestCase):
         loader = m.SourceFileLoader("claude_roster_bin", str(ROOT / "bin/claude-roster"))
         self.b = u.module_from_spec(u.spec_from_loader("claude_roster_bin", loader))
         loader.exec_module(self.b)
+        # proc はほかのテストと共有のモジュール。差し替えたまま残すと、このあと同じプロセスで流れるテストが落ちる
+        self.addCleanup(setattr, self.b.proc, "environ", self.b.proc.environ)
 
     def tearDown(self):
         self.patch.stop()
@@ -1749,6 +1751,8 @@ class WaitParts(unittest.TestCase):
             (proj / "-w" / f"{SID_A}.jsonl").write_text("{}\n")
             self.assertEqual(self.W.transcript_state(SID_A, env), "present")
             self.assertEqual(self.W.transcript_state(SID_B, env), "absent")
+            if os.geteuid() == 0:
+                self.skipTest("root では読めてしまう")  # ここから先は、権限で読めないフォルダの話
             # 読めない・入れないフォルダがあれば「確実に無い」とは言えない（glob は黙って飛ばす）
             locked = proj / "-locked"
             locked.mkdir()
@@ -1802,8 +1806,24 @@ if [ -n "$FAKE_HOOK" ]; then "$FAKE_HOOK" "$sid"; fi
 if [ -n "$FAKE_ONESHOT" ]; then rm -f "$CLAUDE_SESSIONS_DIR/$$.json"; exit "${FAKE_EXIT_RC:-0}"; fi
 if [ -n "$FAKE_IGNORE_TERM" ]; then trap 'echo "ignored $sid" >> "$FAKE_CLAUDE_LOG"' TERM
 else trap 'rm -f "$CLAUDE_SESSIONS_DIR/$$.json"; echo "term $sid" >> "$FAKE_CLAUDE_LOG"; [ -n "$FAKE_TERM_TOUCH" ] && touch "$FAKE_TERM_TOUCH"; kill $! 2>/dev/null; exit 0' TERM; fi
-sleep 120 & while :; do wait && break; done
+sleep 120 & echo $! >> "$FAKE_CLAUDE_LOG.sleepers"  # SIGKILL で止めたときに残る分は、テストが片付ける（kill_sleepers）
+while :; do wait && break; done
 """
+
+
+def kill_sleepers(log):
+    """偽の claude が SIGKILL などで止まって残った子の sleep を止める（使い回された pid には触らない）。"""
+    try:
+        pids = [int(x) for x in Path(f"{log}.sleepers").read_text().split()]
+    except OSError:
+        return
+    for pid in pids:
+        if process.argv(pid) == ["sleep", "120"]:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+
 
 FAKE_CLAUDE_STOP = r"""#!/usr/bin/env python3
 # 偽の claude stop <jobId>: 引数と、そのときの CLAUDE_CONFIG_DIR・前面が生きていたかを記録する。
@@ -1977,6 +1997,7 @@ class Live(unittest.TestCase):
                 os.kill(int(f.stem), 9)
             except (OSError, ValueError):
                 pass
+        kill_sleepers(self.log)
         self.tmp.cleanup()
 
     def wait_until(self, cond, t=15, what="条件"):
