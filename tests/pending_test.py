@@ -4,6 +4,7 @@
 本物の claude（Haiku）は呼ばない: 判定器は設定の command で偽物に差し替える（標準入力を記録し、決めた順に答える）。
 kitten も偽物（引数を記録するだけ）。置き場はすべて一時のフォルダ。
 """
+import isolate  # noqa: F401  本物の KWin・kitty に届かないように、ほかより先に
 import fcntl
 import importlib.machinery
 import importlib.util

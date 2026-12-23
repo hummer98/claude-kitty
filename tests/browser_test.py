@@ -3,6 +3,7 @@
 
 本物の Chrome・flatpak・qdbus（KWin）・kitty は呼ばない（PATH は偽物と要るものだけ、which / run は差し替え）。
 """
+import isolate  # noqa: F401  本物の KWin・kitty に届かないように、ほかより先に
 import contextlib
 import io
 import json

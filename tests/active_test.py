@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """claude-active（lib/active.py・bin/claude-active）のテスト。偽の会話の記録とセッションのファイルを一時フォルダに置く。"""
+import isolate  # noqa: F401  本物の KWin・kitty に届かないように、ほかより先に
 import json
 import os
 import subprocess

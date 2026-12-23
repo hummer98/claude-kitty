@@ -4,6 +4,7 @@
 本物の Chrome・Node・KWin・kitty・claude-state は動かさない（CDP の結果・窓の配置・待受中の印は差し替える）。
 台帳は一時のフォルダにだけ書く（本物のプロファイルの置き場に触れない）。
 """
+import isolate  # noqa: F401  本物の KWin・kitty に届かないように、ほかより先に
 import argparse
 import contextlib
 import importlib.machinery

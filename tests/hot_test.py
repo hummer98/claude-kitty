@@ -6,6 +6,7 @@ focus-window・move_window_to_top・move_window_backward・goto-layout をその
 move_window_to_top は入力先と先頭を入れ替える、move_window_backward は入力先を 1 つ前と入れ替える
 （どちらも kitty 0.51 の試験用の kitty で計測した動き）。
 """
+import isolate  # noqa: F401  本物の KWin・kitty に届かないように、ほかより先に
 import json
 import os
 import subprocess

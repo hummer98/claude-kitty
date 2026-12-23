@@ -3,6 +3,7 @@
 
 実機の kitty には触らない: kitten は偽物（呼ばれた引数を記録するだけ）。置き場はすべて一時のフォルダ。
 """
+import isolate  # noqa: F401  本物の KWin・kitty に届かないように、ほかより先に
 import contextlib
 import importlib.machinery
 import importlib.util

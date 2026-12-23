@@ -5,6 +5,7 @@
 
 一時の場所に小さなテストのスクリプトを置いて、tests/run.py と同じ入口（parallel.main）で動かし、出力と終了コードを見る。
 """
+import isolate  # noqa: F401  本物の KWin・kitty に届かないように、ほかより先に
 import os
 import re
 import subprocess

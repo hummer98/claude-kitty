@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """claude-waitfor（lib/waitfor.py・bin/claude-waitfor）と、長く続く背景のシェル（lib/bgshell.py）のテスト。"""
+import isolate  # noqa: F401  本物の KWin・kitty に届かないように、ほかより先に
 import os
 import re
 import subprocess

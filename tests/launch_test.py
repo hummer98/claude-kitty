@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """bin/claude-kitty の起動の引数と、仮想デスクトップへの移動（偽の kitty と偽の qdbus だけを使う）。"""
+import isolate  # noqa: F401  本物の KWin・kitty に届かないように、ほかより先に
 import json
 import os
 import shutil

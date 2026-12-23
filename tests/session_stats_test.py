@@ -3,6 +3,7 @@
 
 会話の記録は、ここで組み立てる架空のもの（小さな jsonl）だけを使う。
 """
+import isolate  # noqa: F401  本物の KWin・kitty に届かないように、ほかより先に
 import contextlib
 import hashlib
 import importlib.machinery

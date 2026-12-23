@@ -2,6 +2,7 @@
 """許可の待ちの知らせ（lib/permwatch.py・config の permission_watch・claude-state watch・doctor）の単体テスト。
 
 偽の記録・偽の送り先・偽の時計だけを使う（本物の relay の受信箱・kitty・常駐には触れない）。"""
+import isolate  # noqa: F401  本物の KWin・kitty に届かないように、ほかより先に
 import contextlib
 import importlib.machinery
 import importlib.util

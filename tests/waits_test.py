@@ -5,6 +5,7 @@
 一時のフォルダの偽物、セッションが動いているかは関数を差し替える）。届けるのは本物の relay.receive()（local 送り）で、
 置き場は一時のフォルダ。claude-state の記録が無いので、ペインの色も起こす socket も触らない。
 """
+import isolate  # noqa: F401  本物の KWin・kitty に届かないように、ほかより先に
 import contextlib
 import importlib.machinery
 import importlib.util

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """claude-kitty doctor（lib/doctor.py）と config.example.json の単体テスト（偽の環境だけを使う）。"""
+import isolate  # noqa: F401  本物の KWin・kitty に届かないように、ほかより先に
 import io
 import json
 import os

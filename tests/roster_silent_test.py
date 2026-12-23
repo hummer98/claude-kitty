@@ -7,6 +7,7 @@
 答えない形は 2 つ: hang（claude-roster の側の上限で切られる）と、kitten 自身が先に諦めた文（すぐ終わるので、待ちに
 頼らず確認できる。ほとんどの試験はこちら）。
 """
+import isolate  # noqa: F401  本物の KWin・kitty に届かないように、ほかより先に
 import argparse
 import contextlib
 import importlib.machinery

@@ -3,6 +3,7 @@
 SubagentStart の hook・doctor）の単体テスト。docs/agent-context.md の受入条件 1 を 1 行ずつ試す。
 
 偽の kitten（ウィンドウ 4 = 役割 env）・作り物の設定・一時の状態の置き場だけを使う（本物の kitty・設定には触れない）。"""
+import isolate  # noqa: F401  本物の KWin・kitty に届かないように、ほかより先に
 import contextlib
 import importlib.machinery
 import importlib.util

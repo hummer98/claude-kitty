@@ -4,6 +4,7 @@ session_title_output・lib/config.py・claude-state の SessionStart の hook）
 
 偽の kitten（ウィンドウ 4 = 役割 dev-a。呼ばれた引数を calls に残す）・作り物の設定・一時の状態の置き場だけを使う
 （本物の kitty・設定には触れない）。"""
+import isolate  # noqa: F401  本物の KWin・kitty に届かないように、ほかより先に
 import json
 import os
 import subprocess

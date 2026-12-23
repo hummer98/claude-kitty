@@ -3,6 +3,7 @@
 
 statvfs・送り先・通知は偽物。tests/run.py から読み込まれる（クラス名の頭に Disk が付く）。
 """
+import isolate  # noqa: F401  本物の KWin・kitty に届かないように、ほかより先に
 import importlib.machinery
 import importlib.util
 import io

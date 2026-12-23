@@ -2,6 +2,7 @@
 """claude-copy-link（lib/copylink.py・bin/claude-copy-link）と kitty/open-actions.conf のテスト。
 
 本物のクリップボードは書き換えない: コピーのコマンドは、stdin と引数をファイルに残すだけの偽物を PATH に置く。"""
+import isolate  # noqa: F401  本物の KWin・kitty に届かないように、ほかより先に
 import os
 import shlex
 import subprocess

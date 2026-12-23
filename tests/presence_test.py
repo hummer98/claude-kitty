@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """claude-presence（lib/presence.py・bin/claude-presence）と、claude-state の人の入力の記録のテスト（一時の置き場だけを使う）。"""
+import isolate  # noqa: F401  本物の KWin・kitty に届かないように、ほかより先に
 import importlib.machinery
 import importlib.util
 import json

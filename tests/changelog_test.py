@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """tools/changelog_section.py（release の本文の取り出し）のテスト。python3 tests/changelog_test.py"""
+import isolate  # noqa: F401  本物の KWin・kitty に届かないように、ほかより先に
 import contextlib
 import io
 import subprocess

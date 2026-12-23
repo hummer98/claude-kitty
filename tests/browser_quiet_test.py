@@ -4,6 +4,7 @@
 KWin のスクリプトは、文字を比べるだけでなく、窓の並び・入力先・仮想デスクトップを真似た偽の KWin（Node）で動かして、
 結果の並びを見る（Node が無ければ飛ばす）。本物の Chrome・KWin・kitty は呼ばない。
 """
+import isolate  # noqa: F401  本物の KWin・kitty に届かないように、ほかより先に
 import argparse
 import contextlib
 import importlib.machinery
@@ -45,6 +46,10 @@ const make = (o) => {
   w.caption = w.caption || o.id;
   w.frameGeometry = w.frameGeometry || { x: 0, y: 0, width: 10, height: 10 };
   w.clientGeometry = w.frameGeometry;
+  w.demandsAttentionChanged = sig();
+  let demands = !!o.demandsAttention;
+  Object.defineProperty(w, "demandsAttention", { get: () => demands,
+    set: (v) => { if (v === demands) return; demands = v; log.push("demands " + o.id + " " + v); w.demandsAttentionChanged.emit(); } });
   w.setMaximize = () => { w.maximizeMode = 0; };
   Object.defineProperty(w, "layer", { get: () => w.fullScreen && active === w ? 5 : w.keepAbove ? 3 : w.keepBelow ? 1 : w.base });
   return w;
@@ -70,16 +75,19 @@ const workspace = {
     active = w; workspace.windowActivated.emit(w);
   },
 };
-class QTimer { constructor() { this.timeout = sig(); } start(ms) { log.push("timer " + ms); } stop() {} }
+const timers = [];
+class QTimer { constructor() { this.timeout = sig(); } start(ms) { log.push("timer " + ms); timers.push(this); } stop() {} }
 const callDBus = (...a) => log.push("dbus " + a.join(" "));
 for (const s of inp.steps) {
   if (s.js) new Function("workspace", "QTimer", "callDBus", "console", s.js)(workspace, QTimer, callDBus, { info: (x) => out.push(x) });
   if (s.activate) workspace.activeWindow = stack.find((w) => w.id === s.activate);
+  if (s.demand) stack.find((w) => w.id === s.demand).demandsAttention = true;
+  if (s.expire) for (const t of timers) t.timeout.emit();
   if (s.add) { const w = make(s.add); stack.push(w); if (s.focus !== false) workspace.activeWindow = w; workspace.windowAdded.emit(w); }
 }
 const dump = (w) => ({ id: w.id, resourceClass: w.resourceClass, minimized: w.minimized, keepAbove: w.keepAbove,
   keepBelow: w.keepBelow, fullScreen: w.fullScreen, normalWindow: w.normalWindow, base: w.base, desktops: w.desktops,
-  parent: w.parent, pid: w.pid, frameGeometry: w.frameGeometry, caption: w.caption });
+  demandsAttention: w.demandsAttention, parent: w.parent, pid: w.pid, frameGeometry: w.frameGeometry, caption: w.caption });
 console.log(JSON.stringify({ out, log, world: { desktop: workspace.currentDesktop, active: active && active.id, windows: stack.map(dump) },
   order: workspace.stackingOrder.map((w) => w.id) }));
 """
@@ -128,9 +136,9 @@ class World:
         finally:
             self.watching.pop()
 
-    def add(self, w, focus=True, before=()):
+    def add(self, w, focus=True, before=(), after=()):
         """窓が出る（KWin は新しい窓を入力先にしてから windowAdded を出す）。監視が張られていれば、それも動かす。"""
-        self.run(*({"js": js} for js in self.watching), *before, {"add": w, "focus": focus})
+        self.run(*({"js": js} for js in self.watching), *before, {"add": w, "focus": focus}, *after)
 
     @property
     def active(self):
@@ -217,6 +225,43 @@ class Quiet(unittest.TestCase):
         self.place()
         self.assertEqual((w.order, w.active), (["K", "b", "C", "P"], "P"))
 
+    def test_kitty_always_on_top_takes_chrome_with_it(self):
+        # kitty 自身が「常に最前面」なら、Chrome も同じ層に入れないと、kitty の後ろに完全に隠れる
+        pinned = dict(self.KITTY, keepAbove=True)
+        for step in ("動いている", "新しい", "触っている"):
+            with self.subTest(step):
+                w = self.use(pinned, win("top", keepAbove=True), win("b"), *([] if step == "新しい" else [CHROME]),
+                             active="C" if step == "触っている" else "b")
+                self.open_() if step == "新しい" else self.place()
+                self.assertTrue(w.get("C")["keepAbove"])
+                self.assertEqual((w.order[:2], w.active), (["b", "K"], w.world["active"]))
+                if step != "触っている":
+                    self.assertEqual((w.order, w.active), (["b", "K", "C", "top"], "b"))
+        self.assertEqual(self.err.getvalue(), "")
+        # 外したあとに置き直すと、Chrome の分も外れる
+        w = self.use(self.KITTY, win("b"), dict(CHROME, keepAbove=True), active="b")
+        self.place()
+        self.assertEqual((w.order, w.get("C")["keepAbove"]), (["K", "C", "b"], False))
+
+    def test_pinned_but_minimized_or_bottom_kitty_does_not_lift_chrome(self):
+        for kitty in ({"keepAbove": True, "minimized": True}, {"keepBelow": True}):
+            with self.subTest(kitty):
+                w = self.use(dict(self.KITTY, **kitty), win("a"), win("b"), CHROME, active="b")
+                self.place()
+                self.assertEqual([x for x in w.order if x != "K"], ["C", "a", "b"])
+                self.assertFalse(w.get("C")["keepAbove"])
+
+    def test_attention_mark_is_cleared_only_from_chrome(self):
+        w = self.use(self.KITTY, win("a", demandsAttention=True), win("b"), dict(CHROME, demandsAttention=True), active="b")
+        self.place()
+        self.assertEqual((w.get("C")["demandsAttention"], w.get("a")["demandsAttention"]), (False, True))
+        # 新しい窓が出たあと、起動を待つ間に付いた分も消す
+        w = self.use(self.KITTY, win("a", demandsAttention=True), win("b"), active="b")
+        self.b.place_quiet = lambda cls, bid, kid, rect, focus: rect  # 置くときに消した分と分ける
+        self.open_(launch=lambda: self.w.add(CHROME, after=[{"demand": "C"}]))
+        self.assertIn("demands C true", w.log)
+        self.assertEqual((w.get("C")["demandsAttention"], w.get("a")["demandsAttention"]), (False, True))
+
     def test_popup_of_same_chrome_stays_above(self):
         w = self.use(self.KITTY, CHROME, win("P", CLS, frameGeometry=dict(x=0, y=0, width=1, height=1)), win("b"), active="b")
         self.place()
@@ -249,6 +294,7 @@ class Quiet(unittest.TestCase):
         self.place()
         self.assertEqual(len(self.err.getvalue().strip().splitlines()), 1)
         self.assertIn("並び", self.err.getvalue())
+        self.assertNotIn("ダイアログ", self.err.getvalue())  # 原因は見ていないので、決めつけない
 
     def test_replacing_changes_only_the_rect(self):
         w = self.use(self.KITTY, win("b"), CHROME, active="b")
@@ -353,6 +399,20 @@ class Quiet(unittest.TestCase):
         self.open_(launch=launch)
         self.assertEqual((w.order, w.active), (["K", "C", "b", "other"], "other"))
 
+    def test_special_windows_of_chrome_are_left_alone(self):
+        # 同じ Chrome でも、ふつうの窓でないもの（ポップアップなど）が出たときは、入力先も並びも触らない
+        w = self.use(self.KITTY, win("b"), active="b")
+        with contextlib.suppress(SystemExit):  # ふつうの窓が無いので open は止まる
+            self.open_(launch=lambda: self.w.add(win("P", CLS, normalWindow=False)))
+        self.assertEqual((w.order, w.active), (["K", "b", "P"], "P"))
+
+    def test_watch_ends_by_itself(self):
+        # SIGKILL などで外せなかった監視は、時間が来たら自分の名前で自分を外す
+        w = self.use(self.KITTY, win("b"), active="b")
+        self.open_(launch=lambda: self.w.add(CHROME, after=[{"expire": True}]))
+        self.assertIn(f"timer {self.b.WATCH_MAX * 1000}", w.log)
+        self.assertIn("dbus org.kde.KWin /Scripting org.kde.kwin.Scripting unloadScript tok", w.log)
+
     def test_kitty_on_other_desktop_or_minimized_with_new_chrome(self):
         w = self.use(dict(self.KITTY, desktops=["d2"]), win("b"), active="b")
         self.open_()
@@ -414,10 +474,15 @@ class Script(unittest.TestCase):
             pass
 
 
+# 偽の KWin: 番号の衝突（COLLIDE）では run が別のスクリプトに届き、start で初めて動く。動くと本体の console.info の分を
+# 偽の journal に足す（同じスクリプトは 1 度しか動かないのも本物と同じ）
 FAKE_QDBUS = """#!/bin/sh
 echo "$@" >> "$LOG"
+ran() { [ -e "$LOG.ran" ] || { echo x >> "$LOG.ran"; sed -n 's/" + "//;s/^console.info("\\(.* END\\)");$/\\1/p' "$LOG.js" >> "$LOG.journal"; }; }
 case "$3" in
-  *loadScript) [ -n "$NOLOAD" ] && exit 1; cp "$4" "$LOG.js"; echo 5;;
+  *loadScript) [ -n "$NOLOAD" ] && exit 1; rm -f "$LOG.ran"; cp "$4" "$LOG.js"; echo 5;;
+  *Script.run) [ -n "$COLLIDE" ] || ran;;
+  *Scripting.start) ran;;
 esac
 """
 
@@ -433,7 +498,9 @@ class Watch(unittest.TestCase):
         self.q = self.dir / "qdbus"
         self.q.write_text(FAKE_QDBUS)
         self.q.chmod(0o755)
-        self.env = {"CLAUDE_KITTY_QDBUS": str(self.q), "LOG": str(self.log), "XDG_RUNTIME_DIR": str(self.dir)}
+        (self.dir / "journalctl").write_text('#!/bin/sh\ncat "$LOG.journal" 2>/dev/null\n')
+        (self.dir / "journalctl").chmod(0o755)
+        self.env = {"PATH": f"{self.dir}:{os.environ['PATH']}", "CLAUDE_KITTY_QDBUS": str(self.q), "LOG": str(self.log), "XDG_RUNTIME_DIR": str(self.dir)}
 
     @contextlib.contextmanager
     def patched(self, **extra):
@@ -446,6 +513,39 @@ class Watch(unittest.TestCase):
         return [line.split()[2].rsplit(".", 1)[-1] for line in self.log.read_text().splitlines()]
 
     ALL = ["loadScript", "run", "unloadScript"]
+
+    def test_number_collision_is_started_by_scripting_start(self):
+        with self.patched(COLLIDE="1"):
+            t0 = time.monotonic()
+            self.assertEqual(K.kwin('@@OUT@@"END");'), [])
+            self.assertLess(time.monotonic() - t0, 1.0)
+            self.assertEqual(self.calls(), ["loadScript", "run", "start", "unloadScript"])
+            self.log.write_text("")
+            with K.kwin_watch("X"):
+                self.assertEqual(self.calls(), ["loadScript", "run", "start"])  # 張れてから先へ進む
+            self.assertEqual(self.calls()[-1], "unloadScript")
+            self.assertEqual(self.err.getvalue(), "")
+        self.log.write_text("")
+        with self.patched():
+            with K.kwin_watch("X"):
+                pass
+        self.assertNotIn("start", self.calls())  # 衝突していなければ呼ばない
+
+    def test_ignored_signal_stays_ignored(self):
+        # nohup で起こしたもの（SIGHUP を無視）は、監視の間に SIGHUP が来ても止まらない
+        code = (f"import sys, time; sys.path.insert(0, {str(ROOT / 'lib')!r}); import kwin\n"
+                "with kwin.kwin_watch('X'):\n    print('in', flush=True); sys.stdin.readline()\nprint('out')\n")
+        p = subprocess.Popen([sys.executable, "-c", code], env=dict(os.environ, **self.env), stdin=subprocess.PIPE,
+                             stdout=subprocess.PIPE, preexec_fn=lambda: signal.signal(signal.SIGHUP, signal.SIG_IGN))
+        self.assertEqual(p.stdout.readline(), b"in\n")
+        p.send_signal(signal.SIGHUP)
+        time.sleep(0.2)
+        with contextlib.suppress(BrokenPipeError):
+            p.stdin.write(b"\n")
+            p.stdin.close()
+        self.assertEqual((p.stdout.read(), p.wait(10)), (b"out\n", 0))
+        p.stdout.close()
+        self.assertEqual(self.calls(), self.ALL)
 
     def test_unloaded_after_success_and_exceptions(self):
         with self.patched():
@@ -466,7 +566,7 @@ class Watch(unittest.TestCase):
         with self.patched(NOLOAD="1"):
             with K.kwin_watch("X"):
                 ran.append(1)
-        self.assertEqual((ran, self.calls()), ([1], ["loadScript"]))
+        self.assertEqual((ran, self.calls()), ([1], ["loadScript", "unloadScript"]))
         self.assertIn("監視なしで続ける", self.err.getvalue())
 
     def test_unloaded_on_signals(self):
@@ -487,6 +587,24 @@ class Watch(unittest.TestCase):
         with self.patched(), K.kwin_watch("X"):
             self.assertNotEqual(signal.getsignal(signal.SIGTERM), before[signal.SIGTERM])
         self.assertEqual({s: signal.getsignal(s) for s in before}, before)
+
+
+class Isolated(unittest.TestCase):
+    """差し替えが足りない試験でも、本物の KWin・kitty に届かない（tests/isolate.py）。"""
+
+    def test_environment_points_nowhere(self):
+        self.assertTrue(os.environ["DBUS_SESSION_BUS_ADDRESS"].startswith("unix:path=/nonexistent/"))
+        self.assertFalse(os.path.exists(K.qdbus_path(os.environ)))
+        self.assertNotIn("KITTY_LISTEN_ON", os.environ)
+        self.assertEqual(load_browser().live_kitty_sockets(os.environ), [])  # 置き場を探しても本物は見つからない
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            K.kwin('@@OUT@@"END");')
+
+    def test_every_test_file_is_isolated_first(self):
+        # 直接動かした（tests/run.py を通さない）ときも効くように、どのファイルも最初に読む
+        for f in [ROOT / "tests" / "run.py", *sorted((ROOT / "tests").glob("*_test.py"))]:
+            first = next(line for line in f.read_text().splitlines() if line.startswith(("import ", "from ")))
+            self.assertTrue(first.startswith("import isolate"), f.name)
 
 
 if __name__ == "__main__":

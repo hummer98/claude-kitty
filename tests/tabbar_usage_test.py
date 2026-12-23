@@ -3,6 +3,7 @@
 
 一時の HOME・XDG_STATE_HOME・設定ファイルだけを使う。accountUuid は作りもの。
 """
+import isolate  # noqa: F401  本物の KWin・kitty に届かないように、ほかより先に
 import importlib.machinery
 import importlib.util
 import json

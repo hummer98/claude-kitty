@@ -5,6 +5,7 @@
 （claude-browser の呼び出しは run を差し替えて記録するだけ）。タブは 2 つのプロジェクト（view.left=main のタブと
 view.leads=["lead-b"] のタブ）と、統括のいない standby、claude-view の作業用のタブ。
 """
+import isolate  # noqa: F401  本物の KWin・kitty に届かないように、ほかより先に
 import contextlib
 import datetime
 import importlib.machinery

@@ -3,6 +3,7 @@
 
 偽の記録・偽の sessions・偽の kitten・偽の時計だけを使う（本物の claude・kitty・常駐・記録には触れない）。
 記録の pid にはこのテスト自身の pid を使い、その「環境」だけを差し替える（起動時刻は本物なので、照合の道も通る）。"""
+import isolate  # noqa: F401  本物の KWin・kitty に届かないように、ほかより先に
 import contextlib
 import fcntl
 import importlib.machinery

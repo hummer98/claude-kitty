@@ -8,6 +8,7 @@ Cloudflare には触らない。
 常駐は切り離さず、同じプロセスのスレッドで動かす。開くコマンド（claude-show）と常駐を起こす関数は差し替える。
 受入条件の番号は docs/worksheet.md の「段 1（手元）」「段 2（置き場とリンクの形）」。
 """
+import isolate  # noqa: F401  本物の KWin・kitty に届かないように、ほかより先に
 import http.client
 import json
 import os

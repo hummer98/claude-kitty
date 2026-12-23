@@ -3,6 +3,7 @@
 
 一時の HOME・XDG_RUNTIME_DIR・設定ファイルだけを使う（本物の settings.json や claude-state の記録は読まない）。
 """
+import isolate  # noqa: F401  本物の KWin・kitty に届かないように、ほかより先に
 import json
 import os
 import subprocess

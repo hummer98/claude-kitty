@@ -8,6 +8,7 @@ claude は roster_test の偽の claude（sessions の代わりのフォルダ�
 kitty を起動し直す役（CLAUDE_ROSTER_LAUNCHER）は、セッションファイルを読んで新しい偽の kitty と ls を作る偽物。
 claude-relay・notify-send・osascript・systemd-run も偽物にして、呼ばれた引数を記録する。
 """
+import isolate  # noqa: F401  本物の KWin・kitty に届かないように、ほかより先に
 import contextlib
 import importlib.machinery
 import importlib.util

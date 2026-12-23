@@ -6,6 +6,7 @@
 kitten は ls の JSON を返すだけの偽のスクリプト、置き場はすべて一時のフォルダ。会話の ID は、ほかの試験と同時に
 流してもぶつからないよう、動かすたびに作る。
 """
+import isolate  # noqa: F401  本物の KWin・kitty に届かないように、ほかより先に
 import fcntl
 import json
 import os

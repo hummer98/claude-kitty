@@ -4,6 +4,7 @@
 本物の KWin・kitty・Chrome・flatpak・launchctl・systemctl は呼ばない（PATH は偽物と要るものだけ）。
 画面・フォーカス・窓を動かすコマンドも呼ばない。
 """
+import isolate  # noqa: F401  本物の KWin・kitty に届かないように、ほかより先に
 import ast
 import contextlib
 import importlib.machinery

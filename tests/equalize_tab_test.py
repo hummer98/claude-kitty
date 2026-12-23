@@ -12,6 +12,7 @@ kitty 0.51 のソースの動きをまねる:
 - action layout_action rotate / bias N: 前のタブの入力先の葉のすぐ外側の分割の向きを変える／入力先が N% になる。
 - focus-window: そのペインのタブを前に出し、入力先にする。
 """
+import isolate  # noqa: F401  本物の KWin・kitty に届かないように、ほかより先に
 import json
 import os
 import shlex

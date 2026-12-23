@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """最小のテスト。python3 tests/run.py"""
+import isolate  # noqa: F401  本物の KWin・kitty に届かないように、ほかより先に
 import atexit
 import os
 import shutil
@@ -1480,7 +1481,7 @@ class ClaudeViewCli(unittest.TestCase):
             (d / "journalctl").write_text("#!/bin/sh\nexit 0\n")
             (d / "journalctl").chmod(0o755)
             self.conf.write_text(json.dumps({"view": {"guard": ["^sleep 30$"]}}))
-            r = self.run_view("restore", PATH=f"{d}:/usr/bin:/bin")
+            r = self.run_view("restore", PATH=f"{d}:/usr/bin:/bin", CLAUDE_KITTY_QDBUS=str(d / "qdbus"))
         finally:
             s.kill(); s.wait()
         self.assertIn("qdbus", self.calls.read_text())  # 前面の確認をした
@@ -1496,7 +1497,7 @@ class ClaudeViewCli(unittest.TestCase):
                 (d / name).write_text("#!/bin/sh\necho %s >> %s\necho -1\n" % (name, self.calls))
                 (d / name).chmod(0o755)
             self.conf.write_text(json.dumps({"view": {"guard": ["^sleep 31$"]}}))
-            r = self.run_view("restore", PATH=f"{d}:/usr/bin:/bin")
+            r = self.run_view("restore", PATH=f"{d}:/usr/bin:/bin", CLAUDE_KITTY_QDBUS=str(d / "qdbus"))
         finally:
             s.kill(); s.wait()
         self.assertNotEqual(r.returncode, 0)

@@ -6,6 +6,7 @@
 kitten は偽のスクリプト（ls の JSON を返し、ほかの呼び出しを記録する）、claude は偽のシェルスクリプト
 （~/.claude/sessions の代わりのディレクトリに JSON を書いて眠る）にする。
 """
+import isolate  # noqa: F401  本物の KWin・kitty に届かないように、ほかより先に
 import json
 import os
 import re

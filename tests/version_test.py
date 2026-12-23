@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """版の番号（VERSION・各コマンドの --version・CHANGELOG との一致）のテスト。python3 tests/version_test.py"""
+import isolate  # noqa: F401  本物の KWin・kitty に届かないように、ほかより先に
 import io
 import os
 import re

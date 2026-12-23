@@ -10,6 +10,7 @@ kitty 0.51 のソースの動きをまねる:
 - action --match id:N nth_window -1: N のいるタブで、履歴の最後の入力先へ戻す（Tab.nth_window。タブは切り替えない）。
 - goto-layout splits: 木に無いペインを Pair.balanced_add で足し、いないペインを木から外す（layout/splits.py の do_layout）。
 """
+import isolate  # noqa: F401  本物の KWin・kitty に届かないように、ほかより先に
 import json
 import os
 import subprocess

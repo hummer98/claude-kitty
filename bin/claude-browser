@@ -308,15 +308,21 @@ if (b) {{
 # KWin に「この窓のすぐ上」の口は無いので、Chrome を一番上に上げてから、上にあった窓を下から順に上げ直す
 # （workspace.constrain は、置いたあともずっと続く結び付きになるので使わない）。
 QUIET_JS = """
-// kitty と同じ層の窓だけを並べ直す（パネル・通知・最前面の窓には触らない）。使っている全画面の窓は上の層にいるが、入力先を
-// 離れるとふつうの層に戻り、そのとき Chrome が上に来てしまうので、ふつうの層（2）の窓として並べ直す
-const layerOf = w => w.fullScreen && !w.keepAbove && !w.keepBelow ? 2 : w.layer;
-const mates = (b, k) => workspace.stackingOrder.filter(w => w !== b && layerOf(w) === layerOf(k));
+// 使っている全画面の窓は上の層にいるが、入力先を離れるともとの層に戻り、そのとき Chrome が上に来てしまうので、
+// もとの層（1: 常に最背面、2: ふつう、3: 常に最前面）の窓として並べ直す
+const layerOf = w => !w.fullScreen ? w.layer : w.keepAbove ? 3 : w.keepBelow ? 1 : 2;
+// Chrome をふつうの層の一番下に置くか: kitty が最小化中（使っている窓の上に出さない）か、常に最背面（そのすぐ上がここ）
+const lowest = k => k.minimized || layerOf(k) < 2;
+// Chrome を kitty と同じ層に入れる。kitty が「常に最前面」なら Chrome にも付ける（付けないと kitty の後ろに完全に隠れる）
+const join = (b, k) => { b.keepAbove = !!k && k.keepAbove && !lowest(k); };
+// Chrome と同じ層になる窓（並べ直すのはこれだけ）
+const mates = (b, k) => workspace.stackingOrder.filter(w => w !== b && layerOf(w) === (lowest(k) ? 2 : layerOf(k)));
+// Chrome は、入力先をもらえないと「注意を求める」印（タスクバーの点滅）を付けることがある（XWayland）。Chrome の分だけ消す
+const hush = b => { if (b.demandsAttention) b.demandsAttention = false; };
 // order: 並べ直す前の並び（mates の値）。moved: その並びを読んだあとに入力先を戻した窓（戻すと前に上がるので、元の位置へ直す）。
 // 指定どおりに並んだら true（親のあるダイアログを上げると親ごと上がるので、直せないことがある）
 function tuck(b, k, order, moved) {
-    // kitty が最小化中なら、使っている窓の上に出ないよう一番下にする
-    const at = k.minimized ? 0 : order.indexOf(k) + 1;
+    const at = lowest(k) ? 0 : order.indexOf(k) + 1;
     const want = order.slice(0, at).concat([b], order.slice(at));
     const from = moved && order.includes(moved) ? Math.min(at, want.indexOf(moved)) : at;
     for (const w of want.slice(from)) workspace.raiseWindow(w);
@@ -331,6 +337,7 @@ WATCH_MAX = 180  # 監視のスクリプトが自分で外れるまでの秒数�
 
 def place_quiet(cls, browser_id, kitty_id, rect, focus):
     """静かな置き方（mode self）: 最前面にせず（前に付いていれば外す）、入力先も変えずに、kitty のすぐ上に置く。
+    kitty 自身が「常に最前面」のときだけ、Chrome にも付ける。
 
     ユーザーが別の窓を使っていれば、Chrome は kitty と一緒にその後ろに隠れたまま。置く時点でこの Chrome が入力先なら
     （人が触っている）、隠さないよう、最前面を外すだけで並びもデスクトップも変えない。focus は --focus の明示のときだけ
@@ -350,9 +357,10 @@ if (b) {{
     if (k && !touched) b.desktops = k.desktops;
     b.minimized = false;
     if (b.maximizeMode !== 0) b.setMaximize(false, false);
-    b.keepAbove = false;
+    join(b, k);
     b.frameGeometry = {{x: {x}, y: {y}, width: {w}, height: {h}}};
     const ok = !k || touched || tuck(b, k, mates(b, k), null);
+    hush(b);
     const g = b.frameGeometry;
     @@OUT@@JSON.stringify({{rect: [g.x, g.y, g.width, g.height], ok: ok}}));
 }}
@@ -361,7 +369,7 @@ if (b) {{
         return None
     got = json.loads(out[0])
     if not got["ok"]:
-        warn("窓の並びを元どおりにできなかった（親のあるダイアログなどが、親と一緒に前に出たことがある）")
+        warn("窓の並びが思ったとおりにならなかった（ほかの窓の前後が変わったか、Chrome が kitty のすぐ上に無いかもしれない）")
     return tuple(got["rect"])
 
 
@@ -397,6 +405,7 @@ note(workspace.activeWindow);
 workspace.windowActivated.connect(note);
 workspace.windowAdded.connect(b => {{
     if (b.resourceClass !== CLS || !b.normalWindow) return;
+    b.demandsAttentionChanged.connect(() => hush(b));
     const k = byId({json.dumps(kitty_win[0])});
     const order = k ? mates(b, k) : [];  // 入力先を戻すとその窓が前に上がるので、先に読む
     const p = last && byId(last);
@@ -406,8 +415,10 @@ workspace.windowAdded.connect(b => {{
         workspace.activeWindow = p;
         moved = p;
     }}
+    hush(b);
     if (!k || workspace.activeWindow === b) return;
     b.desktops = k.desktops;
+    join(b, k);
     tuck(b, k, order, moved);
 }});
 const timer = new QTimer();

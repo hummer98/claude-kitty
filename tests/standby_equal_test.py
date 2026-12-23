@@ -7,6 +7,7 @@
 kitty 0.51 の layout/splits.py と同じ決まりで動かし、呼ばれた引数を記録する。会話の ID は動かすたびに作る。
 kitty が入っていれば、同じ手順を kitty の本物の layout のモジュールでも動かす（窓は開かない）。
 """
+import isolate  # noqa: F401  本物の KWin・kitty に届かないように、ほかより先に
 import fcntl
 import importlib.machinery
 import importlib.util

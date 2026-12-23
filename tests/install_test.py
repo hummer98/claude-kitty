@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """tools/merge_hooks.py と tools/install.sh の単体テスト（一時の HOME と偽の systemctl だけを使う）。"""
+import isolate  # noqa: F401  本物の KWin・kitty に届かないように、ほかより先に
 import json
 import os
 import shutil

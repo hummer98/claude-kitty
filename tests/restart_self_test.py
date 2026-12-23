@@ -7,6 +7,7 @@ kitty は偽物（sleep のプロセスの pid を名前にした socket のフ�
 偽の claude、claude-wait は本物。claude-relay・notify-send・systemd-run も偽物にして、呼ばれた引数を記録する。
 会話の ID は試験ごとに作る（固定の ID だと、並べて流したほかの試験の claude-wait を「その ID を開いている」と数えるため）。
 """
+import isolate  # noqa: F401  本物の KWin・kitty に届かないように、ほかより先に
 import fcntl
 import hashlib
 import json

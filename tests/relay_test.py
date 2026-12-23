@@ -5,6 +5,7 @@
 偽の ssh は引数を確かめ、相手の端末（一時のフォルダ）の authorized_keys から鍵の合う行の強制コマンドを取り出し、
 SSH_ORIGINAL_COMMAND を付けて /bin/sh -c で動かす（sshd と同じ渡し方）。
 """
+import isolate  # noqa: F401  本物の KWin・kitty に届かないように、ほかより先に
 import base64
 import json
 import os

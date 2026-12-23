@@ -38,15 +38,32 @@ def qdbus_path(env, which=shutil.which):
     return None
 
 
+START_AFTER = 1  # run のあと、journal を何回（0 から）読んで応答が無ければ Scripting.start を呼ぶか
+
+
 def _qdbus():
+    """qdbus の場所。qdbus か、結果を受け取る journalctl が無ければ止める。"""
     qdbus = qdbus_path(os.environ)
     if not qdbus:
         die(f"qdbus（{'・'.join(QDBUS_NAMES)}）が無いので KWin を呼べない。{NO_KWIN}")
+    if not shutil.which("journalctl", path=os.environ.get("PATH")):
+        die(f"journalctl が無いので KWin スクリプトの結果を受け取れない。{NO_KWIN}")
     return qdbus
 
 
+def _journal(token, since):
+    j = subprocess.run(["journalctl", "--user", "-o", "cat", f"--since=@{since}"], capture_output=True, text=True).stdout
+    return parse_journal(j, token)
+
+
 def _load_and_run(qdbus, path, token):
-    """スクリプトを読み込んで動かす。run は、スクリプトの本体を最後まで評価してから返る。"""
+    """スクリプトを読み込んで動かし、本体の最後の印（"<token> END"）が journal に出るまで待って、出力の行を返す。
+
+    loadScript が返す番号は、その時点で読み込まれている本数でしかない。先に読まれたものが外れると、次のスクリプトが、
+    まだ残っている別のもの（ほかのセッションのもの・監視）と同じ番号になり、run は残っている方に届いて、こちらは動かない。
+    そのため、すぐに応答が無ければ Scripting.start を呼ぶ: 読み込まれていてまだ動いていないものを、番号によらず全部動かす。
+    KWin は、動いた・動き始めたスクリプトの run を無視するので、応答が遅れていただけでも二重には動かない。"""
+    since = int(time.time()) - 1
     try:
         r = subprocess.run([qdbus, "org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting.loadScript",
                             str(path), token], capture_output=True, text=True)
@@ -57,8 +74,16 @@ def _load_and_run(qdbus, path, token):
         # KWin が動いていない（KDE 以外のデスクトップ）と、qdbus は何も返さずにエラーを出す
         why = (r.stderr or "").strip().splitlines()
         die(f"KWin スクリプトを読み込めない（KWin が動いていない？）: {sid or (why[-1] if why else '応答なし')!r}。{NO_KWIN}")
-    return subprocess.run([qdbus, "org.kde.KWin", f"/Scripting/Script{sid}", "org.kde.kwin.Script.run"],
-                          capture_output=True)
+    subprocess.run([qdbus, "org.kde.KWin", f"/Scripting/Script{sid}", "org.kde.kwin.Script.run"],
+                   capture_output=True)
+    for i in range(40):  # journal への反映を待つ（最大 6 秒）
+        time.sleep(0.15)
+        lines, ended = _journal(token, since)
+        if ended:
+            return lines
+        if i == START_AFTER:
+            subprocess.run([qdbus, "org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting.start"], capture_output=True)
+    die("KWin スクリプトの応答が journal に出ない")
 
 
 def _unload(qdbus, token):
@@ -72,24 +97,13 @@ def _unload(qdbus, token):
 def kwin(js_body):
     """KWin スクリプトを実行し、console.info の出力（トークン付き行）を返す。"""
     qdbus = _qdbus()
-    if not shutil.which("journalctl", path=os.environ.get("PATH")):
-        die(f"journalctl が無いので KWin スクリプトの結果を受け取れない。{NO_KWIN}")
     token = f"cb{os.getpid()}x{time.time_ns()}"
     js = js_body.replace("@@OUT@@", f'console.info("{token} " + ')
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     path = STATE_DIR / f"{token}.js"
     path.write_text(js)
-    since = int(time.time()) - 1
     try:
-        _load_and_run(qdbus, path, token)
-        for _ in range(40):  # journal への反映を待つ（最大 6 秒）
-            time.sleep(0.15)
-            j = subprocess.run(["journalctl", "--user", "-o", "cat", f"--since=@{since}"],
-                               capture_output=True, text=True).stdout
-            lines, ended = parse_journal(j, token)
-            if ended:
-                return lines
-        die("KWin スクリプトの応答が journal に出ない")
+        return _load_and_run(qdbus, path, token)
     finally:
         _unload(qdbus, token)
         path.unlink(missing_ok=True)
@@ -105,7 +119,7 @@ def kwin_watch(js_body):
     入った時点で、スクリプトの本体（connect）は動き終わっている。どう抜けても外す: 例外・die（SystemExit）・Ctrl+C と、
     SIGTERM・SIGHUP（ふつうは後片付けなしで落ちるので、間だけ SystemExit に変える）。SIGKILL では外せないので、
     スクリプトの側でも時間で自分を外せるよう、本体の @@TOKEN@@ を自分の名前（文字列）に置き換える。
-    読み込めなければ stderr に 1 行出し、監視なしで続ける（監視は補助で、本来の操作を止めるほどではない）。"""
+    読み込めない・動かなければ stderr に 1 行出し、監視なしで続ける（監視は補助で、本来の操作を止めるほどではない）。"""
     qdbus = _qdbus()
     token = f"cb{os.getpid()}w{time.time_ns()}"
 
@@ -121,13 +135,12 @@ def kwin_watch(js_body):
                 saved[sig] = signal.signal(sig, on_signal)
         try:
             STATE_DIR.mkdir(parents=True, exist_ok=True)
-            path.write_text(js_body.replace("@@TOKEN@@", f'"{token}"'))
+            path.write_text(js_body.replace("@@TOKEN@@", f'"{token}"') + f'\nconsole.info("{token} END");\n')
             loaded = True  # 読み込みの途中で止められても外す（無い名前の unload は何もしない）
             _load_and_run(qdbus, path, token)
         except SystemExit as e:
             if e.code != 1:  # シグナル（die は 1）
                 raise
-            loaded = False
             print(f"{Path(sys.argv[0]).name}: KWin の監視を張れない（理由は上の行）。監視なしで続ける", file=sys.stderr)
         yield
     finally:

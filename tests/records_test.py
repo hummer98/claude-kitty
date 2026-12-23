@@ -3,6 +3,7 @@
 
 claude-state の hook が書く分（状態の移り・メッセージ・タスクの札）は tests/run.py の ClaudeStateCli にある
 （偽の kitten を使うため）。"""
+import isolate  # noqa: F401  本物の KWin・kitty に届かないように、ほかより先に
 import json
 import os
 import stat

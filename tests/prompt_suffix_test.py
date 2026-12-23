@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """claude-prompt-suffix の単体テスト。python3 tests/prompt_suffix_test.py（標準ライブラリだけ）"""
+import isolate  # noqa: F401  本物の KWin・kitty に届かないように、ほかより先に
 import json
 import os
 import plistlib

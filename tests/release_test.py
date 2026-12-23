@@ -3,6 +3,7 @@
 
 一時フォルダに git の作業ツリーと、origin 役の bare リポジトリを作って試す（本物の origin には触れない）。
 """
+import isolate  # noqa: F401  本物の KWin・kitty に届かないように、ほかより先に
 import os
 import re
 import shutil
