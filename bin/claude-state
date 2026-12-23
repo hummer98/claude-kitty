@@ -192,7 +192,7 @@ def apply_interrupted(env, sid, sockets, now):
         prev = load(state_file(d, sid))
         if prev is None:
             return "no record"
-        if not interrupted.candidates([prev], sockets, now):
+        if not interrupted.candidate(prev, sockets, now, env):
             return "unchanged"
         wid, sock = prev.get("window"), prev.get("socket")
         if not isinstance(wid, int):
@@ -204,6 +204,10 @@ def apply_interrupted(env, sid, sockets, now):
 def _apply(event, payload, env, now, d, sid, wid, sock, hooked=True, counter=None):
     path = state_file(d, sid)
     prev = load(path)
+    if prev is None and not hooked:
+        # hook でないものは、いまある記録だけを直す。呼ぶ側が確認したあとに /clear が入ると、消えた記録を書き戻し、
+        # 同じペインの新しい会話の記録を「古い記録」として消してしまうため（/clear は別の会話の ID のロックを取る）
+        return "no record"
     if counter is not None:
         counter.append(len((normalize(prev).get("pending") or {}).get("items") or []) if prev else 0)
     if event == "SessionStart" and payload.get("source") == "resume" and not (prev or {}).get("pending"):
@@ -286,6 +290,8 @@ def _apply(event, payload, env, now, d, sid, wid, sock, hooked=True, counter=Non
     new["done_dwell"] = c["done_dwell"]  # done のペインにフォーカスがこれだけ続いたら見たとする（watcher が使う）
     # 同じペインの古い記録（/clear で新しいセッションになったなど）は消す（古い waiting で印が残らないよう）
     stale_waiting = False
+    if not hooked and not path.exists():
+        return "no record"  # 上の確認のあと、kitten の ls（最大 2 秒）などの間に /clear が入った
     for e in all_states(d):
         if e.get("session_id") != sid and e.get("window") == wid and e.get("socket") == sock:
             stale_waiting |= e.get("state") == "waiting"
@@ -758,6 +764,7 @@ def cmd_watch(env, to=None, interval=1.0, once=False, sleep=time.sleep, now=time
             disk = make_disk_watch(env)
         except Exception as e:  # noqa: BLE001 — ディスクの見張りの失敗で色の見張りを止めない
             log_error(env, "watch", f"disk: 起動できない: {type(e).__name__}: {e}")
+    failing = {}  # 止めたターンの印を外せていない会話 → errors.log に書いた文
     while True:
         t, m0 = now(), monotonic()
         socks = []
@@ -768,15 +775,27 @@ def cmd_watch(env, to=None, interval=1.0, once=False, sleep=time.sleep, now=time
                     print(f"{sock} window {wid}: {sid} → idle")
         except Exception as e:  # noqa: BLE001
             log_error(env, "watch", f"{type(e).__name__}: {e}")
+        failed, recs = {}, []
         try:
-            for e in interrupted.candidates(all_states(state_dir(env)), socks, t):
-                if once:  # 確認用: 候補を出すだけで、記録は変えない
-                    print(f"{e.get('socket')} window {e.get('window')}: {e['session_id']} 止めたターン"
-                          f"（{e.get('state')} の印が残っている。常駐が外す）")
-                else:
-                    apply_interrupted(env, e["session_id"], socks, t)
+            recs = all_states(state_dir(env))
         except Exception as e:  # noqa: BLE001
             log_error(env, "watch", f"interrupted: {type(e).__name__}: {e}")
+        for rec in recs:
+            sid = rec["session_id"]
+            try:  # 1 件ずつ: 1 つの記録の失敗で、ほかの会話の印を残さない
+                if not interrupted.candidate(rec, socks, t, env):
+                    continue
+                if once:  # 確認用: 候補を出すだけで、記録は変えない
+                    print(f"{rec.get('socket')} window {rec.get('window')}: {sid} 止めたターン"
+                          f"（{rec.get('state')} の印が残っている。常駐が外す）")
+                elif apply_interrupted(env, sid, socks, t) == "busy" and str(sid) in failing:
+                    failed[str(sid)] = failing[str(sid)]  # 試せなかった回: 直ったとはみなさない
+            except Exception as e:  # noqa: BLE001
+                msg = f"interrupted: {sid}: {type(e).__name__}: {e}"
+                if failing.get(str(sid)) != msg:  # 毎秒同じ失敗で errors.log を埋めない（続くあいだは最初の 1 回だけ）
+                    log_error(env, "watch", msg)
+                failed[str(sid)] = msg
+        failing = failed
         try:
             if disk and once:
                 # 確認用: 測った値だけを出す（知らせない・印を付けない。常駐の watch の印と知らせを横取りしないため）

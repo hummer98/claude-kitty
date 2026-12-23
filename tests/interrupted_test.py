@@ -13,7 +13,6 @@ import os
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -167,6 +166,26 @@ class Clears(Base):
         self.watch(LATE)
         self.assertEqual((list(self.rec()["agents"]), self.rec()["main"], self.rec()["state"]), (["b"], False, "working"))
 
+    def test_empty_parked_job_id_is_not_parked(self):
+        for v in ("", 0):
+            with self.subTest(v):
+                self.record()
+                self.session(parkedJobId=v)
+                self.watch(LATE)
+                self.assertEqual(self.rec()["state"], "idle")
+
+    def test_unreadable_environ_falls_back_to_the_watchs_own(self):
+        """macOS ではほかのプロセスの環境が読めない（None か空）ことがある: 常駐の環境で決まる置き場を見る。"""
+        for env in (None, {}):
+            with self.subTest(env):
+                self.claude_env = env
+                self.record()
+                self.session(sessionId="other")
+                self.assertStays()  # 照合はそのまま
+                self.session()
+                self.watch(LATE)
+                self.assertEqual(self.rec()["state"], "idle")
+
     def test_config_dir_of_the_claude(self):
         other = self.t / "proj" / ".config"
         (other / "sessions").mkdir(parents=True)
@@ -213,9 +232,8 @@ class Keeps(Base):
             f.write_text(text)
             self.assertStays()
         self.session()
-        for env in (None, {}, {"HOME": str(self.t), "CLAUDE_CONFIG_DIR": ".config"}):  # 相対の置き場は広げられない
-            self.claude_env = env
-            self.assertStays()
+        self.claude_env = {"HOME": str(self.t), "CLAUDE_CONFIG_DIR": ".config"}  # 相対の置き場は広げられない
+        self.assertStays()
 
     def test_record_without_pid_or_of_another_kitty(self):
         self.session()
@@ -276,10 +294,9 @@ class Race(Base):
         self.session()
         with open(self.d / f".{SID}.lock", "w") as f:
             fcntl.flock(f, fcntl.LOCK_EX)
-            start = time.monotonic()
-            self.assertStays()
-            self.assertLess(time.monotonic() - start, 3)  # 待たない（待てば 5 秒、色の見張りも止まる）
-        self.assertFalse((self.d / "errors.log").exists() and "ロック" in (self.d / "errors.log").read_text())
+            with mock.patch.object(self.cs, "session_lock", wraps=self.cs.session_lock) as lock:
+                self.assertStays()
+        self.assertEqual([c.kwargs for c in lock.call_args_list], [{"timeout": 0}])  # 待つと色の見張りまで止まる
         self.watch(LATE + 1)
         self.assertEqual(self.rec()["state"], "idle")
 
@@ -311,6 +328,41 @@ class Race(Base):
         self.assertIsNone(self.rec())
         self.assertEqual(self.rec("sess-2")["state"], "idle")
 
+    def clear_during(self, name, event):
+        """cs.<name> の呼び出しの直前に /clear（前の記録が消え、同じペインに新しい会話の記録）を挟んで event を通す。"""
+        old = self.rec()
+        real = getattr(self.cs, name)
+
+        def hook(*a, **k):
+            if self.rec():
+                (self.d / f"{SID}.json").unlink()
+                self.save(dict(old, session_id="sess-2", state="idle", main=False))
+            return real(*a, **k)
+        with mock.patch.object(self.cs, name, hook):
+            r = event()
+        self.assertEqual(r, "no record")
+        self.assertIsNone(self.rec())
+        self.assertEqual(self.rec("sess-2")["state"], "idle")
+        (self.d / "sess-2.json").unlink()
+
+    def test_cleared_after_the_check_inside_the_lock(self):
+        """ロックは会話ごとなので、中で確認したあとにも /clear は入る（_apply の読み直しの前・書く直前）。"""
+        events = {"interrupted": lambda: self.cs.apply_interrupted(self.env, SID, [self.sock], LATE),
+                  "pending": lambda: self.cs.apply("pending-set", {"session_id": SID, "items": ["A か B か"]},
+                                                   self.env, now=LATE)}
+        for what, event in events.items():
+            for name in ("_apply", "pane_bg"):
+                with self.subTest(what, at=name):
+                    self.kcalls.unlink() if self.kcalls.exists() else None
+                    self.record()
+                    r = self.rec()
+                    del r["role"]  # 役割の無い記録は、書く前に kitten の ls を呼ぶ
+                    self.save(r)
+                    self.session()
+                    self.clear_during(name, event)
+                    if name == "_apply":  # 読み直しで無ければ、kitten も呼ばずに戻る
+                        self.assertFalse(self.kcalls.exists())
+
     def test_after_clear_the_session_id_differs(self):
         self.record()
         self.session(sessionId="sess-2")
@@ -336,13 +388,38 @@ class Cli(Base):
         self.session()
         self.assertStays()
 
-    def test_a_failure_is_logged_and_the_watch_goes_on(self):
-        self.record()
+    def test_one_failure_does_not_stop_the_others(self):
+        """判定で落ちる記録・外すところで落ちる記録があっても、残りは外れる。同じ失敗は続くあいだ 1 回だけ書く。"""
+        base = self.record()
         self.session()
-        with mock.patch.object(I, "candidates", side_effect=RuntimeError("boom")):
-            self.watch(LATE, LATE + 1)
-        self.assertEqual((self.d / "errors.log").read_text().count("RuntimeError: boom"), 2)
-        self.assertEqual(self.rec()["state"], "working")
+        # 名前の順で先に来る。同じペインの記録は _apply が片付けるので、別のペインに
+        self.save(dict(base, session_id="a-judge", window=10))
+        self.save(dict(base, session_id="b-apply", window=11))
+        judge, apply = I.candidate, self.cs.apply_interrupted
+        text = ["boom"]
+
+        def bad_judge(rec, *a):
+            if rec["session_id"] == "a-judge":
+                raise RuntimeError(text[0])
+            return rec["session_id"] == "b-apply" or judge(rec, *a)
+
+        def bad_apply(env, sid, *a):
+            if sid == "b-apply":
+                raise RuntimeError("bang")
+            return apply(env, sid, *a)
+
+        def later(env, sid, *a):  # 2 回目の途中で文が変わる
+            text[0] = "other"
+            return bad_apply(env, sid, *a)
+        with mock.patch.object(I, "candidate", bad_judge):
+            with mock.patch.object(self.cs, "apply_interrupted", bad_apply):
+                self.watch(LATE, LATE + 1, LATE + 2)
+            self.assertEqual(self.rec()["state"], "idle")
+            log = (self.d / "errors.log").read_text()
+            self.assertEqual((log.count("a-judge: RuntimeError: boom"), log.count("b-apply: RuntimeError: bang")), (1, 1))
+            with mock.patch.object(self.cs, "apply_interrupted", later):
+                self.watch(LATE, LATE + 1, LATE + 2)
+            self.assertEqual((self.d / "errors.log").read_text().count("a-judge: RuntimeError: other"), 1)
 
 
 @unittest.skipUnless(proc.is_linux(), "別のプロセスの環境と起動時刻を本物で読む（Linux）")
