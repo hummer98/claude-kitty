@@ -321,6 +321,7 @@ def transition(prev, event, payload, now):
                 w["older"] = True
 
     if event == "UserPromptSubmit":
+        rec["prompt_at"] = now  # 止めたターンの判定（lib/interrupted.py）が、始まったばかりのターンを見分ける
         new_turn()
         if payload.get("_notice") and not rec["main"]:
             # 他のセッションからの通知で始まったターン: 前の状態（idle / done）のまま見せ、終わっても done にしない
@@ -427,6 +428,7 @@ def transition(prev, event, payload, now):
         nt = payload.get("notification_type")
         if nt == "idle_prompt":
             # 入力欄のまま 60 秒。Esc で止めたときは Stop が来ないので、ここで本体を止まったことにする
+            # （この通知も来ない版があるので、watch が止めたターンを見つけたときも、この形で通す。lib/interrupted.py）
             interrupted = rec["main"]
             rec["main"] = False
             rec["quiet"] = False

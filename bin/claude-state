@@ -18,6 +18,7 @@
   claude-state repaint [--to SOCKET]   記録から全ペインの背景を塗り直す（kitty が設定を読み直すと色が消えるため）
   claude-state watch [--to SOCKET]... [--interval 1]   常駐。done のペインを見たら idle に戻す（systemd のユーザーサービスで動かす）。
                                  ディスクの使用率も見て、閾値を超えたら知らせる（config.json の disk_watch。lib/diskwatch.py）。
+                                 Esc などで止めたターンの残った印も外す（lib/interrupted.py）。
                                  permission_watch を有効にすると、許可の待ちが続いたセッションを統括に知らせる（lib/permwatch.py）
 
 目立たせるのは waiting だけ（背景を少し暖色に、ステータス行の名前をオレンジに）。working はごく少し青み、
@@ -175,9 +176,38 @@ def apply_pending(event, payload, env, now, counter=None):
         return _apply(event, payload, env, now, d, sid, wid, sock, hooked=False, counter=counter)
 
 
+def apply_interrupted(env, sid, sockets, now):
+    """止めたターン（lib/interrupted.py）の印を外す（watch から）。idle_prompt の通知を受けたときと同じ処理を通す
+    （手の待ち・サブエージェント・判断待ちの扱いを二重に書かないため）。
+
+    候補に挙げてから書くまでに次のターンや /clear が入ることがあるので、ロックの中で記録と status を読み直す。
+    ロックは待たない（hook が書いている最中なら、次の回にやり直す）。"""
+    if env.get("CLAUDE_KITTY_STATE") == "off":
+        return "off"
+    import interrupted
+    d = state_dir(env)
+    with session_lock(d, sid, timeout=0) as got:
+        if not got:
+            return "busy"
+        prev = load(state_file(d, sid))
+        if prev is None:
+            return "no record"
+        if not interrupted.candidate(prev, sockets, now, env):
+            return "unchanged"
+        wid, sock = prev.get("window"), prev.get("socket")
+        if not isinstance(wid, int):
+            return "no pane"
+        return _apply("Notification", {"session_id": sid, "notification_type": "idle_prompt"}, env, now, d, sid, wid,
+                      sock, hooked=False)
+
+
 def _apply(event, payload, env, now, d, sid, wid, sock, hooked=True, counter=None):
     path = state_file(d, sid)
     prev = load(path)
+    if prev is None and not hooked:
+        # hook でないものは、いまある記録だけを直す。呼ぶ側が確認したあとに /clear が入ると、消えた記録を書き戻し、
+        # 同じペインの新しい会話の記録を「古い記録」として消してしまうため（/clear は別の会話の ID のロックを取る）
+        return "no record"
     if counter is not None:
         counter.append(len((normalize(prev).get("pending") or {}).get("items") or []) if prev else 0)
     if event == "SessionStart" and payload.get("source") == "resume" and not (prev or {}).get("pending"):
@@ -201,6 +231,10 @@ def _apply(event, payload, env, now, d, sid, wid, sock, hooked=True, counter=Non
         # 状態は変わらなくても先へ進む: SessionEnd が届かずに残った記録の role を、いまのペインのものに読み直すため（下）
         new = dict(prev)
     if new is None:
+        if event == "UserPromptSubmit" and prev:
+            # 作業中のまま次の文が来た（Esc の直後など）: 状態は同じでも送った時刻は残す。残さないと、Claude Code の
+            # status が busy に替わる前に、watch が前のターンの idle を見て、始まったばかりのターンの印を外しうる
+            save(path, dict(prev, prompt_at=now))
         return "unchanged"  # ほとんどの PostToolUse はここで終わる（祖先をたどる前に、速く）
     # hook でないもの（判断待ちの判定・手の --clear）は、呼んだプロセスが claude の中とは限らないので、祖先を見ない
     # （pid を書き換えない）
@@ -256,6 +290,8 @@ def _apply(event, payload, env, now, d, sid, wid, sock, hooked=True, counter=Non
     new["done_dwell"] = c["done_dwell"]  # done のペインにフォーカスがこれだけ続いたら見たとする（watcher が使う）
     # 同じペインの古い記録（/clear で新しいセッションになったなど）は消す（古い waiting で印が残らないよう）
     stale_waiting = False
+    if not hooked and not path.exists():
+        return "no record"  # 上の確認のあと、kitten の ls（最大 2 秒）などの間に /clear が入った
     for e in all_states(d):
         if e.get("session_id") != sid and e.get("window") == wid and e.get("socket") == sock:
             stale_waiting |= e.get("state") == "waiting"
@@ -699,9 +735,11 @@ def cmd_watch(env, to=None, interval=1.0, once=False, sleep=time.sleep, now=time
     """常駐: interval 秒ごとに全部の kitty の前面のペインを見て、done が done_dwell 秒続いたら idle にする。
     あわせて disk_watch.interval_sec ごとにディスクの使用率を見る（lib/diskwatch.py。disk は差し替え用）。
     permission_watch を有効にしていれば、許可の待ちが続いたセッションを統括に知らせる（lib/permwatch.py。perm は差し替え用）。
+    Esc などで止めたターンの印も外す（lib/interrupted.py）。
 
     落ちない（例外は errors.log に残して続ける。それでも落ちたら systemd が起こし直す）。
     """
+    import interrupted
     from statewatch import Watch, find_sockets
     c = conf(env)
     kpath = kitten_path(env)
@@ -726,14 +764,38 @@ def cmd_watch(env, to=None, interval=1.0, once=False, sleep=time.sleep, now=time
             disk = make_disk_watch(env)
         except Exception as e:  # noqa: BLE001 — ディスクの見張りの失敗で色の見張りを止めない
             log_error(env, "watch", f"disk: 起動できない: {type(e).__name__}: {e}")
+    failing = {}  # 止めたターンの印を外せていない会話 → errors.log に書いた文
     while True:
         t, m0 = now(), monotonic()
+        socks = []
         try:
-            for sock, wid, sid in w.tick(find_sockets(env, configured), t):
+            socks = find_sockets(env, configured)
+            for sock, wid, sid in w.tick(socks, t):
                 if once:
                     print(f"{sock} window {wid}: {sid} → idle")
         except Exception as e:  # noqa: BLE001
             log_error(env, "watch", f"{type(e).__name__}: {e}")
+        failed, recs = {}, []
+        try:
+            recs = all_states(state_dir(env))
+        except Exception as e:  # noqa: BLE001
+            log_error(env, "watch", f"interrupted: {type(e).__name__}: {e}")
+        for rec in recs:
+            sid = rec["session_id"]
+            try:  # 1 件ずつ: 1 つの記録の失敗で、ほかの会話の印を残さない
+                if not interrupted.candidate(rec, socks, t, env):
+                    continue
+                if once:  # 確認用: 候補を出すだけで、記録は変えない
+                    print(f"{rec.get('socket')} window {rec.get('window')}: {sid} 止めたターン"
+                          f"（{rec.get('state')} の印が残っている。常駐が外す）")
+                elif apply_interrupted(env, sid, socks, t) == "busy" and str(sid) in failing:
+                    failed[str(sid)] = failing[str(sid)]  # 試せなかった回: 直ったとはみなさない
+            except Exception as e:  # noqa: BLE001
+                msg = f"interrupted: {sid}: {type(e).__name__}: {e}"
+                if failing.get(str(sid)) != msg:  # 毎秒同じ失敗で errors.log を埋めない（続くあいだは最初の 1 回だけ）
+                    log_error(env, "watch", msg)
+                failed[str(sid)] = msg
+        failing = failed
         try:
             if disk and once:
                 # 確認用: 測った値だけを出す（知らせない・印を付けない。常駐の watch の印と知らせを横取りしないため）

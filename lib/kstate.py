@@ -2,9 +2,10 @@
 
 state ファイル: $XDG_RUNTIME_DIR/claude-state/<session_id>.json（無ければ /tmp/claude-kitty-<uid>/claude-state。lib/rundir.py）
   {"session_id", "state", "since", "updated", "reason", "waits", "agents", "main", "seen", "quiet", "seen_before", "pending", "human_at",
-   "pending_cut_at", "window", "socket", "role", "pid", "cwd", "background", "idle_background", "done_dwell"}
+   "pending_cut_at", "prompt_at", "window", "socket", "role", "pid", "cwd", "background", "idle_background", "done_dwell"}
   state は waits（待ち）・agents（サブエージェント）・main（本体が動いているか）・seen・pending（判断待ちの一覧。docs/pending.md）から
   state.derive() で決める。pending_cut_at は、nq・pending --clear で判断待ちを下ろした時刻（それより前のターンの判定を捨てる）。
+  prompt_at は最後に文が送られた時刻（止めたターンの判定に使う。lib/interrupted.py）。
 """
 import contextlib
 import fcntl
