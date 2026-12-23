@@ -769,9 +769,10 @@ class Cli(unittest.TestCase):
         self.turn("色を決めたい", "トンマナ A・B・C のどれにしますか")
         self.assertEqual(self.inputs(), [])
         self.assertFalse((self.sdir / "pending-judge" / self.SID).exists())
-        # 無効のときは、変更前の記録の欄だけ（pending・human_at を増やさない）
+        # 無効のときは、判定のための欄の無い記録だけ（pending・human_at を増やさない）
         old_keys = {"session_id", "state", "since", "updated", "reason", "waits", "agents", "main", "seen", "quiet",
-                    "seen_before", "window", "socket", "role", "pid", "cwd", "background", "idle_background", "done_dwell"}
+                    "seen_before", "window", "socket", "role", "pid", "cwd", "background", "idle_background", "done_dwell",
+                    "prompt_at"}  # prompt_at は判定と関係なく残す（止めたターンの判定。lib/interrupted.py）
         self.assertLessEqual(set(self.state()), old_keys)
         self.conf.write_text(json.dumps({"state": {}}))  # 書かなければ無効（既定）
         self.turn("もう一度", "はい")

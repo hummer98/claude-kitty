@@ -4299,6 +4299,7 @@ SIDE_TESTS = {
     "pending_test": "Pending",
     "copy_link_test": "CopyLink",
     "perm_watch_test": "PermWatch",
+    "interrupted_test": "Interrupted",
     "agent_context_test": "AgentContext",
     "worksheet_test": "Worksheet",
     "session_title_test": "SessionTitle",

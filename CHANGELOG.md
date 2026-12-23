@@ -6,6 +6,14 @@
 
 ## [Unreleased]
 
+### 修正
+
+- `claude-state`: Esc で止めたターンの「作業中」と、許可を断った・質問を Esc で閉じたあとの「待受中」が、次に打つまで残っていたのを直した。止めたときは Stop の hook も `idle_prompt` の通知も来ないため、タブの色と一覧が誤り、手の空いた役割を `claude-roster` の `reboot` などが待ち続けていた。常駐の `claude-state watch` が Claude Code の `sessions/<pid>.json` の `status` を見て、止めてから 5〜7 秒ほどで外す（未読の色にはしない）。判断待ちの決め直し待ちも、そこで外れて色が戻る。`claude-state watch --once` は、印の残っている記録を出すだけで外さない（[README](README.md#claude-state状態の色)）。
+
+### 上げるときに手で行うこと
+
+- `claude-state watch` を起動し直す（`systemctl --user restart claude-state-watch`、macOS は `launchctl kickstart -k gui/$(id -u)/claude-kitty.state-watch`）。
+
 ## [0.9.24] - 2026-12-23
 
 ### 追加
