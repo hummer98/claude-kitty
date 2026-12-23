@@ -1973,9 +1973,11 @@ if a[:1] == ["ls"] and os.environ.get("FAKE_LS_FAIL_FILE") and os.path.exists(os
     sys.exit(1)  # kitty に繋がらない
 for rule in os.environ.get("FAKE_NO_ANSWER", "").split():
     # 答えない kitty。"launch" なら launch を済ませたうえで答えない、"launch>ls" なら launch のあとの ls に答えない
+    # （"a>b>c" なら、a のあとに b があったあとの c）
     after, _, verb = rule.rpartition(">")
     done = [json.loads(x)[0] for x in open(os.environ["FAKE_KITTEN_LOG"])][:-1]  # この呼び出しは除く
-    if a[:1] == [verb] and (not after or after in done):
+    left = iter(done)
+    if a[:1] == [verb] and all(v in left for v in after.split(">") if v):
         sys.exit("Error: read unix @->/x: i/o timeout")
 if a[:1] == ["ls"]:
     if os.environ.get("FAKE_LS_LIVE"):
@@ -3163,6 +3165,16 @@ json.dump(roster.exit_payload(pid, {SID_A!r}, time.time()), open({str(self.d / '
         self.assertIn("閉じたか ls で確かめられなかった", self.roster("sleep", "a", ok=(1,)).stderr)
         self.assertFalse((self.d / "data/roster.json").exists())
 
+    def test_sleep_no_answer_at_last_rearrange_is_done(self):
+        # 名簿に書いたあと、並べ直しの前の ls に答えない: 寝かせ終えているので失敗にしない（並べ直しだけ飛ばす）
+        self.env.update(FAKE_LS_LIVE="1", FAKE_NO_ANSWER="close-window>ls>ls")
+        self.bare_claude()
+        out = self.roster("sleep", "a").stdout
+        self.assertIn("寝かせた: a", out)
+        self.assertNotIn("並べ直す", out)
+        self.assertEqual([c[0] for c in self.kcalls()][-3:], ["close-window", "ls", "ls"])
+        self.assertTrue(self.saved()["sessions"]["a"]["sleeping"])
+
     def test_sleep_no_answer_while_waiting_drops_instruction(self):
         # 止めたあと ls に答えない: 例外で落ちず、続きの指示を片付けて、閉じずに終わる
         self.env.update(FAKE_LS_LIVE="1")
@@ -3906,6 +3918,7 @@ json.dump(roster.exit_payload(pid, {SID_A!r}, time.time()), open({str(self.d / '
         self.env.update(FAKE_NO_ANSWER="launch", FAKE_LAUNCH_SHOWS="1")
         r = self.roster("new", "dev-c", "--cwd", str(self.d / "dev-c"), "--prompt", "x", ok=(1,))
         self.assertIn("dev-c は開いたかもしれない", r.stderr)
+        self.assertIn("開いていなければ消してよい", r.stderr)
         self.assertEqual(len(list((self.d / "rt").glob("claude-wait/*.prompt"))), 1)  # 遅れて開いた claude-wait が読む
         self.assertNotIn("dev-c", self.saved()["sessions"])
         self.roster("new", "dev-c", "--cwd", str(self.d / "dev-c"), ok=(3,))  # 打ち直しても 2 つ目は開かない

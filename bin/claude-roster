@@ -1716,7 +1716,7 @@ def cmd_new(args, view, conf):
     except NoAnswer as e:
         # 遅れて開くかもしれないので、最初の文のファイルは消さない（開けば claude-wait が読んで消す）
         die(f"{e}。{role} は開いたかもしれない（名簿には足していない）。ペインを見て、無ければもう一度"
-            + (f"。最初の文のファイルは残した: {pfile}" if prompt is not None else ""))
+            + (f"。最初の文のファイルは残した（開いていなければ消してよい）: {pfile}" if prompt is not None else ""))
     if r.returncode:
         pfile.unlink(missing_ok=True)  # 開かなかったので、読む相手がいない
         die(f"kitten @ launch に失敗: {r.stderr.strip()}")

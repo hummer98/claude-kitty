@@ -1112,6 +1112,30 @@ class Live(unittest.TestCase):
         self.assertIn("答えない", self.result()["aborted"])
         self.assert_untouched()
 
+    def set_status(self, sid, status):
+        js = self.session_json(sid)
+        f = self.d / "sessions" / f"{js['pid']}.json"
+        tmp = f.with_name(f".{f.name}.tmp")
+        tmp.write_text(json.dumps(dict(js, status=status)))
+        os.replace(tmp, f)
+
+    def test_silent_once_while_waiting_idle_goes_on(self):
+        # 作業プロセスが全員の idle を待つ間に、1 回だけ答えない: 予約をやめず、次の回に見直して進む
+        logs = self.d / "logs"
+        self.silence('mv "$FAKE_LOGDIR/mute" "$FAKE_LOGDIR/muted" 2>/dev/null')
+        self.setup_panes()
+        self.set_status(SID_L, "busy")  # 呼んだ本人のターンが続く間に、a が動き出す
+        self.reboot("--wait", "40")
+        self.set_status(SID_A, "busy")
+        self.set_status(SID_L, "idle")
+        self.wait_until(lambda: "段階: checking-idle" in self.worker_log(), what="idle の待ち")
+        (logs / "mute").write_text("")
+        self.wait_until((logs / "muted").exists, what="答えない回")
+        self.set_status(SID_A, "idle")
+        res = self.result()
+        self.assertNotIn("aborted", res, self.worker_log())
+        self.assertEqual((sorted(res["ok"]), res["bad"]), (["a", "b", "lead"], []), self.worker_log())
+
     def test_silent_unrelated_kitty_does_not_stop_reboot(self):
         other = self.spawn(["sleep", "300"])
         (self.d / "rt" / f"kitty-{other.pid}").write_text("")

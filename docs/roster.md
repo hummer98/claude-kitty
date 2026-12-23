@@ -37,7 +37,9 @@ claude-roster show [--from FILE]   # 名簿の中身
   `claude-kitty` のクラスで起動したものかもしれないとき（`--class` の引数で見る）は、同じく進めない（同じ役割名の試験用の kitty を、
   本物と取り違えないため）。
 - 抜けるには: 答えるようになるのを待つ、要らない kitty（文に socket が出る。`kitty-` の後ろが pid）を終わらせる、対象が分かっていれば
-  `--to` で指定する（`save --to` で一度保存すれば、次からは要らない。`rename`・`forget` では `--to` は効かない）。
+  `--to` で指定する（`rename`・`forget` では効かない）。統括がその kitty にいれば、`save --to` で一度保存すると、次からは `--to` が要らない。
+  統括がどの kitty にもいないときは、`save --to` で保存しても次からも進めない（統括が答えない kitty にいるかもしれないため）。
+  固まった kitty を終わらせるか、答える kitty で統括を開いてから打つ。
 - `rename`・`forget` は、進めたときも「答えない kitty の中は見ていない」と注意を出す。
 - 変える途中で答えなくなったとき: ペインを開く `launch` に答えなければ、開いたかもしれないので、もう一度は送らずに失敗で終わる
   （打ち直すと、開いていた役割は開かない）。開いたあと・止めたあとの確認に答えないのは「確認できない」として扱い、
@@ -689,6 +691,8 @@ env -u DISPLAY XDG_RUNTIME_DIR=$S/rt WAYLAND_DISPLAY=wayland-0 KITTY_CONFIG_DIRE
 - 答えない kitty があるときの動きは、偽の kitten でだけ確かめている（kitten 0.51 が、答えない socket に 10 秒で
   `i/o timeout` を出して終わることは、答えないだけの socket で計測した）。macOS の kitty には窓のクラスが無いので、名簿にまだ
   載っていない統括の kitty が答えず、同じ役割名の別の kitty だけが答えたときは見分けられない。
+- kitten の失敗のうち「答えない」とみなすのは、文が `i/o timeout` か `resource temporarily unavailable` のときだけ。知らない文（`EOF` など）は
+  「いない」とみなす。macOS で接続の待ち行列があふれたときに出る文は確かめていない。
 - 動いている claude-wait は、更新前のものだと続きの指示に対応していない。restart はそれを見分けて断る（一度 `restore` か
   `claude-wait` で開き直せば使える）。
 - ふつうの背景セッション（kind=bg）の restart（SIGTERM）は、実物では確認していない（単体テストだけ）ので、`--allow-bg` が要る。
