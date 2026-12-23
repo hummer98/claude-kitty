@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+## [0.9.25] - 2026-12-24
+
 ### 変更
 
 - PRACTICES.md・SETUP.md: ほかのペインを閉じる操作と、文字やキーの打ち込みを、「しない」から「ユーザーの許可があるときだけ行う」に改めた。ユーザーが頼んだ操作まで断る書き方だったため。ツールの動きは変わらない。
@@ -815,7 +817,8 @@
 - 設定ファイル `~/.config/claude-kitty/config.json`（`view.left`・`view.restore`・`view.guard`）。
 - テスト `python3 tests/run.py`（標準ライブラリだけ。kitty や Chrome は偽物）。
 
-[Unreleased]: https://github.com/hummer98/claude-kitty/compare/v0.9.24...HEAD
+[Unreleased]: https://github.com/hummer98/claude-kitty/compare/v0.9.25...HEAD
+[0.9.25]: https://github.com/hummer98/claude-kitty/compare/v0.9.24...v0.9.25
 [0.9.24]: https://github.com/hummer98/claude-kitty/compare/v0.9.23...v0.9.24
 [0.9.23]: https://github.com/hummer98/claude-kitty/compare/v0.9.22...v0.9.23
 [0.9.22]: https://github.com/hummer98/claude-kitty/compare/v0.9.21...v0.9.22
