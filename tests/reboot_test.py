@@ -269,6 +269,67 @@ class Pure(unittest.TestCase):
         self.assertIn("切り離し: systemd-run", text)
         self.assertIn("待受中（claude-state の waiting）の手の印は戻らない（会話と判断待ちの一覧は戻る）: a", text)
 
+    def closing(self, windows, rostered=("a",), overlays=()):
+        """windows を 1 つのタブに並べたときの (名簿に載らない claude, 閉じるターミナル, その計画の行)。"""
+        from roster import pane_session
+        args = ([{"tabs": [{"windows": windows}]}], set(rostered), lambda w: pane_session(w, {}, {}), lambda tab: set(overlays))
+        terms = RB.closing_terminals(*args)
+        return RB.unrostered_claudes(*args), terms, [x for x in self.plan(terminals=terms) if "閉じるターミナル" in x]
+
+    def plan(self, **kw):
+        rost = {"left": "lead", "tabs": [], "sessions": {}}
+        return RB.plan_lines("unix:/k", 7, [], rost, [], [], None, [(9, None, SID_C, 12)], None, "double-fork", **kw)
+
+    def test_closing_terminals_line(self):
+        two = [win(24, None, [proc(1, "/usr/bin/sleep", "--token=secret")]), win(31, None, [proc(2, "-bash")])]
+        self.assertEqual(self.closing(two)[2], ["閉じるターミナル（戻さない）: 2 つ（window 24 sleep、window 31 bash）"])
+        self.assertEqual(self.closing(two[:1])[2], ["閉じるターミナル（戻さない）: 1 つ（window 24 sleep）"])
+        # 名簿に載らない claude の行の次に出る
+        lines = self.plan(terminals=self.closing(two)[1])
+        at = next(i for i, x in enumerate(lines) if "名簿に載らない claude" in x)
+        self.assertTrue(lines[at + 1].startswith("閉じるターミナル"))
+
+    def test_closing_terminals_zero_is_silent(self):
+        self.assertEqual(self.closing([win(1, "a", [proc(1, "bash")])])[1:], ([], []))
+        self.assertEqual(self.plan(terminals=[]), self.plan())
+
+    def test_closing_terminals_program_names(self):
+        def names(*procs):
+            return self.closing([win(5, None, list(procs))])[1][0][2]
+        # cmdline を 1 つの長い文字列に書き換えるプロセスでも、引数は出さない
+        self.assertEqual(names(proc(1, "/opt/x/worker --password=/run/secret")), ["worker"])
+        self.assertEqual(names(proc(1, "worker:\tsecret")), ["worker:"])
+        self.assertEqual(names(proc(1, "-/bin/zsh")), ["zsh"])
+        # 前面が 2 つ以上なら、重複を除いて全部
+        self.assertEqual(names(proc(1, "make"), proc(2, "/bin/sh", "-c", "secret"), proc(3, "sh")), ["make", "sh"])
+        # 名前が読めなければ番号だけ
+        for procs in ([], [proc(1)], [proc(1, "")], [proc(1, " secret")], [proc(1, "-")], [{"pid": 1, "cmdline": None}]):
+            self.assertEqual(self.closing([win(5, None, procs)])[2], ["閉じるターミナル（戻さない）: 1 つ（window 5）"], procs)
+        self.assertEqual(self.closing([dict(win(5, None, []), foreground_processes=None)])[1], [(5, None, [])])
+        self.assertEqual(self.closing([win(5, None, [proc(1, "make"), proc(2, "sh")])])[2],
+                         ["閉じるターミナル（戻さない）: 1 つ（window 5 make・sh）"])
+
+    def test_closing_terminals_drops_unprintable(self):
+        # 名前はプロセスが書き換えられる: 端末を操作する文字や、print で落ちるサロゲート文字を出さない
+        for argv0, line in (("/x/\x1b[31mvim\x07", "window 5 [31mvim"), ("/x/v\udce3im", "window 5 vim"),
+                            ("\x1b-bash", "window 5 bash"), ("\x1b\udce3", "window 5")):
+            got = self.closing([win(5, None, [proc(1, argv0)])])[2]
+            self.assertEqual(got, [f"閉じるターミナル（戻さない）: 1 つ（{line}）"], ascii(argv0))
+            got[0].encode("utf-8")
+        # 落とした結果が同じ名前なら 1 つにまとめる
+        self.assertEqual(self.closing([win(5, None, [proc(1, "vim"), proc(2, "vim\x07")])])[1], [(5, None, ["vim"])])
+
+    def test_closing_terminals_what_counts(self):
+        ws = [win(1, "a", [proc(1, "bash")]),                                             # 名簿に載っている（claude の終わった担当）
+              win(2, None, [proc(2, "claude", "--resume", SID_C)]),                       # 名簿に載らない claude の行に出る
+              win(3, None, [proc(3, "kitten", "icat")]),                                  # overlay
+              win(4, "scratch", [proc(4, "vim", "/secret")]),                             # 名簿に入れない role（roster.ignore など）
+              win(5, None, [proc(5, "python3", "/x/claude-wait", "x", SID_D)])]           # まだ claude を開いていない claude-wait
+        claudes, terms, lines = self.closing(ws, overlays={3})
+        self.assertEqual([c[0] for c in claudes], [2])
+        self.assertEqual(terms, [(4, "scratch", ["vim"]), (5, None, ["python3"])])
+        self.assertEqual(lines, ["閉じるターミナル（戻さない）: 2 つ（window 4（role scratch） vim、window 5 python3）"])
+
 
 def load_roster_bin(modname):
     loader = importlib.machinery.SourceFileLoader(modname, str(ROOT / "bin/claude-roster"))
@@ -654,6 +715,71 @@ class Live(unittest.TestCase):
         self.assertNotIn("term", self.log.read_text())
         self.assertEqual(json.loads((self.d / "data/roster.json").read_text())["saved_at"], 1.0)  # 保存もしない
         self.assertFalse(list(self.d.glob("rt/claude-roster/*.json")))
+
+    def add_terminals(self, *wins, overlay=None):
+        """standby に作業用のターミナルを足す。overlay: (重ねた window の id, 重ねた先の id)。"""
+        data = json.loads((self.d / "ls.json").read_text())
+        tab = data[0]["tabs"][1]
+        tab["windows"] += wins
+        if overlay:
+            tab["layout_state"]["all_windows"] = {"window_groups": [{"id": 9, "window_ids": list(overlay)}]}
+        tmp = self.d / "ls.json.tmp"
+        tmp.write_text(json.dumps(data))
+        os.replace(tmp, self.d / "ls.json")  # reboot が待っている間に読んでも、書きかけを見せない
+
+    def test_dry_run_shows_closing_terminals(self):
+        self.setup_panes()
+        before = self.reboot("--dry-run").stdout
+        self.assertNotIn("閉じるターミナル", before)
+        self.add_terminals(win(24, None, [proc(4100024, "/usr/bin/sleep", "987654")]), win(31, None, [proc(4100031, "-bash")]),
+                           win(32, None, [proc(4100032, "kitten", "icat")]), overlay=(32, 31))
+        out = self.reboot("--dry-run").stdout
+        line = "閉じるターミナル（戻さない）: 2 つ（window 24 sleep、window 31 bash）\n"
+        self.assertIn(line, out)
+        self.assertNotIn("987654", out)
+        self.assertEqual(out.replace(line, ""), before)  # ほかの行は変わらない
+
+    def test_dry_run_counts_ignored_role_as_terminal(self):
+        self.setup_panes()
+        (self.d / "config.json").write_text(json.dumps({"view": {"left": "lead", "guard": []}, "roster": {"ignore": ["scratch"]}}))
+        self.add_terminals(win(24, "scratch", [proc(4100024, "vim")]))
+        self.assertIn("閉じるターミナル（戻さない）: 1 つ（window 24（role scratch） vim）", self.reboot("--dry-run").stdout)
+
+    def test_reboot_shows_closing_terminals_and_plan_file_is_unchanged(self):
+        self.setup_panes()
+        self.add_terminals(win(24, None, [proc(4100024, "/usr/bin/sleep", "987654")]))
+        out = self.reboot().stdout
+        self.assertIn("閉じるターミナル（戻さない）: 1 つ（window 24 sleep）", out)
+        self.assertIn("予約した", out)
+        res = self.result()
+        self.assertEqual(sorted(res["ok"]), ["a", "b", "lead"], self.worker_log())
+        plan = next(f for f in self.d.glob("rt/claude-roster/reboot-*.json") if f.name.count(".") == 1)
+        js = json.loads(plan.read_text())
+        self.assertEqual(sorted(js), sorted(["version", "created", "socket", "kitty_pid", "kitty_start", "roster", "left", "caller",
+                                             "wait", "force", "allow_bg", "config_dirs", "notify", "state", "log"]))
+        self.assertEqual(sorted(js["roster"]["sessions"]), ["a", "b", "lead", "s"])
+
+    def test_terminal_opened_while_waiting_is_counted(self):
+        self.setup_panes(status_a="busy")
+        p = subprocess.Popen([sys.executable, str(ROOT / "bin/claude-roster"), "reboot", "--wait", "30"], text=True,
+                             env=dict(self.env, PYTHONUNBUFFERED="1"), stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        self.procs.append(p)
+        first = p.stdout.readline()
+        self.assertIn("最大 30 秒待つ", first)
+        self.add_terminals(win(24, None, [proc(4100024, "sleep", "987654")]))
+        # 足したあとの ls を読ませてから idle にする（先に idle になると、足す前の ls のまま進みうる）
+        calls = lambda: (self.d / "kitten.log").read_text().count('["ls"')  # noqa: E731
+        n = calls()
+        self.wait_until(lambda: calls() > n, what="待っている間の ls")
+        f = self.d / "sessions" / f"{self.fa}.json"
+        js = json.loads(f.read_text())
+        tmp = self.d / "a.json.tmp"
+        tmp.write_text(json.dumps(dict(js, status="idle")))
+        os.replace(tmp, f)
+        out = p.communicate(timeout=60)[0]
+        self.assertEqual(p.returncode, 0, out)
+        self.assertIn("閉じるターミナル（戻さない）: 1 つ（window 24 sleep）", out)
+        self.result()
 
     def test_dry_run_plan_cuts_rows_to_max_rows(self):
         # 統括のタブが 3 段（a / x / y）で、view.max_rows が 2: 計画の段組みは restore が開く 2 段で出す

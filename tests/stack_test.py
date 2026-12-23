@@ -386,6 +386,43 @@ class StackCli(unittest.TestCase):
         self.assertEqual(self.tab("main")["active"], 3)
         self.assertIn(6, self.tab("main")["windows"])
 
+    # --- 作業用のターミナル（role の無いペイン 8）: 最大化中は移さない・並べ替えない ---
+
+    def test_terminal_not_touched_while_maximized(self):
+        for args in (["equalize"], ["equalize", "--balance"], ["focus", "dev-b"], ["pair", "dev-a", "dev-b"],
+                     ["rows", "dev-a/dev-b"], ["add", "dev-e"], ["remove", "dev-b"], ["all"]):
+            with self.subTest(args=args):
+                self.set_state(main=(1, 2, 3, 4, 5, 8), active=2)
+                self.calls.unlink(missing_ok=True)
+                self.assert_note_only(self.run_view(*args))
+                self.assert_no_layout_ops()
+                self.assertNotIn("id:8", json.dumps(self.changes()))
+                self.assertIn(8, self.tab("main")["windows"])
+                self.assertEqual(self.tab("main")["active"], 2)
+
+    def test_maximized_terminal_stays_in_front(self):
+        # 最大化して見えているのがターミナル: 担当を足したあとも、ターミナルが前（nth_window だけを送る）
+        self.set_state(main=(1, 2, 3, 4, 5, 8), active=8)
+        self.assert_note_only(self.run_view("add", "dev-e"))
+        self.assertEqual(self.changes(), [
+            ["detach-window", "--match", "id:6", "--target-tab", "id:1", "--stay-in-tab"],
+            ["action", "--match", "id:8", "nth_window", "-1"]])
+        self.assertEqual(self.tab("main")["active"], 8)
+
+    def test_maximized_while_waiting_with_terminal(self):
+        # 段を読んだあと（ターミナルも段に入っている）、ロックを待つ間に最大化された
+        tree = {"bias": 0.33, "one": 1, "two": {"horizontal": False, "one": {"one": 2, "two": 3},
+                                                "two": {"one": 4, "two": {"one": 5, "two": 8}}}}
+        for args in (["add", "dev-e"], ["focus", "dev-e"], ["rows", "dev-e"]):
+            with self.subTest(args=args):
+                self.set_state(main=(1, 2, 3, 4, 5, 8), layout="splits", active=3, pairs=tree)
+                self.calls.unlink(missing_ok=True)
+                st = self.st(); st["maximize_after_ls"] = True; self.state.write_text(json.dumps(st))
+                self.assert_note_only(self.run_view(*args))
+                self.assert_no_layout_ops()
+                self.assertNotIn("id:8", json.dumps(self.changes()))
+                self.assertEqual(sorted(self.tab("main")["windows"]), [1, 2, 3, 4, 5, 6, 8])
+
     # --- 7: 解除したあとの equalize --balance ---
 
     def unmaximize_after_add(self, *roles):

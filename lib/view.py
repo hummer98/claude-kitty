@@ -4,12 +4,109 @@ kitty の splits レイアウトでは:
 - 別タブのペインを detach-window で持ってくると、いま前にあるペインを左右に割って入る。
 - `layout_action rotate` は前にあるペインを含む分割の向きを左右↔上下に変える。
 - `layout_action bias N` は前にあるペインが、そのすぐ外側の分割で N% を占めるようにする。
-差分だけ動かすと形が前の状態に左右されるので、毎回いったん左以外を standby タブへ下げてから組み直す。
+差分だけ動かすと形が前の状態に左右されるので、毎回いったん左以外を統括のタブの外へ出してから組み直す。
+出す先は、担当は standby タブ、作業用のターミナル（role の無いペイン）と view.leads のタブの全員は作業用のタブ（WORK_TAB）。
 """
 
-# 統括のいないタブを並べ直す間（claude-view equalize --window）だけペインを置くタブの題。claude-roster は
+from dataclasses import dataclass
+from typing import NamedTuple
+
+# 並べ直す間だけペインを置くタブの題。置くのは、統括のいないタブと view.leads のタブの全員（claude-view equalize
+# --window）と、統括のタブの作業用のターミナル（どの操作でも）。claude-roster は
 # このタブを名簿に書かず、そこにいる役を前の名簿の位置に置く（並べ直しの途中の形を保存しない）
 WORK_TAB = "claude-view-work"
+
+
+@dataclass(frozen=True)
+class Terminal:
+    """統括のタブにいる role の無いペイン（利用者が作業用に出したターミナル）の、段組みの中だけの名前。
+
+    役割と同じ段組み（plan など）で並べるために付ける。ペインの user var には書かない。文字列にしないのは、
+    本物の役割の名前と取り違えないため（引数に #24 と書いても、このペインの指定にはならない）。
+    """
+    wid: int
+
+    def __str__(self):
+        return f"#{self.wid}"
+
+
+def terminals(tab):
+    """タブの中の role の無いペイン（overlay は除く）の対応表 {window id: Terminal}。
+
+    中で claude が動いているかは見分けない（並べて残すだけなので、どちらでも扱いは同じ）。
+    """
+    skip = overlay_ids(tab)
+    return {w["id"]: Terminal(w["id"]) for w in tab.get("windows") or []
+            if w["id"] not in skip and not (w.get("user_vars") or {}).get("role")}
+
+
+def without_terminals(rows, keep=()):
+    """rows から、keep に無い Terminal を抜く（空いた段は捨てる。もともと空の段は validate が断るので残す）。"""
+    out = []
+    for row in rows:
+        left = [r for r in row if not isinstance(r, Terminal) or r in keep]
+        if left or not row:
+            out.append(left)
+    return out
+
+
+def fold_terminals(rows, max_rows=None):
+    """段の数が max_rows を超えている間、ターミナルだけの段を上の段の右端へ入れる（1 段目なら下の段の左端へ）。
+
+    ペインを上下に割って出したターミナルは、上端が段と段の間の高さに来て 1 つの段に読まれる。そのまま並べると、
+    1 枚だけの幅いっぱいの段が増えるため。担当のいる段はたたまない（段の形は利用者が決めたもの）。
+    """
+    rows = [list(r) for r in rows]
+    while max_rows is not None and len(rows) > max(max_rows, 1):
+        i = next((i for i, row in enumerate(rows) if row and all(isinstance(r, Terminal) for r in row)), None)
+        if i is None:
+            break
+        row = rows.pop(i)
+        if i:
+            rows[i - 1] += row
+        else:
+            rows[0] = row + rows[0]
+    return rows
+
+
+def keep_terminals(rows, now):
+    """now（操作の前の段組み）にいて rows に無いターミナルを、同じ番号の段（無ければ最後の段）の右端に足す。
+
+    focus・pair・rows など、名前を挙げた役だけを残す操作でも、作業用のターミナルは下げずに出しておくため
+    （利用者「作業ターミナルを出しておきたいニーズがあります」）。
+    """
+    rows = [list(r) for r in rows]
+    seen = {r for row in rows for r in row}
+    for i, row in enumerate(now):
+        for r in row:
+            if isinstance(r, Terminal) and r not in seen:
+                if not rows:
+                    rows.append([])
+                rows[min(i, len(rows) - 1)].append(r)
+    return rows
+
+
+class Arranged(NamedTuple):
+    """arrange の途中と終わりの段組み（途中のものは、指定の誤りの確認と知らせの文に使う）。"""
+    picked: list  # 操作のあと
+    kept: list    # ターミナルを足したあと
+    pinned: list  # pinned を先頭へ移したあと
+    rows: list    # 終わり
+
+
+def arrange(now, pick, pins=(), max_rows=None, balance=False, strays=()):
+    """いまの段組み now から、操作 pick（段組み → 段組み）のあとの段組みを決める。
+
+    strays は統括の列に入っていたペイン（read_rows）。順番に意味がある: ターミナルだけの段をたたむ → strays を段に戻す
+    （先に戻すと、人数の少ないターミナルだけの段に担当が入り、その段をたためなくなる）→ 操作 → 抜けたターミナルを足す
+    （たたんだあとの段の番号で）→ pinned を先頭へ → 段の人数をそろえる（先に切ると、足した分・移した分だけ偏りが残る）。
+    """
+    now = place_strays(fold_terminals(now, max_rows), strays, balance=balance)
+    picked = pick(now)
+    kept = keep_terminals(picked, now)
+    pinned = pin_rows(kept, pins)
+    return Arranged(picked, kept, pinned, balance_rows(pinned, max_rows) if balance else pinned)
+
 
 def left_percent(rows):
     """等分割: 統括の列も 1 列分に数える（ユーザーの指示「等分割に。以後何もいわないときは守って」）。"""
@@ -25,27 +122,30 @@ def current_rows(tab, left, fraction):
     return read_rows(tab, left, fraction)[0]
 
 
-def read_rows(tab, left, fraction, edge=None):
+def read_rows(tab, left, fraction, edge=None, names=None):
     """current_rows と同じ段組みと、統括の列に入っていて段に読めない role（読む順）の組を返す。
 
     edge は統括の列の右の境目の x（geometry.left_column_edge）。それより左にいるペインは段に入れない。
     最大化（stack）の間に足したペインは、splits に戻ると統括の列を割って入ることがあり、そのまま読むと
     1 段目の先頭に見えて、並べ直しで段の形が崩れるため。edge が None なら今までどおり全員を段に読む。
+    names（terminals の対応表）を渡すと、role の無いペインもその名前で読む。渡さなければ読まない（名簿は
+    ターミナルを書かないので渡さない）。
     """
     cells, strays = [], []
     for w in tab.get("windows", []):
-        role = (w.get("user_vars") or {}).get("role")
+        role = (w.get("user_vars") or {}).get("role") or (names or {}).get(w["id"])
         if not role or role == left:
             continue
         x, y, _, _ = fraction(tab, w["id"])
         (strays if edge is not None and x < edge - 1e-6 else cells).append((round(y, 2), x, role))
     rows, last_y = [], None
-    for y, x, role in sorted(cells):
+    order = lambda c: (c[0], c[1], str(c[2]))  # noqa: E731  Terminal は文字列と比べられない
+    for y, x, role in sorted(cells, key=order):
         if y != last_y:
             rows.append([])
             last_y = y
         rows[-1].append(role)
-    return rows, [role for _, _, role in sorted(strays)]
+    return rows, [role for _, _, role in sorted(strays, key=order)]
 
 
 def place_strays(rows, strays, balance=False):
@@ -317,11 +417,10 @@ def overlay_ids(tab):
     group の並びの順は当てにならない（kitty 0.51 で overlay が先頭に来る group を計測した）ので、
     window が 2 つ以上の group では role（user_vars の role）を持つ window を本体とし、残りを overlay とする。
     - role を持つものがちょうど 1 つ: それが本体。
-    - role を持つものが無い（role の無いペインに重ねたとき）・2 つ以上（どれが本体か決められない）:
-      従来どおり先頭を本体にする（今まで動いていた形を変えない）。
-      role の無い本体の上で overlay が先頭に来ると取り違えるが、困らない: 統括のタブの並べ替えと名簿は role の
-      無いペインを対象にしない。統括のいないタブの並べ直し（tab_rows）は role の無いペインも並べるが、取り違えても
-      同じ group の 1 つを 1 枚として数え、group ごと移し（Tab.detach_window）、位置も group の位置で読むので崩れない。
+    - role を持つものが無い（作業用のターミナルなど、role の無いペインに重ねたとき）: id のいちばん小さいものが本体
+      （重ねる方があとに作られ、kitty の window id は増えるだけなので）。統括のタブの並べ替えは role の無いペインも
+      window id で呼んで並べるので、並びの順で決めると overlay を本体と取り違える。
+    - 2 つ以上（どれが本体か決められない）: 従来どおり先頭を本体にする（今まで動いていた形を変えない）。
     """
     groups = ((tab.get("layout_state") or {}).get("all_windows") or {}).get("window_groups") or []
     has_role = set()
@@ -335,7 +434,7 @@ def overlay_ids(tab):
         if len(ids) < 2:
             continue
         roled = [i for i in ids if i in has_role]
-        main = roled[0] if len(roled) == 1 else ids[0]
+        main = roled[0] if len(roled) == 1 else ids[0] if roled else min(ids)
         out.update(i for i in ids if i != main)
     return out
 
