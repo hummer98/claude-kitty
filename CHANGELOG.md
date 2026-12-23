@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+## [0.9.26] - 2026-12-24
+
 ### 変更
 
 - `claude-view`: 統括のタブ（`view.left`・`view.leads` のどちらも）に `role` の無いペイン（作業用に出したターミナルなど）があっても、中止せずに並べ替えるようにした。作業用のターミナルを出しておくと、等分割も `focus`・`add` なども効かなかったため。
@@ -831,7 +833,8 @@
 - 設定ファイル `~/.config/claude-kitty/config.json`（`view.left`・`view.restore`・`view.guard`）。
 - テスト `python3 tests/run.py`（標準ライブラリだけ。kitty や Chrome は偽物）。
 
-[Unreleased]: https://github.com/hummer98/claude-kitty/compare/v0.9.25...HEAD
+[Unreleased]: https://github.com/hummer98/claude-kitty/compare/v0.9.26...HEAD
+[0.9.26]: https://github.com/hummer98/claude-kitty/compare/v0.9.25...v0.9.26
 [0.9.25]: https://github.com/hummer98/claude-kitty/compare/v0.9.24...v0.9.25
 [0.9.24]: https://github.com/hummer98/claude-kitty/compare/v0.9.23...v0.9.24
 [0.9.23]: https://github.com/hummer98/claude-kitty/compare/v0.9.22...v0.9.23
