@@ -12,7 +12,7 @@
 
 ### 修正
 
-- `claude-state`: Esc で止めたターンの「作業中」が、次に打つまで残っていたのを直した。止めたときは Stop の hook も `idle_prompt` の通知も来ないため、タブの色と一覧が誤り、手の空いた役割を `claude-roster` の `reboot` などが待ち続けていた。常駐の `claude-state watch` が Claude Code の `sessions/<pid>.json` の `status` を見て、止めてから 5〜7 秒ほどで外す（未読の色にはしない）。許可を断った・質問を閉じたあとに残る「待受中」も同じ条件で外すが、こちらは実物ではまだ測っていない。判断待ちの決め直し待ちも、そこで外れて色が戻る。`claude-state watch --once` は、印の残っている記録を出すだけで外さない（[README](README.md#claude-state状態の色)）。
+- `claude-state`: Esc で止めたターンの「作業中」が、次に打つまで残っていたのを直した。止めたときは Stop の hook も `idle_prompt` の通知も来ないため、タブの色と一覧が誤り、手の空いた役割を `claude-roster` の `reboot` などが待ち続けていた。常駐の `claude-state watch` が Claude Code の `sessions/<pid>.json` の `status` を見て、止めてから 5〜7 秒ほどで外す（未読の色にはしない）。許可の確認を Esc で断った・質問の画面を Esc で閉じたあとに残る「待受中」も、同じ条件で外す（どれも Claude Code 2.1.357 の実物で、合図が来ず印が残ることを確認した。許可の確認で「No」を選んだときは測っていない）。背景のコマンドが残っていても外れる。判断待ちの決め直し待ちも、そこで外れて色が戻る。`claude-state watch --once` は、印の残っている記録を出すだけで外さない（[README](README.md#claude-state状態の色)）。
 
 ### 上げるときに手で行うこと
 

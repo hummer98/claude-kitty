@@ -128,13 +128,29 @@ class Clears(Base):
         self.assertIn(["@", "--to", self.sock, "set-colors", "--match", "id:4", "background=#000000"], calls)
 
     def test_denied_permission_and_dismissed_question(self):
-        for ev, p in (("PermissionRequest", PERM), ("PreToolUse", {"tool_name": "AskUserQuestion", "tool_use_id": "q"})):
-            with self.subTest(ev):
+        """画面が出ている間（waiting）は残し、Esc のあと（idle。背景のコマンドがあれば shell）は外す。"""
+        ask = {"tool_name": "AskUserQuestion", "tool_use_id": "q"}
+        for ev, p, st in [(e, p, s) for e, p in (("PermissionRequest", PERM), ("PreToolUse", ask))
+                          for s in ("idle", "shell")]:
+            with self.subTest(ev, status=st):
                 r = self.record(("UserPromptSubmit", {"prompt": "x"}, T0), (ev, p, T0 + 1))
                 self.assertEqual(r["state"], "waiting")
-                self.session(at=T0 + 5)
+                self.session("waiting", at=T0 + 1)
+                self.assertStays()
+                self.session(st, at=T0 + 5)
                 self.watch(LATE)
                 self.assertEqual((self.rec()["state"], self.rec()["waits"]), ("idle", {}))
+
+    def test_esc_with_a_background_command(self):
+        """背景のコマンドがあると、動作中は busy、Esc のあとは idle でなく shell になる。"""
+        self.record()
+        self.session("busy", at=T0)
+        self.assertStays()
+        self.session("shell", at=T0 + 1)
+        self.watch(T0 + 5.9)
+        self.assertEqual(self.rec()["state"], "working")
+        self.watch(T0 + 6.1)
+        self.assertEqual((self.rec()["state"], self.rec()["main"]), ("idle", False))
 
     def test_manual_wait_of_this_turn_and_pending_stay_waiting(self):
         self.record(("UserPromptSubmit", {"prompt": "x"}, T0), ("manual-waiting", {}, T0 + 1))
@@ -200,9 +216,9 @@ class Clears(Base):
 class Keeps(Base):
     """受入条件 2: 動いている・分からないときは何もしない。"""
 
-    def test_status_other_than_idle(self):
+    def test_status_other_than_stopped(self):
         self.record()
-        for st in ("busy", "shell", "waiting", "", None, 1):
+        for st in ("busy", "waiting", "", None, 1):
             with self.subTest(st):
                 self.session(st)
                 self.assertStays()
@@ -420,6 +436,20 @@ class Cli(Base):
             with mock.patch.object(self.cs, "apply_interrupted", later):
                 self.watch(LATE, LATE + 1, LATE + 2)
             self.assertEqual((self.d / "errors.log").read_text().count("a-judge: RuntimeError: other"), 1)
+
+    def test_the_same_failure_after_a_success_is_logged_again(self):
+        """続くあいだは 1 回だけでも、いったん直ってからの同じ失敗は、新しい失敗として書く。"""
+        self.record()
+        self.session("busy")
+        judge, rounds = I.candidate, iter((True, True, False, True, True))
+
+        def flaky(*a):
+            if next(rounds):
+                raise RuntimeError("boom")
+            return judge(*a)
+        with mock.patch.object(I, "candidate", flaky):
+            self.watch(*(LATE + i for i in range(5)))
+        self.assertEqual((self.d / "errors.log").read_text().count("RuntimeError: boom"), 2)
 
 
 @unittest.skipUnless(proc.is_linux(), "別のプロセスの環境と起動時刻を本物で読む（Linux）")

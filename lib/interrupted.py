@@ -1,8 +1,9 @@
 """止めたターン（Esc・許可を断った）を見つける。claude-state watch が、残った「作業中」「待受中」の印を外すのに使う。
 
-Esc で止めると Stop の hook が来ず、入力欄のまま 60 秒の idle_prompt の通知も来ない（Claude Code 2.1.355 で確認）ので、
+Esc で止めると Stop の hook が来ず、入力欄のまま 60 秒の idle_prompt の通知も来ない（Claude Code 2.1.357 で確認）ので、
 hook だけでは、次に打つまで印が残る。Claude Code が書く <設定の置き場>/sessions/<pid>.json の status は、止めると
-1 秒ほどで idle になるので、記録では本体が動いているのに status が idle のまま続いていれば、止めたとみなす。
+1 秒ほどで idle（背景のコマンドが残っていれば shell）になるので、記録では本体が動いているのに status がそのまま
+続いていれば、止めたとみなす。
 
 ここは読むだけ。記録を書くのは bin/claude-state の apply_interrupted（idle_prompt の通知と同じ処理を通す）。
 分からないとき（読めない・ID や pid が合わない・status が知らない値）は、必ず「止めていない」に倒す: 印が残っても
@@ -13,9 +14,10 @@ import json
 import proc
 from parked import claude_sessions_dir
 
-# 本体が止まっているとみなす status。shell（背景のコマンドだけが残っている）は、本体の動作中には出ないと確かめるまで入れない
-STOPPED_STATUS = ("idle",)
-# status が idle になってから・記録が最後に変わってから・文が送られてから、どれもこれだけ経つのを待つ（秒）。
+# 本体が止まっているとみなす status。shell は、背景のコマンドだけが残っているとき（2.1.357 の実物では、背景のコマンドが
+# あっても、本体の動作中と compact の間は busy、許可・質問の画面の間は waiting で、止めたあとに shell になった）
+STOPPED_STATUS = ("idle", "shell")
+# status がそうなってから・記録が最後に変わってから・文が送られてから、どれもこれだけ経つのを待つ（秒）。
 # 終わりがけの Stop の hook や、送った直後でまだ status が busy になっていないターンと競り合わないため
 SETTLE = 5.0
 
