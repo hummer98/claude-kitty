@@ -309,6 +309,16 @@ class Pure(unittest.TestCase):
         self.assertEqual(self.closing([win(5, None, [proc(1, "make"), proc(2, "sh")])])[2],
                          ["閉じるターミナル（戻さない）: 1 つ（window 5 make・sh）"])
 
+    def test_closing_terminals_drops_unprintable(self):
+        # 名前はプロセスが書き換えられる: 端末を操作する文字や、print で落ちるサロゲート文字を出さない
+        for argv0, line in (("/x/\x1b[31mvim\x07", "window 5 [31mvim"), ("/x/v\udce3im", "window 5 vim"),
+                            ("\x1b-bash", "window 5 bash"), ("\x1b\udce3", "window 5")):
+            got = self.closing([win(5, None, [proc(1, argv0)])])[2]
+            self.assertEqual(got, [f"閉じるターミナル（戻さない）: 1 つ（{line}）"], ascii(argv0))
+            got[0].encode("utf-8")
+        # 落とした結果が同じ名前なら 1 つにまとめる
+        self.assertEqual(self.closing([win(5, None, [proc(1, "vim"), proc(2, "vim\x07")])])[1], [(5, None, ["vim"])])
+
     def test_closing_terminals_what_counts(self):
         ws = [win(1, "a", [proc(1, "bash")]),                                             # 名簿に載っている（claude の終わった担当）
               win(2, None, [proc(2, "claude", "--resume", SID_C)]),                       # 名簿に載らない claude の行に出る

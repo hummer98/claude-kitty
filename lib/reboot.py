@@ -163,7 +163,9 @@ def program_names(win):
     cmdline を 1 つの長い文字列に書き換えるプロセスがあるので、先頭の要素も空白で切ってからファイル名を取る。"""
     names = []
     for p in win.get("foreground_processes") or []:
-        name = re.split(r"\s", (p.get("cmdline") or [""])[0] or "", maxsplit=1)[0].rsplit("/", 1)[-1].lstrip("-")
+        name = re.split(r"\s", (p.get("cmdline") or [""])[0] or "", maxsplit=1)[0].rsplit("/", 1)[-1]
+        # 名前はプロセスが書き換えられる。端末を操作する文字（ESC など）と、print で落ちるサロゲート文字を出さない
+        name = "".join(c for c in name if c.isprintable()).lstrip("-")
         if name and name not in names:
             names.append(name)
     return names
