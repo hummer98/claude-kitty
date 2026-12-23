@@ -79,7 +79,8 @@ def resolve_place_opts(given, state, move=False):
       over を引き継ぐのは、決まった area が pane のときだけ。others は「自分のいない側の半分」、right は
       「左の列を除いた右側」で決まり、over は関係ないので、前回の over の先（見えないタブに移ったかもしれない）を探しに
       行かないよう None にする。引き継いだ先が見つからないときに自分のペインに戻すのは prepare。
-    - focus: 一回ごとの指定（保護する窓が前面のときの none が以後ずっと残らないように）。
+    - focus: 一回ごとの指定（保護する窓が前面のときの none が以後ずっと残らないように）。未指定なら、self は none
+      （自分だけの確認で、使っている窓から入力先を取らないように）、show は kitty。
     - area: 明示が最優先。move で mode も area も省いたときは前回の area（同じものを置き直すだけ）。
       --over を明示したときは pane（その先に重ねる指定なので）。
       それ以外（open、または mode を指定した move）は mode の既定（self → pane、show → others）。
@@ -106,7 +107,8 @@ def resolve_place_opts(given, state, move=False):
         ratio = state["ratio"]
     if ratio is None:
         ratio = RATIO_FOR_AREA.get(area, DEFAULT_RATIO)
-    return {"mode": mode, "ratio": ratio, "over": over, "focus": given.get("focus") or "kitty", "area": area}
+    return {"mode": mode, "ratio": ratio, "over": over, "area": area,
+            "focus": given.get("focus") or ("none" if mode == "self" else "kitty")}
 
 
 def parse_journal(text, token):

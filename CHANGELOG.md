@@ -6,6 +6,15 @@
 
 ## [Unreleased]
 
+### 変更
+
+- `claude-browser`: 自分だけで確認するとき（`--mode self`、既定）は、Chrome も kitty も前に出さず、入力先も変えないようにした。別のアプリを使っている最中に、Chrome が最前面に出て、入力先も kitty に移っていたため（[README の claude-browser](README.md#claude-browser)）。
+  - Chrome は kitty のすぐ上に置く。ほかの窓を使っていれば kitty と一緒に後ろに隠れたままで、`shot` は隠れていても撮れる。前の show で付いた「常に最前面」も外れる。
+  - 新しく起動した Chrome の窓が入力先を取った分は、窓が出たその場で、直前まで使っていた窓に戻す。
+  - `--focus` の既定は、self では `none` になった（show は `kitty` のまま）。明示すれば今までどおり効く。`--no-above` は self では付けても同じ。
+  - kitty をクリックすると Chrome は kitty の後ろに隠れる。もう一度見るには `open` か `move` を呼ぶ。
+  - `--mode show`・`claude-show`・`login wait` が頼むときは今までどおり最前面。`login wait` のあと self に戻すときは、最前面を付け直さない。macOS の動きは変わらない。
+
 ## [0.9.26] - 2026-12-24
 
 ### 変更

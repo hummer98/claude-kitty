@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""kitty のペインに Chrome を「常に最前面」で重ねる。ペインの役割・席ごとに独立した Chrome を持つ。
+"""kitty のペインに Chrome を重ねる。ペインの役割・席ごとに独立した Chrome を持つ。
 
   claude-browser open URL [--mode self|show] [--ratio R] [--area pane|others|right] [--over SLOT|ROLE|ID] [--focus kitty|browser|none] [--no-above]
   claude-browser move [--mode ...] [--ratio ...] [--area ...] [--over ...] [--focus ...] [--no-above]
@@ -13,8 +13,9 @@
   claude-browser login wait [--timeout 分]   ログイン画面なら人の前に出して頼み、抜けるまで待つ（docs/browser-login.md）
   共通: --key NAME でプロファイル名を明示する
 
-mode self（既定）: 自分だけで確認する。自分のペイン全体（他のペインの邪魔をしない）。
-mode show: ユーザーに見せる。kitty のタブを左右に 2 等分し、自分のペインがいない側の半分に縦 100%（左の列も覆う。
+mode self（既定）: 自分だけで確認する。自分のペイン全体（他のペインの邪魔をしない）。Chrome は kitty のすぐ上に置くだけで、
+  Chrome も kitty も前に出さず、入力先も変えない（ユーザーが別の窓を使っていれば、その後ろに隠れたまま。shot は撮れる）。
+mode show: ユーザーに見せる。「常に最前面」で重ねる。kitty のタブを左右に 2 等分し、自分のペインがいない側の半分に縦 100%（左の列も覆う。
   自分が中央をまたぎ幅が半分未満なら、自分に重ならないよう縮める。半分以上なら重なってよい）。
 
 kitty は縮めない（縮めると全ペインの claude-code が再描画で崩れることがある）。
@@ -27,6 +28,7 @@ Chrome の窓を CDP の Browser.setWindowBounds で置く（「常に最前面�
 設定の browser.enabled が false なら、close のほかは何もしないで stderr に 1 行出し、終了コード 3 で終わる。
 """
 import argparse
+import contextlib
 import json
 import os
 import signal
@@ -240,7 +242,7 @@ def own_vars(osw_list, own_id):
 
 
 # ---------- KWin ----------
-from kwin import kwin  # noqa: E402
+from kwin import kwin, kwin_watch  # noqa: E402
 
 
 def find_kitty(kitty_pid, title):
@@ -302,6 +304,119 @@ if (b) {{
     return tuple(json.loads(out[0])) if out else None
 
 
+# 静かな置き方（mode self）の、並べ直しの共通部。Chrome（b）を kitty（k）のすぐ上に置き、ほかの窓どうしの並びは変えない。
+# KWin に「この窓のすぐ上」の口は無いので、Chrome を一番上に上げてから、上にあった窓を下から順に上げ直す
+# （workspace.constrain は、置いたあともずっと続く結び付きになるので使わない）。
+QUIET_JS = """
+// kitty と同じ層の窓だけを並べ直す（パネル・通知・最前面の窓には触らない）。使っている全画面の窓は上の層にいるが、入力先を
+// 離れるとふつうの層に戻り、そのとき Chrome が上に来てしまうので、ふつうの層（2）の窓として並べ直す
+const layerOf = w => w.fullScreen && !w.keepAbove && !w.keepBelow ? 2 : w.layer;
+const mates = (b, k) => workspace.stackingOrder.filter(w => w !== b && layerOf(w) === layerOf(k));
+// order: 並べ直す前の並び（mates の値）。moved: その並びを読んだあとに入力先を戻した窓（戻すと前に上がるので、元の位置へ直す）。
+// 指定どおりに並んだら true（親のあるダイアログを上げると親ごと上がるので、直せないことがある）
+function tuck(b, k, order, moved) {
+    // kitty が最小化中なら、使っている窓の上に出ないよう一番下にする
+    const at = k.minimized ? 0 : order.indexOf(k) + 1;
+    const want = order.slice(0, at).concat([b], order.slice(at));
+    const from = moved && order.includes(moved) ? Math.min(at, want.indexOf(moved)) : at;
+    for (const w of want.slice(from)) workspace.raiseWindow(w);
+    const plain = w => layerOf(w) === w.layer;  // 使っている全画面の窓はいま上の層にいるので、比べない
+    const goal = want.filter(plain);
+    const got = workspace.stackingOrder.filter(w => goal.includes(w));
+    return got.every((w, i) => w === goal[i]);
+}
+"""
+WATCH_MAX = 180  # 監視のスクリプトが自分で外れるまでの秒数（このプロセスが SIGKILL などで外せなかったとき。起動を待つ上限より長く）
+
+
+def place_quiet(cls, browser_id, kitty_id, rect, focus):
+    """静かな置き方（mode self）: 最前面にせず（前に付いていれば外す）、入力先も変えずに、kitty のすぐ上に置く。
+
+    ユーザーが別の窓を使っていれば、Chrome は kitty と一緒にその後ろに隠れたまま。置く時点でこの Chrome が入力先なら
+    （人が触っている）、隠さないよう、最前面を外すだけで並びもデスクトップも変えない。focus は --focus の明示のときだけ
+    none 以外になる（kitty を前に出しても、並べ直しはそのあとなので Chrome は見える）。kitty の窓が無ければ並びに触らない。
+
+    実際の矩形 (x, y, w, h) を返す（窓が無ければ None）。"""
+    x, y, w, h = rect
+    out = kwin(f"""{QUIET_JS}
+const all = workspace.windowList();
+const k = all.find(w => String(w.internalId) === {json.dumps(kitty_id)});
+const b = all.find(w => String(w.internalId) === {json.dumps(browser_id)} && w.resourceClass === {json.dumps(cls)});
+if (b) {{
+    if ({json.dumps(focus)} === "kitty" && k) workspace.activeWindow = k;
+    else if ({json.dumps(focus)} === "browser") workspace.activeWindow = b;
+    const a = workspace.activeWindow;
+    const touched = !!a && a.resourceClass === {json.dumps(cls)};
+    if (k && !touched) b.desktops = k.desktops;
+    b.minimized = false;
+    if (b.maximizeMode !== 0) b.setMaximize(false, false);
+    b.keepAbove = false;
+    b.frameGeometry = {{x: {x}, y: {y}, width: {w}, height: {h}}};
+    const ok = !k || touched || tuck(b, k, mates(b, k), null);
+    const g = b.frameGeometry;
+    @@OUT@@JSON.stringify({{rect: [g.x, g.y, g.width, g.height], ok: ok}}));
+}}
+@@OUT@@"END");""")
+    if not out:
+        return None
+    got = json.loads(out[0])
+    if not got["ok"]:
+        warn("窓の並びを元どおりにできなかった（親のあるダイアログなどが、親と一緒に前に出たことがある）")
+    return tuple(got["rect"])
+
+
+def set_browser_rect(browser_id, rect):
+    """矩形だけを直す（静かな置き方の置き直し。並び・入力先・デスクトップには触らない）。"""
+    x, y, w, h = rect
+    out = kwin(f"""
+const b = workspace.windowList().find(w => String(w.internalId) === {json.dumps(browser_id)});
+if (b) {{
+    b.frameGeometry = {{x: {x}, y: {y}, width: {w}, height: {h}}};
+    const g = b.frameGeometry;
+    @@OUT@@JSON.stringify([g.x, g.y, g.width, g.height]));
+}}
+@@OUT@@"END");""")
+    return tuple(json.loads(out[0])) if out else None
+
+
+def keep_focus(cls, kitty_win, opts):
+    """静かな置き方で、Chrome の新しい窓が出る間の監視（with で使う）。KWin は新しい窓を必ず入力先にして前に出すので、
+    窓が出たその場で、入力先を直前まで使っていた窓に戻し、Chrome を kitty のすぐ上に下げる。
+
+    戻す先は、起動の時点の窓ではなく、窓が出る直前に入力先だった窓（起動を待つ間に人が移った先から引き戻さない）。
+    その窓が無くなった・最小化された・別の仮想デスクトップにあるときは戻さない（戻すと、窓が開いたりデスクトップが
+    切り替わったりするため）。show と macOS では何もしない。"""
+    if opts["mode"] != "self" or is_mac():
+        return contextlib.nullcontext()
+    return kwin_watch(f"""{QUIET_JS}
+const CLS = {json.dumps(cls)};
+const byId = id => workspace.windowList().find(w => String(w.internalId) === id);
+let last = null;  // 窓そのものでなく id で覚える（閉じた窓を触らないため）
+const note = w => {{ if (w && w.resourceClass !== CLS) last = String(w.internalId); }};
+note(workspace.activeWindow);
+workspace.windowActivated.connect(note);
+workspace.windowAdded.connect(b => {{
+    if (b.resourceClass !== CLS || !b.normalWindow) return;
+    const k = byId({json.dumps(kitty_win[0])});
+    const order = k ? mates(b, k) : [];  // 入力先を戻すとその窓が前に上がるので、先に読む
+    const p = last && byId(last);
+    let moved = null;
+    if (workspace.activeWindow === b && p && !p.minimized
+            && (!p.desktops.length || p.desktops.includes(workspace.currentDesktop))) {{
+        workspace.activeWindow = p;
+        moved = p;
+    }}
+    if (!k || workspace.activeWindow === b) return;
+    b.desktops = k.desktops;
+    tuck(b, k, order, moved);
+}});
+const timer = new QTimer();
+timer.singleShot = true;
+timer.timeout.connect(() => callDBus("org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting", "unloadScript", @@TOKEN@@));
+timer.start({WATCH_MAX * 1000});
+""")
+
+
 def browser_rect(browser_id):
     out = kwin(f"""
 const b = workspace.windowList().find(w => String(w.internalId) === {json.dumps(browser_id)});
@@ -347,7 +462,7 @@ def mac_placement(st, opts, kitty_win, tab, pane):
     """macOS: CDP の Browser.setWindowBounds で Chrome の窓を置く。失敗しても止めない（普通の窓のまま）。
 
     「常に最前面」は無い。Chrome を前に出す（Page.bringToFront。入力先も Chrome に移る）のは --focus browser の
-    ときと、login wait が頼むとき（ここではなく bring_to_front が出す）だけ。既定の kitty と none は入力先を動かさない（打っている途中の文字が Chrome に入らないように）ので、
+    ときと、login wait が頼むとき（ここではなく bring_to_front が出す）だけ。kitty と none（既定はこのどちらか）は入力先を動かさない（打っている途中の文字が Chrome に入らないように）ので、
     Chrome が kitty の後ろに隠れることがある。"""
     st.update(kwin_id=None, mode=opts["mode"], ratio=float(opts["ratio"]),
               over=opts["over"], focus=opts["focus"], area=opts["area"])
@@ -460,7 +575,19 @@ def placement(st, opts, kitty_win, tab, pane, settle=SETTLE):
     rect = target_rect(client, frac, opts["mode"], float(opts["ratio"]))
     bid = main_browser_window(st)
     above = opts.get("above", True)
-    got = place_browser(st["class"], bid, kitty_id, rect, opts["focus"], above) if bid else None
+    quiet = opts["mode"] == "self"  # 静かな置き方にするかは mode だけで決める（area・--over・--no-above によらない）
+
+    def again(r):
+        if quiet:
+            return set_browser_rect(bid, r)
+        return place_browser(st["class"], bid, kitty_id, r, "none", above)
+
+    if not bid:
+        got = None
+    elif quiet:
+        got = place_quiet(st["class"], bid, kitty_id, rect, opts["focus"])
+    else:
+        got = place_browser(st["class"], bid, kitty_id, rect, opts["focus"], above)
     if got is None:
         die("ブラウザのウィンドウが見つからない")
     # 指定と実際がずれたら、落ち着いてから直す。1 度目は同じ矩形を置き直す（最大化の解除などで Chrome が後から
@@ -474,12 +601,12 @@ def placement(st, opts, kitty_win, tab, pane, settle=SETTLE):
         if fix is None:
             break  # 大きなずれ: 打ち消すと極端に小さくなりうるので、指定のままにして知らせる
         before = got
-        got = place_browser(st["class"], bid, kitty_id, fix, "none", above) or got
+        got = again(fix) or got
         if attempt == 1:
             time.sleep(settle)
             got = browser_rect(bid) or got
             if _off(rect, got) > _off(rect, before):  # 打ち消して悪くなったら、指定の矩形に戻す
-                got = place_browser(st["class"], bid, kitty_id, rect, "none", above) or got
+                got = again(rect) or got
     st.update(kwin_id=bid, mode=opts["mode"], ratio=float(opts["ratio"]),
               over=opts["over"], focus=opts["focus"], area=opts["area"])
     if _off(rect, got) > 8:
@@ -518,6 +645,15 @@ def wait_ready(port, cls, seconds):
     return False
 
 
+def has_page(port):
+    """Chrome にタブがあるか（無ければ goto が新しい窓を作る）。読めなければ、あるとみなさない（監視を張る側に倒す）。"""
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/list", timeout=5) as r:
+            return any(t.get("type") == "page" for t in json.load(r))
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
 def launch_argv(command, profile, port, cls, url):
     """Chrome の起動の引数。--class は X11 では WM_CLASS、Wayland では app_id になり、KWin はそれで窓を探す
     （ネイティブでも Flatpak でも同じ Chrome の引数なので、どちらでも効く）。"""
@@ -550,25 +686,28 @@ def cmd_open(args, key):
             die(f"このプロファイルの Chrome (pid {pids[0]}) が応答しない。claude-browser close で止める")
         st.update(port=port, **{"class": cls, "profile": str(profile)})
         save_state(key, st)
-        node(port, "goto", url)  # タブが無ければ cdp.mjs が作る
-        if not wait_window(cls, 10, port):
-            die("Chrome の窓が出てこない")
+        # タブが無ければ cdp.mjs が作り、新しい窓が出る
+        with contextlib.nullcontext() if is_mac() or has_page(port) else keep_focus(cls, prep[1], prep[0]):
+            node(port, "goto", url)
+            if not wait_window(cls, 10, port):
+                die("Chrome の窓が出てこない")
     else:
         if not CHROME:
             die(NO_BROWSER)
         port = free_port()
         profile.mkdir(parents=True, exist_ok=True)
         STATE_DIR.mkdir(parents=True, exist_ok=True)
-        with open(STATE_DIR / f"{key}.log", "wb") as log:  # 毎回作り直す（溜め込まない）
-            try:
-                subprocess.Popen(launch_argv(CHROME, profile, port, cls, url),
-                                 stdout=log, stderr=log, stdin=subprocess.DEVNULL, start_new_session=True)
-            except OSError as e:
-                die(f"Chrome を起動できない（{' '.join(CHROME)}: {e}）。設定の browser.command を確認する")
-        st.update(port=port, **{"class": cls, "profile": str(profile)})
-        save_state(key, st)  # 配置に失敗しても後で close / 再 open できるよう、起動直後に残す
-        if not wait_ready(port, cls, 20):
-            die(f"Chrome が起動しない（ログ: {STATE_DIR / (key + '.log')}）")
+        with keep_focus(cls, prep[1], prep[0]):
+            with open(STATE_DIR / f"{key}.log", "wb") as log:  # 毎回作り直す（溜め込まない）
+                try:
+                    subprocess.Popen(launch_argv(CHROME, profile, port, cls, url),
+                                     stdout=log, stderr=log, stdin=subprocess.DEVNULL, start_new_session=True)
+                except OSError as e:
+                    die(f"Chrome を起動できない（{' '.join(CHROME)}: {e}）。設定の browser.command を確認する")
+            st.update(port=port, **{"class": cls, "profile": str(profile)})
+            save_state(key, st)  # 配置に失敗しても後で close / 再 open できるよう、起動直後に残す
+            if not wait_ready(port, cls, 20):
+                die(f"Chrome が起動しない（ログ: {STATE_DIR / (key + '.log')}）")
     rect = placement(st, *prep)
     save_state(key, st)
     out = {"key": key, "port": port, "cdp": f"http://127.0.0.1:{port}",
@@ -810,8 +949,8 @@ def fresh_state(key, st):
 def restore_place(key, st, prev, placed, coop):
     """頼む前の置き方（prev）に戻す（ログインのあと、ほかのペインの上に Chrome を残さないため）。戻さないとき:
     置いていない（placed が None）・前に置いたことが無い（prev の mode が無い）・待っている間に置き方が変えられた
-    （state が placed と違う）・柵で出せない（テストプレイ中・保護する窓）。常に最前面の扱いは頼んだときのまま
-    （共同作業なら付けない）。入力先は動かさない（macOS で前に出した Chrome から kitty へも戻さない。人がログインの
+    （state が placed と違う）・柵で出せない（テストプレイ中・保護する窓）。前が self なら静かな置き方に戻す（最前面を外す。
+    人がまだ Chrome を触っていれば隠さない）。前が show なら、常に最前面の扱いは頼んだときのまま（共同作業なら付けない）。入力先は動かさない（macOS で前に出した Chrome から kitty へも戻さない。人がログインの
     続きを見ている途中かもしれないため）。"""
     if placed is None or not prev.get("mode") or own_window_id() is None:
         return
@@ -1018,7 +1157,8 @@ def main(argv=None):
 
     def place_opts(p):
         p.add_argument("--mode", choices=["self", "show"],
-                       help="self: 自分だけで確認する（既定、自分のペイン）。show: ユーザーに見せる（既定で自分のペインがいない側の画面半分に縦 100%%）")
+                       help="self: 自分だけで確認する（既定、自分のペイン。kitty のすぐ上に置き、前に出さず、入力先も変えない）。"
+                            "show: ユーザーに見せる（常に最前面。既定で自分のペインがいない側の画面半分に縦 100%%）")
         p.add_argument("--ratio", type=float,
                        help="show のとき範囲の上から何割をブラウザにするか（0.1〜1.0。既定 others は 1.0、pane / right は 0.65）")
         p.add_argument("--over", help="重ねるペイン（slot 名・role 名・kitty の window id、self で自分）。既定は前回の値（area が pane のときだけ）か自分のペイン")
@@ -1028,9 +1168,9 @@ def main(argv=None):
                             "重ならないよう縮める）、"
                             "right: 左の列を除いた kitty の右側全体")
         p.add_argument("--focus", choices=["kitty", "browser", "none"],
-                       help="配置後の入力先。none は何も変えない（全画面のアプリを使っている最中など）")
+                       help="配置後の入力先。none は何も変えない。既定は self なら none、show なら kitty")
         p.add_argument("--no-above", action="store_true",
-                       help="常に最前面（keepAbove）にしない（前に付いていれば外す）。ユーザーが別のアプリ（ゲームなど）を"
+                       help="show で、常に最前面（keepAbove）にしない（前に付いていれば外す。self は元から最前面にしない）。ユーザーが別のアプリ（ゲームなど）を"
                             "操作している最中に見せるとき。macOS は元から最前面にしない")
 
     p = sub.add_parser("open"); p.add_argument("url"); place_opts(p)

@@ -173,7 +173,7 @@ map ctrl+shift+m launch --type=background claude-view hot @active-kitty-window-i
 
 ## claude-browser
 
-ペインごとに独立した Chrome（専用プロファイル・専用 CDP ポート）を kitty のペインに「常に最前面」で重ねる。kitty は縮めない（縮めると全ペインの claude-code が再描画で崩れることがある）。
+ペインごとに独立した Chrome（専用プロファイル・専用 CDP ポート）を kitty のペインに重ねる。人に見せるとき（`--mode show`・`claude-show`）だけ「常に最前面」にし、自分だけで確認するとき（`--mode self`、既定）は前に出さない。kitty は縮めない（縮めると全ペインの claude-code が再描画で崩れることがある）。
 
 - プロファイル名は起動し直しても変わらないもの: `--key` > ペインの user var `role` > `slot` > セッション ID。ログインが次回も残る。
 - 起動する Chrome は設定の `browser.command`、無ければ自動で探す: プロファイルの置き場が既にあるもの > ネイティブの Chrome（`google-chrome-stable`・`google-chrome`）> Flatpak の Chrome（`com.google.Chrome`）> ネイティブの Chromium（`chromium`・`chromium-browser`）> Flatpak の Chromium。どれを使うかは `status` と `claude-kitty doctor` に出る（[docs/config.md](docs/config.md#browserclaude-browserclaude-show-重ねる-chrome)）。
@@ -181,20 +181,25 @@ map ctrl+shift+m launch --type=background claude-view hot @active-kitty-window-i
 - 既存の Chrome はプロセスの引数（`--user-data-dir` と `--remote-debugging-port`）から見つけるので、state が消えても引き継ぎ・close できる。
 - `open URL [--mode self|show] [--ratio R] [--area pane|others|right] [--over SLOT|ID] [--focus kitty|browser|none] [--no-above]`
   - self（既定）: 自分だけで確認するとき。自分のペイン全体を覆う（他のペインの邪魔をしない）。既定の area は `pane`
-  - show: ユーザーに見せるとき。既定の area は `others` で、kitty のタブの左右の半分のうち、自分のペインがいない側に縦 100% で開く（自分の会話は見せたまま）
+    - Chrome は kitty のすぐ上に置くだけで、Chrome も kitty も前に出さず、入力先も変えない。ほかの窓を使っていれば、その窓は前のままで、Chrome は kitty と一緒に後ろに隠れている（隠れていても `shot` は撮れる）。kitty が前にあれば、ペインの上に見える。この動きは `--area`・`--over`・`--no-above` によらない
+    - 弱点: kitty をクリックすると、Chrome は kitty の後ろに隠れる。もう一度見るには `open` か `move` を呼ぶ（人に見せるなら `--mode show`）
+    - 新しく起動した Chrome の窓は KWin が入力先にして前に出すので、出たその場で、直前まで使っていた窓に入力先と並びを戻す。その窓が閉じた・最小化された・別の仮想デスクトップにあるときは戻さない。起動の途中で `claude-browser` を止めると（SIGTERM など）、あとから出る窓は前に出る
+    - 置くときに Chrome が入力先なら（人が触っている）、隠さないよう並びを変えない。kitty が最小化中なら、Chrome はほかの窓の下に置く
+    - 複数の Chrome を `--over` で同じペインに重ねると、先に置いた方が上に残る（あとの方は kitty のすぐ上に入る）
+  - show: ユーザーに見せるとき。「常に最前面」で重ねる。既定の area は `others` で、kitty のタブの左右の半分のうち、自分のペインがいない側に縦 100% で開く（自分の会話は見せたまま）
   - `--area others`（show の既定）: kitty のタブを左右に 2 等分し、自分のペインがいない側の半分を全高で使う（左の列も覆う。左の列から呼んでも、ほかのペインと同じ決め方）。自分が中央をまたぎ、幅が半分未満なら、自分に重ならないよう、自分の中心の反対側を自分の端まで縮めて使う（最小でおよそ 1/4。中心がちょうど中央なら右側）。自分の幅が半分以上（全画面を含む）なら重なってよく、中心の反対側の半分（ちょうど中央なら右半分）。自分のペインが分からない（kitty の外・`--over` で別のタブ）なら右半分。避けるのは常に呼び出した自分のペインで、`--over` の先ではない
   - `--area pane`: そのペイン（`--over` の先、既定は自分）。show と組み合わせると、前からのペインの上 ratio だけ覆う動き
   - `--area right`: 左の列を除いた kitty の右側全体
   - `--ratio`: show のとき、範囲の上から何割を覆うか（0.1〜1.0）。省いたときは others なら 1.0（全高）、pane・right なら 0.65
   - `claude-browser open --mode show` を直接、`--ratio` なしで呼ぶと、前回の ratio を引き継ぐ（前回と同じ area のとき。下の行）。いつも縦いっぱいになるのは `claude-show`（省いても 1.0 を渡す）
   - `--over`: 別のペイン（slot 名 left/right-top/right-bottom か window id）に重ねる。`--over` を指定して area を省くと `pane`（show でもその先のペインの上）
-  - `--focus none`: 入力先を変えない（全画面のアプリを使っている最中など）
-  - `--no-above`: 常に最前面（KWin の keepAbove）にしない（前に付いていれば外す）。一回ごとの指定。ユーザーがゲームなどを操作している最中に見せるとき（claude-show の共同作業）
-- `open` を呼び直しても、未指定の mode/over は前回の値を引き継ぐ（ペインの上の show のあとの open で、会話を隠す self に戻らないように）。ただし前回が他のペインの場所（`others`・`right`。claude-show の HTML など）なら mode は引き継がず self に戻す（そのあとの自分の作業用の `open` が他のペインを覆わないように）。focus と area は一回ごとの指定で、引き継がない（area は mode の既定に戻る）。ratio は前回と同じ area になったときだけ引き継ぐ（area が違えば「上から何割」の基準が違う）。
+  - `--focus`: 置いたあとの入力先（一回ごとの指定）。`none` は変えない。既定は self なら `none`、show なら `kitty`
+  - `--no-above`: show で、常に最前面（KWin の keepAbove）にしない（前に付いていれば外す）。一回ごとの指定。self は元から最前面にしないので、付けても同じ。ユーザーがゲームなどを操作している最中に見せるとき（claude-show の共同作業）
+- `open` を呼び直しても、未指定の mode/over は前回の値を引き継ぐ（ペインの上の show のあとの open で、会話を隠す self に戻らないように。このときは show のままなので、最前面に出る。前に出さないなら `--mode self` を付ける）。ただし前回が他のペインの場所（`others`・`right`。claude-show の HTML など）なら mode は引き継がず self に戻す（そのあとの自分の作業用の `open` が他のペインを覆わないように）。focus と area は一回ごとの指定で、引き継がない（area は mode の既定に戻る）。ratio は前回と同じ area になったときだけ引き継ぐ（area が違えば「上から何割」の基準が違う）。
 - 前回の over を引き継ぐのは、area が `pane` になったときだけ（`others`・`right` は自分のペインと左の列で決まり、前回の over は使わない）。引き継いだ over の先が見えていないタブに移った・もう無いときは、止めずに自分のペインに重ね、stderr に 1 行で知らせる（以後の状態も自分のペイン）。`--over` を明示したときは、先が見えないタブにあればエラーで止まる。
 - `move` で mode も area も省けば、前回の area と ratio のまま置き直す。`--mode` を指定したときの area はその mode の既定。
 - `move …` / `close` / `shot FILE`（CDP）/ `url` / `status` / `list` / `profiles` / `note TEXT`
-- `login check [--json]` / `login wait [--timeout 分]`: ログイン画面に当たったときの流れ。`check` はタブがログイン画面かを 1 行で出す（あれば終了コード 4）。`wait` は、そのタブを前に出して窓を人に見せる場所（`--mode show --focus none` と同じ）に置き、ペインを待受中にして「<ホスト> にログインしてください」を 1 行だけ出し、ログイン画面を抜けるまで待って台帳の `logins` にホストと日時を書き、窓を頼む前の置き方に戻す（人の「入れた」は要らない。背景で走らせ、終わったら続きに戻る）。入力欄の値・cookie は読まない。判定の線引き・終了コード・柵は [docs/browser-login.md](docs/browser-login.md)。
+- `login check [--json]` / `login wait [--timeout 分]`: ログイン画面に当たったときの流れ。`check` はタブがログイン画面かを 1 行で出す（あれば終了コード 4）。`wait` は、そのタブを前に出して窓を人に見せる場所（`--mode show --focus none` と同じ）に置き、ペインを待受中にして「<ホスト> にログインしてください」を 1 行だけ出し、ログイン画面を抜けるまで待って台帳の `logins` にホストと日時を書き、窓を頼む前の置き方に戻す（前が self なら最前面も外す。人の「入れた」は要らない。背景で走らせ、終わったら続きに戻る）。入力欄の値・cookie は読まない。判定の線引き・終了コード・柵は [docs/browser-login.md](docs/browser-login.md)。
 - タブの切り替えや分割比の変更には追従しないので、そのときは `move` を呼ぶ。
 - 置いたあと 0.4 秒待って実際の窓の矩形を KWin から読み、指定とずれていれば直す（1 度目は同じ矩形を置き直す: 最大化の解除などで Chrome が後から前の大きさに戻すため。それでもずれていれば、各辺 64px 以内のずれだけを一定のずれ（窓の装飾の分など）として打ち消し、悪くなったら指定の矩形に戻す）。最大化の解除は、最大化しているときだけ行う。直らなければ stderr に指定と実際を出す。
 - Flatpak / Snap の Chrome はホームの一部しか読めない。`open` に渡した file:// がサンドボックスの中から見えない場所なら（Flatpak は `flatpak info --show-permissions` と override の filesystems、Snap は home インターフェースで判定。分からなければ見えない側）、表示用のコピーをアプリから見える場所（Flatpak は `~/.var/app/<アプリ ID>/claude-show/<ハッシュ>/`、Snap は `~/snap/<名前>/common/claude-show/<ハッシュ>/`）に写して、そちらを開く。HTML は同じフォルダの中を指す相対参照の資源（img・script・link・srcset・CSS の `url()`・`@import`）も同じ位置に写す（`../` や絶対パスの参照は写さず stderr に 1 行。資源の合計が 50MB を超えれば HTML だけ）。写しは 1 日で消す。ネイティブの Chrome では写さない。iframe・object の先の資源、JS の `import`、リンク先の HTML は写さない。

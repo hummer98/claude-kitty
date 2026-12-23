@@ -162,7 +162,7 @@ class BrowserPlacement(unittest.TestCase):
         args = SimpleNamespace(mode=None, ratio=None, over=None, focus=None, area=None)
         opts = self.b.prepare(args, {"mode": "show", "ratio": 0.6, "area": "right", "focus": "none"})[0]
         # 前回が他のペインの場所（right）なら、open は自分の作業用の self（自分のペイン）に戻る
-        self.assertEqual((opts["mode"], opts["area"], opts["ratio"], opts["focus"]), ("self", "pane", 0.65, "kitty"))
+        self.assertEqual((opts["mode"], opts["area"], opts["ratio"], opts["focus"]), ("self", "pane", 0.65, "none"))
 
     def test_move_keeps_previous_area(self):
         self._fake_kitty()
@@ -291,7 +291,8 @@ class BrowserStaleOver(unittest.TestCase):
         st = {"class": "c", "mode": "self", "ratio": 0.65, "area": "pane", "over": "aom-text"}
         opts, pane, _ = self.prep(st)
         self.b.main_browser_window = lambda st: "B"
-        self.b.place_browser = lambda cls, bid, kid, rect, focus, above=True: rect
+        self.b.place_quiet = lambda cls, bid, kid, rect, focus: rect
+        self.b.set_browser_rect = lambda bid, rect: rect
         self.b.browser_rect = lambda bid: None
         self.b.placement(st, opts, ("K", (0, 40, 4000, 2000)), BrowserArea.TAB, pane, settle=0)
         self.assertIsNone(st["over"])  # 次の open で同じ見えない先を探しに行かない
@@ -486,7 +487,7 @@ class PlaceOpts(unittest.TestCase):
         return resolve_place_opts(dict(self.NONE, **given), state, move=move)
 
     def test_no_state_is_self_pane(self):
-        self.assertEqual(self.r(), {"mode": "self", "ratio": 0.65, "over": None, "focus": "kitty", "area": "pane"})
+        self.assertEqual(self.r(), {"mode": "self", "ratio": 0.65, "over": None, "focus": "none", "area": "pane"})
         self.assertEqual(self.r(None, move=True)["area"], "pane")
         self.assertEqual(resolve_place_opts({}, {}), self.r())
 
@@ -552,7 +553,8 @@ class PlaceOpts(unittest.TestCase):
 
     def test_focus_is_not_inherited_over_is(self):
         st = {"mode": "self", "focus": "none", "over": "dev-a"}
-        self.assertEqual((self.r(st)["focus"], self.r(st)["over"]), ("kitty", "dev-a"))
+        self.assertEqual((self.r(dict(st, focus="kitty"))["focus"], self.r(st)["over"]), ("none", "dev-a"))
+        self.assertEqual(self.r(dict(st, mode="show"))["focus"], "kitty")  # show の既定は kitty のまま
         self.assertEqual(self.r(st, over="self")["over"], "self")  # self は prepare で None にする
         self.assertEqual(self.r(st, mode="show", focus="none")["mode"], "show")
 
@@ -4284,6 +4286,7 @@ SIDE_TESTS = {
     "launch_test": "Launch",
     "browser_test": "Browser",
     "browser_login_test": "BrowserLogin",
+    "browser_quiet_test": "BrowserQuiet",
     "macos_test": "Mac",
     "relay_test": "Relay",
     "presence_test": "Presence",
