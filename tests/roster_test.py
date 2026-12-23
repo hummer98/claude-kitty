@@ -1959,6 +1959,12 @@ if a[:1] == ["launch"] and os.environ.get("FAKE_LAUNCH_WID"):
     print(os.environ["FAKE_LAUNCH_WID"])  # 本物の kitten @ launch と同じく、開いたペインの id を出す
 if a[:1] == ["ls"] and os.environ.get("FAKE_LS_FAIL_FILE") and os.path.exists(os.environ["FAKE_LS_FAIL_FILE"]):
     sys.exit(1)  # kitty に繋がらない
+for rule in os.environ.get("FAKE_NO_ANSWER", "").split():
+    # 答えない kitty。"launch" なら launch を済ませたうえで答えない、"launch>ls" なら launch のあとの ls に答えない
+    after, _, verb = rule.rpartition(">")
+    done = [json.loads(x)[0] for x in open(os.environ["FAKE_KITTEN_LOG"])][:-1]  # この呼び出しは除く
+    if a[:1] == [verb] and (not after or after in done):
+        sys.exit("Error: read unix @->/x: i/o timeout")
 if a[:1] == ["ls"]:
     if os.environ.get("FAKE_LS_LIVE"):
         # 終わったプロセスは前面から消す（claude が終わったあとのペインを見せる）
@@ -3132,6 +3138,31 @@ json.dump(roster.exit_payload(pid, {SID_A!r}, time.time()), open({str(self.d / '
         self.assertEqual(len([c for c in self.kcalls() if c[:1] == ["close-window"]]), 1)
         self.assertFalse((self.d / "data/roster.json").exists())
 
+    def test_sleep_close_without_answer_is_checked_by_ls(self):
+        # close-window に答えなくても、閉じたのが見えれば寝かせ終える（済んだのに失敗として名簿に印が残らないのを防ぐ）
+        self.env.update(FAKE_LS_LIVE="1", FAKE_NO_ANSWER="close-window")
+        self.bare_claude()
+        self.assertIn("寝かせた: a", self.roster("sleep", "a").stdout)
+        self.assertTrue(self.saved()["sessions"]["a"]["sleeping"])
+
+    def test_sleep_no_answer_after_close_keeps_roster(self):
+        self.env.update(FAKE_LS_LIVE="1", FAKE_NO_ANSWER="close-window>ls")
+        self.bare_claude()
+        self.assertIn("閉じたか ls で確かめられなかった", self.roster("sleep", "a", ok=(1,)).stderr)
+        self.assertFalse((self.d / "data/roster.json").exists())
+
+    def test_sleep_no_answer_while_waiting_drops_instruction(self):
+        # 止めたあと ls に答えない: 例外で落ちず、続きの指示を片付けて、閉じずに終わる
+        self.env.update(FAKE_LS_LIVE="1")
+        p, front = self.start_pane("a", SID_A, "opus")
+        self.sleep_ls([proc(p.pid, "python3", "claude-wait", "a", SID_A),
+                       proc(front, "/bin/bash", str(self.d / "bin/claude"), "--resume", SID_A)])
+        self.env["FAKE_NO_ANSWER"] = "ls>ls"  # 初めの 1 回だけ答える
+        r = self.roster("sleep", "a", "--timeout", "1", ok=(1,))
+        self.assertIn("ls に失敗し続けて", r.stderr)
+        self.assertFalse(list((self.d / "rt/claude-wait").glob("*.next")))
+        self.assertFalse([c for c in self.kcalls() if c[:1] == ["close-window"]])
+
     def test_sleep_empty_front_message(self):
         # 中のプロセスが終わったのにペインが残り、前面が空: 原因に合った文で断る
         self.env["FAKE_LS_LIVE"] = "1"
@@ -3848,6 +3879,43 @@ json.dump(roster.exit_payload(pid, {SID_A!r}, time.time()), open({str(self.d / '
         self.assertIn("launch に失敗", r.stderr)
         self.assertFalse(list((self.d / "rt").glob("claude-wait/*.prompt")))
         self.assertEqual((self.d / "data/roster.json").read_text(), before)
+
+    def test_new_no_answer_after_launch(self):
+        # 開いたあとの ls に答えない: 開けているので、落ちずに JSON まで出す
+        self.new_setup()
+        self.env.update(FAKE_NO_ANSWER="launch>ls", CLAUDE_ROSTER_NEW_WAIT="0.6")
+        got = json.loads(self.roster("new", "dev-c", "--cwd", str(self.d / "dev-c"), "--json").stdout)
+        self.assertEqual((got["ok"], got["roster"], got["confirmed"]), (True, "added", False))
+        self.assertIn("dev-c", self.saved()["sessions"])
+
+    def test_new_launch_without_answer_is_not_opened_twice(self):
+        self.new_setup()
+        self.env.pop("FAKE_LAUNCH_WID")
+        self.env.update(FAKE_NO_ANSWER="launch", FAKE_LAUNCH_SHOWS="1")
+        r = self.roster("new", "dev-c", "--cwd", str(self.d / "dev-c"), "--prompt", "x", ok=(1,))
+        self.assertIn("dev-c は開いたかもしれない", r.stderr)
+        self.assertEqual(len(list((self.d / "rt").glob("claude-wait/*.prompt"))), 1)  # 遅れて開いた claude-wait が読む
+        self.assertNotIn("dev-c", self.saved()["sessions"])
+        self.roster("new", "dev-c", "--cwd", str(self.d / "dev-c"), ok=(3,))  # 打ち直しても 2 つ目は開かない
+        self.assertEqual(len(self.launches()), 1)
+
+    def test_fork_no_answer_after_launch(self):
+        self.fork_setup(None)
+        self.env.update(FAKE_NO_ANSWER="launch>ls", CLAUDE_ROSTER_FORK_WAIT="0.6")
+        self.assertIn("開いた: dev-b", self.roster("fork", "a", "dev-b").stdout)
+        self.assertIsNone(self.saved()["sessions"]["dev-b"]["session_id"])
+
+    def test_restore_launch_without_answer_is_not_opened_twice(self):
+        self.new_setup()
+        rost = self.saved()
+        rost["sessions"]["x"] = {"session_id": None, "cwd": str(self.d)}
+        next(t for t in rost["tabs"] if t["title"] == "standby")["roles"].append("x")
+        (self.d / "data/roster.json").write_text(json.dumps(rost))
+        self.env.pop("FAKE_LAUNCH_WID")
+        self.env.update(FAKE_NO_ANSWER="launch", FAKE_LAUNCH_SHOWS="1")
+        self.assertIn("済んだかもしれない", self.roster("restore", "x", ok=(1,)).stderr)
+        self.assertIn("欠けている役割は無い", self.roster("restore", "x").stdout)
+        self.assertEqual(len(self.launches()), 1)
 
     def test_new_without_roster_file(self):
         self.new_setup(roster=False)

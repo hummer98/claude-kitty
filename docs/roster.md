@@ -25,6 +25,24 @@ claude-roster show [--from FILE]   # 名簿の中身
 共通: `--to SOCKET`（対象の kitty。省くと `view.left` の役割がいる kitty、無ければ名簿の役割がいちばん多い kitty。
 `claude-kitty` のクラス（`kitty-claude`、`$CLAUDE_KITTY_CLASS`）の窓を、試験用の kitty より優先する）。
 
+### 答えない kitty があるとき
+
+動いている kitty には `kitten @ ls` を同時に聞き、10 秒答えないもの（負荷の高いとき・固まっているとき）は「いない」ではなく
+「分からない」として扱う。
+
+- 統括（`view.left`）のいる kitty が答えていれば、ほかの kitty が答えなくてもふつうに進む。
+- 統括のいる kitty が見つからず、答えない kitty があるときは、何もせずに失敗で終わる（exit 1。`--dry-run` も）。別の kitty で名簿を
+  上書きしたり、同じ役割をもう 1 つ開いたりしないため。`save --auto` だけは、その回をやめて前の名簿を残し、exit 0 で終わる。
+- 統括のいる kitty が見つかっても、名簿を最後に保存した kitty が答えないときと、見つけたのが別のクラスの窓で、答えない側が
+  `claude-kitty` のクラスで起動したものかもしれないとき（`--class` の引数で見る）は、同じく進めない（同じ役割名の試験用の kitty を、
+  本物と取り違えないため）。
+- 抜けるには: 答えるようになるのを待つ、要らない kitty（文に socket が出る。`kitty-` の後ろが pid）を終わらせる、対象が分かっていれば
+  `--to` で指定する（`save --to` で一度保存すれば、次からは要らない。`rename`・`forget` では `--to` は効かない）。
+- `rename`・`forget` は、進めたときも「答えない kitty の中は見ていない」と注意を出す。
+- 変える途中で答えなくなったとき: ペインを開く `launch` に答えなければ、開いたかもしれないので、もう一度は送らずに失敗で終わる
+  （打ち直すと、開いていた役割は開かない）。開いたあと・止めたあとの確認に答えないのは「確認できない」として扱い、
+  確認できなければ `sleep` は名簿を変えない。
+
 ## standby に足したあとの等分
 
 `new`・`fork`・`wake`・`restore` が動いている kitty の standby タブに役割を足したときは、足し終わったあとに standby を等分にする
@@ -121,6 +139,7 @@ systemctl --user daemon-reload && systemctl --user enable --now claude-roster-sa
 ```
 
 `restore` の間はロックを持つので、途中の半端な名簿を書かない（そのときの自動の保存は 1 回休む）。
+統括のいる kitty が答えないときも、理由を標準エラーに 1 行出して 1 回休む（exit 0。[答えない kitty があるとき](#答えない-kitty-があるとき)）。
 
 あわせて、役割のセッションの起動（`claude-state` の SessionStart の hook。source が `startup`・`resume`・`fork`）でも、
 同じ `claude-roster save --auto` を背景で 1 回呼ぶ（名簿の `leads` に、5 分を待たずに載せるため）。待たず、出力は捨てる。
@@ -364,7 +383,8 @@ kitty の外から呼んだときは呼んだ claude がいないので、作業
       （残ると restore が「いま動いている」として開かない）。信号のあと、終わるのを最大 5 秒待つ。名簿のロックを放す。
    7. `restore` と同じ処理で起動する（kitty が無いので `claude-kitty <セッションファイル>`、段組みは `claude-view rows`）。kitty を
       終わらせたあとなので、保護する窓・プロセスがあっても起動する（`--force` と同じ。終わらせたまま放っておかない）。
-      終わらせる前からあった kitty（試験用など）には足さず、新しく起動した kitty だけを見る（確認も同じ）。
+      終わらせる前からあった kitty（試験用など）には足さず、新しく起動した kitty だけを見る（確認も同じ）。新しい kitty が答えない
+      ときは、もう 1 つは起動しない（起動した kitty がまだ答えないだけかもしれないため）。
       「いま動いている」と見えて開かなかった役割は、5 秒おいてその役割だけ、起動した kitty にもう一度開く（落ちた直後の待ち）。
       restore が止まった（`die`・kitten の時間切れなどの例外）ときも、同じく最大 3 回まで試し直す。ただし kitty の起動は 1 回だけ:
       起動したあとで止まった（起動した kitty が 20 秒で見つからないなど）ときは、もう 1 つ起動せず、現れるのを最大 60 秒待って
@@ -631,7 +651,7 @@ reboot: `CLAUDE_ROSTER_DETACH`（`systemd-run`・`double-fork`・`none`。既定
 restart: `CLAUDE_ROSTER_CLAUDE`（背景に移った会話の host を止める `claude stop` のコマンド。既定は設定の `roster.claude`、無ければ `claude`）。
 自分の予約: `CLAUDE_ROSTER_RESTART_SETTLE`（idle が続く秒、既定 3）、`CLAUDE_ROSTER_RESTART_JUDGE_WAIT`（判断待ちの判定を待つ秒、60）、
 `CLAUDE_ROSTER_RESTART_LOCK_WAIT`（reboot・rename・forget のロックを待つ秒、5）、`CLAUDE_ROSTER_RESTART_POLL`（見る間隔の秒、1）。`CLAUDE_ROSTER_DETACH`・`CLAUDE_ROSTER_RELAY_CMD` は reboot と共通。
-試験用: `CLAUDE_ROSTER_RESTART_TEST_HOOK`（止める直前の確認の前に `before-recheck`、SIGTERM のあとに `after-term` で呼ぶ差し込み。本番では設定しない）、
+試験用: `CLAUDE_ROSTER_KITTEN_TIMEOUT`（kitten の答えを待つ秒、既定 10。kitten 自身も `ls` は 10 秒で諦めるので、長くしても延びない）、`CLAUDE_ROSTER_RESTART_TEST_HOOK`（止める直前の確認の前に `before-recheck`、SIGTERM のあとに `after-term` で呼ぶ差し込み。本番では設定しない）、
 `CLAUDE_ROSTER_RESTART_REOPEN_WAIT`（止めたあと開き直しを待つ秒、既定 30）。
 new: `CLAUDE_ROSTER_NEW_WAIT`（開いたあと ID の claude を待つ秒、既定 15。0 で待たない。0 のときは最初の文のファイルを消さず、
 渡ったかは確認しない = `prompt_delivered: null`）。claude-wait: `CLAUDE_WAIT_FRESH_FAIL`（始め直しが断られたと見なす早さの秒、既定 5）。fork: `CLAUDE_ROSTER_FORK_WAIT`（同じく 15）。
@@ -643,6 +663,7 @@ new: `CLAUDE_ROSTER_NEW_WAIT`（開いたあと ID の claude を待つ秒、既
 `python3 tests/roster_test.py`（kitty も claude も使わない。偽の kitten と偽の claude で、restart の停止から開き直しまでを通す）。
 `python3 tests/reboot_test.py`（reboot。偽の kitty（sleep の pid の socket）・偽の起動役・偽の claude-relay・notify-send・osascript・
 systemd-run で、予約から切り離し・止める・kitty を終わらせる・restore・確認・知らせるまでを通す）。
+`python3 tests/roster_silent_test.py`（答えない kitty があるとき。偽の kitty を複数置き、socket ごとに答え方を変える）。
 `python3 tests/restart_self_test.py`（自分を指定した restart の予約と、restart・sleep・reboot の止める区間のロック）。
 `python3 tests/forget_test.py`（forget）。`python3 tests/standby_equal_test.py`（standby の等分。偽の kitty が分割の木を動かす。
 kitty が入っていれば、足す場所と等分を kitty の本物の layout のモジュールでも動かす。窓は開かない）。
@@ -661,6 +682,9 @@ env -u DISPLAY XDG_RUNTIME_DIR=$S/rt WAYLAND_DISPLAY=wayland-0 KITTY_CONFIG_DIRE
 
 ## 既知の制限
 
+- 答えない kitty があるときの動きは、偽の kitten でだけ確かめている（kitten 0.51 が、答えない socket に 10 秒で
+  `i/o timeout` を出して終わることは、答えないだけの socket で計測した）。macOS の kitty には窓のクラスが無いので、名簿にまだ
+  載っていない統括の kitty が答えず、同じ役割名の別の kitty だけが答えたときは見分けられない。
 - 動いている claude-wait は、更新前のものだと続きの指示に対応していない。restart はそれを見分けて断る（一度 `restore` か
   `claude-wait` で開き直せば使える）。
 - ふつうの背景セッション（kind=bg）の restart（SIGTERM）は、実物では確認していない（単体テストだけ）ので、`--allow-bg` が要る。

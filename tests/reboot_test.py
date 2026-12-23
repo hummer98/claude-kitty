@@ -287,7 +287,7 @@ class CheckMaxRows(unittest.TestCase):
 
     def check(self, appeared, rows_now, max_rows, arranged=None):
         b = self.b
-        b.kitties = lambda: [("sock", [])]
+        b.kitties = lambda skip=(): ([("sock", [])], [])
         b.roles_in = lambda data: set(appeared)
         b.reboot_panes = lambda data: ([{"role": r, "ps": {}} for r in appeared], None)
         b._current_roster = lambda data, left, conf: {"tabs": [{"title": "main", "rows": rows_now}]}
@@ -325,7 +325,7 @@ class CheckMaxRows(unittest.TestCase):
 
         attempts: 回ごとに (arranged か None, launch, skipped, 止まるか)。"""
         b = self.b
-        b.kitties = lambda: [("sock", [])]
+        b.kitties = lambda skip=(): ([("sock", [])], [])
         b.roles_in = lambda data: set(appeared)
         b.reboot_panes = lambda data: ([{"role": r, "ps": {}} for r in appeared], None)
         b._current_roster = lambda data, left, conf: {"tabs": [{"title": "main", "rows": rows_now}]}
@@ -966,6 +966,34 @@ class Live(unittest.TestCase):
         res = self.result(t=90)
         self.assertEqual(sorted(res["ok"]), ["a", "b", "lead"], self.worker_log())
         self.assertIn("起動した kitty が現れた", self.worker_log())
+        self.assertEqual(self.logged("launcher").count("1"), 1)
+
+    def silence(self, cond):
+        """本物の代わりの kitten を包み、cond（sh の条件。$n は ls の回数）のときの ls を「答えない」にする。"""
+        real = self.d / "bin/kitten.real"
+        os.replace(self.d / "bin/kitten", real)
+        (self.d / "bin/kitten").write_text(
+            "#!/bin/sh\nif [ \"$4\" = ls ]; then echo x >> \"$FAKE_LOGDIR/ls.n\"; n=$(wc -l < \"$FAKE_LOGDIR/ls.n\"); "
+            f"if {cond}; then echo 'Error: read unix @->/x: i/o timeout' >&2; exit 1; fi; fi\n"
+            f"exec {real} \"$@\"\n")
+        (self.d / "bin/kitten").chmod(0o755)
+
+    def test_silent_before_stop_aborts(self):
+        # 作業プロセスの ls（2 回目から）に答えない: 何も止めずにやめる
+        self.silence("[ $n -ge 2 ]")
+        self.setup_panes()
+        self.reboot()
+        self.assertIn("答えない", self.result()["aborted"])
+        self.assert_untouched()
+
+    def test_silent_unrelated_kitty_does_not_stop_reboot(self):
+        other = self.spawn(["sleep", "300"])
+        (self.d / "rt" / f"kitty-{other.pid}").write_text("")
+        self.silence(f"[ \"${{3##*-}}\" = {other.pid} ]")
+        self.setup_panes()
+        self.reboot()
+        res = self.result()
+        self.assertEqual((sorted(res["ok"]), res["bad"]), (["a", "b", "lead"], []), self.worker_log())
         self.assertEqual(self.logged("launcher").count("1"), 1)
 
     def write_state(self, sid, rec):

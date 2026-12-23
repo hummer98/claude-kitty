@@ -4296,6 +4296,7 @@ SIDE_TESTS = {
     "restart_self_test": "RestartSelf",
     "forget_test": "Forget",
     "standby_equal_test": "StandbyEqual",
+    "roster_silent_test": "RosterSilent",
     "pending_test": "Pending",
     "copy_link_test": "CopyLink",
     "perm_watch_test": "PermWatch",

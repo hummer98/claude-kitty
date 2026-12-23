@@ -247,8 +247,28 @@ def transcript_model(sid):
 
 # ---- kitty ------------------------------------------------------------------
 
+class NoAnswer(subprocess.SubprocessError):
+    """kitty が時間内に答えない（負荷の高いとき・固まっているとき）。「いない」とも「断られた」とも違い、中に誰がいるかも、
+    頼んだことが済んだかも分からない。verb は kitten @ の命令。"""
+
+    def __init__(self, msg, verb="ls"):
+        super().__init__(msg)
+        self.verb = verb
+
+
+# kitten の側が先に諦めたときの文（待つ上限が同じ 10 秒なので、どちらが先かは決まらない）と、接続の待ち行列があふれた
+# ときの文。「Connection refused」（落ちて残った socket）は、答えないのではなくいないので、入れない
+NO_ANSWER = ("i/o timeout", "resource temporarily unavailable")
+
+
 def kitten(sock, *args, check=True):
-    r = subprocess.run([KITTEN, "@", "--to", sock, *args], capture_output=True, text=True, timeout=10)
+    limit = envf("CLAUDE_ROSTER_KITTEN_TIMEOUT", 10)  # 試験用に短くできる
+    try:
+        r = subprocess.run([KITTEN, "@", "--to", sock, *args], capture_output=True, text=True, timeout=limit)
+    except subprocess.TimeoutExpired:
+        r = None
+    if r is None or (r.returncode and any(x in r.stderr for x in NO_ANSWER)):
+        raise NoAnswer(f"{sock} の kitty が kitten @ {args[0]} に答えない", args[0])
     if check and r.returncode:
         die(f"kitten @ {' '.join(args[:2])} に失敗: {r.stderr.strip()}")
     return r
@@ -264,39 +284,86 @@ def ls(sock):
         return None
 
 
+def ls_quiet(sock):
+    """ls と同じだが、kitten が答えないときも例外にせず None（予約の待ちや、止めた・開いたあとの確認では「不明」として扱う）。"""
+    try:
+        return ls(sock)
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
 def roles_in(osw_list):
     return {(w.get("user_vars") or {}).get("role") for osw in osw_list for t in osw.get("tabs", [])
             for w in t.get("windows", [])} - {None}
 
 
-def kitties():
-    """動いている kitty の [(socket, ls)]。"""
-    out = []
-    for sock in live_kitty_sockets(ENV):  # $XDG_RUNTIME_DIR か /tmp の kitty-<pid> で、kitty が生きているもの
-        data = ls(sock)
-        if data is not None:
-            out.append((sock, data))
-    return out
+def kitties(skip=()):
+    """動いている kitty の ([(socket, ls)], [答えなかった socket])。skip の socket には聞かない。
+
+    同時に聞く: 1 つずつだと、答えない kitty の数だけ待つ時間が延びるため。"""
+    from concurrent.futures import ThreadPoolExecutor
+    # $XDG_RUNTIME_DIR か /tmp の kitty-<pid> で、kitty が生きているもの
+    socks = [s for s in live_kitty_sockets(ENV) if s not in skip]
+
+    def ask(sock):
+        try:
+            return ls(sock), False
+        except NoAnswer:
+            return None, True
+
+    if not socks:
+        return [], []
+    with ThreadPoolExecutor(len(socks)) as ex:
+        got = list(zip(socks, ex.map(ask, socks)))
+    return [(s, d) for s, (d, _) in got if d is not None], [s for s, (_, silent) in got if silent]
 
 
-def find_kitty(arg, left, known_roles=()):
-    """(socket, ls) か (None, None)。統括のいる kitty、いなければ名簿の役割がいちばん多い kitty。"""
-    if arg:
-        data = ls(arg)
-        if data is None:
-            die(f"{arg} の kitty に繋がらない")
-        return arg, data
-    ks = kitties()
+def maybe_ours(sock, cls):
+    """答えない kitty が、claude-kitty のクラスで起動したものかもしれないか（引数で見る。読めなければ、かもしれない）。"""
+    from core import kitty_pid_from_socket
+    argv = cmdline(kitty_pid_from_socket(sock))
+    return not argv or any(a == cls or a.endswith("=" + cls) for a in argv)
+
+
+def lead_kitty(ks, silent, left, rost):
+    """kitties() の答えから ([候補の (socket, ls)], [そのうち統括 left のいるもの])。
+
+    統括のいる kitty が見つからず、答えない kitty があれば NoAnswer: 統括はそこにいるかもしれず、「いない」とみなすと、
+    別の kitty で名簿を上書きしたり、同じ役割をもう 1 つ開いたりする。"""
     # 試験用の kitty（別のクラス）が同じ役割名で動いていることがあるので、claude-kitty のクラスの窓を優先する
     cls = ENV.get("CLAUDE_KITTY_CLASS") or "kitty-claude"
     mine = [k for k in ks if any(o.get("wm_class") == cls for o in k[1])]
-    ks = mine or ks
-    hits = [k for k in ks if left in roles_in(k[1])]
+    cand = mine or ks
+    hits = [k for k in cand if left in roles_in(k[1])]
+    # 見つかっても、本物が答えないだけで、同じ役割名の試験用の kitty を見ていることがある。名簿を保存した kitty が
+    # 答えないときと、見つけたのが別のクラスで、答えない側が claude-kitty のクラスかもしれないときは、決めない
+    if silent and (not hits or (rost or {}).get("socket") in silent
+                   or (not mine and any(maybe_ours(s, cls) for s in silent))):
+        raise NoAnswer(f"答えない kitty があり、統括 {left} のいる kitty を決められない（{', '.join(silent)}。"
+                       "答えるようになるのを待つか、要らない kitty なら終わらせる）")
+    return cand, hits
+
+
+def find_kitty(arg, left, rost=None):
+    """(socket, ls) か (None, None)。統括のいる kitty、いなければ名簿 rost の役割がいちばん多い kitty。
+    答えない kitty のせいで決められないときは NoAnswer（「いない」の (None, None) と分ける）。"""
+    if arg:
+        try:
+            data = ls(arg)
+        except NoAnswer:
+            raise NoAnswer(f"{arg} の kitty に繋がらない（kitten @ ls に答えない）") from None
+        if data is None:
+            die(f"{arg} の kitty に繋がらない")
+        return arg, data
+    try:
+        ks, hits = lead_kitty(*kitties(), left, rost)
+    except NoAnswer as e:
+        raise NoAnswer(f"{e}。対象が分かっていれば --to で指定する") from None
     if len(hits) == 1:
         return hits[0]
     if len(hits) > 1:
         die(f"{left} のいる kitty が 2 つある（--to で指定する）")
-    known = set(known_roles)
+    known = set((rost or {}).get("sessions", {}))
     scored = sorted(((len(known & roles_in(d)), s, d) for s, d in ks), key=lambda x: -x[0])
     if scored and scored[0][0] > 0:
         if len(scored) > 1 and scored[1][0] == scored[0][0]:
@@ -399,7 +466,14 @@ def cmd_save(args, view, conf):
         print("claude-roster: 復元か保存の最中なので、今回は保存しない", file=sys.stderr)
         return 0
     old = load_roster(set_aside=True)
-    sock, data = find_kitty(args.to, view["left"], (old or {}).get("sessions", {}).keys())
+    try:
+        sock, data = find_kitty(args.to, view["left"], old)
+    except NoAnswer as e:
+        if not args.auto:
+            raise
+        # 次の回があるので失敗にしない（負荷の高い間、タイマーのサービスが失敗の印だらけになる）
+        print(f"claude-roster: {e}。今回は保存しない（前の名簿を残す）", file=sys.stderr)
+        return 0
     if sock is None:
         # kitty が落ちた直後に空の名簿で上書きしない（戻すための名簿が消えてしまう）
         print("claude-roster: 対象の kitty が無いので保存しない（前の名簿を残す）", file=sys.stderr)
@@ -432,9 +506,7 @@ def wait_for_kitty(left, roles, before, timeout=20.0):
     """新しく起動した kitty の socket を待つ。"""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        for sock, data in kitties():
-            if sock in before:
-                continue
+        for sock, data in kitties(skip=before)[0]:
             have = roles_in(data)
             if left in have or set(roles) & have:
                 return sock
@@ -603,13 +675,16 @@ def restore(args, view, conf, rost):
     if exclude is not None and not args.to:
         # reboot の作業プロセス: kitty を終わらせる前からあった kitty（試験用など）には足さない。新しく起動した
         # kitty（前に無かった socket）だけを見て、無ければ起動する
-        fresh = [(s, d) for s, d in kitties() if s not in exclude]
+        fresh, silent = kitties(skip=exclude)
         hits = [(s, d) for s, d in fresh if left in roles_in(d) or set(rost["sessions"]) & roles_in(d)]
         if len(hits) > 1:
             die("起動し直した kitty を 1 つに決められない")
+        if silent and not any(left in roles_in(d) for _, d in hits):
+            # 起動し直した kitty がまだ答えないだけかもしれない。もう 1 つ起動すると、同じ会話を 2 か所で開く
+            raise NoAnswer(f"新しい kitty が答えないので、もう 1 つは起動しない（{', '.join(silent)}）")
         sock, data = hits[0] if hits else (None, None)
     else:
-        sock, data = find_kitty(args.to, left, rost["sessions"].keys())
+        sock, data = find_kitty(args.to, left, rost)
     present = roles_in(data) if data else set()
     note_config_dirs(e.get("config_dir") for e in rost["sessions"].values())
     note_pane_config_dirs(data)
@@ -650,7 +725,7 @@ def restore(args, view, conf, rost):
         if args.dry_run:
             print(text, end="")
             return 0, launch, skipped
-        before = {s for s, _ in kitties()}
+        before = set(live_kitty_sockets(ENV))  # 中は聞かない（答えない kitty を、あとで新しく起動したものと取り違えないため）
         launcher = ENV.get("CLAUDE_ROSTER_LAUNCHER") or str(HERE / "bin/claude-kitty")
         # 統括のタブを組んだ集合（セッションファイルも claude-view rows も restore_rows(…, launch, …)）。reboot の
         # 照らし合わせが、試し直しのあとも最後に並べた集合で期待値を作るために残す
@@ -828,14 +903,6 @@ def role_lock_note(kind, role):
         return ""
 
 
-def ls_quiet(sock):
-    """ls と同じだが、kitten が答えないときも例外にせず None（予約の待ちでは「不明」として次の回に見直す）。"""
-    try:
-        return ls(sock)
-    except (OSError, subprocess.SubprocessError):
-        return None
-
-
 def restart_check(t, with_pane=False):
     """止めてよいか（止める直前と、予約の待つ間）。(段階, 理由)。よければ (None, None)。
 
@@ -990,7 +1057,7 @@ def cmd_restart(args, view, conf):
         die(f"--wait は 0 より大きい秒数: {args.wait}", 2)
     rost = load_roster()
     entry = (rost or {}).get("sessions", {}).get(args.role) or {}
-    sock, data = find_kitty(args.to, view["left"], (rost or {}).get("sessions", {}).keys())
+    sock, data = find_kitty(args.to, view["left"], rost)
     note_pane_config_dirs(data)  # まだ名簿に無いプロジェクトのペインでも、その置き場のセッションを読めるように
     if sock is None:
         die("対象の kitty が無い（claude-roster restore）")
@@ -1165,7 +1232,7 @@ def cmd_sleep(args, view, conf):
         print("注意: 保護するプロセス（view.guard）が動いているので、--dry-run でなければ止めない")
     lock = roster_lock()  # 寝かせ終わるまで自動の保存に半端な名簿を書かせない
     old = load_roster()
-    sock, data = find_kitty(args.to, left, (old or {}).get("sessions", {}).keys())
+    sock, data = find_kitty(args.to, left, old)
     note_pane_config_dirs(data)
     win = find_pane(data, role) if data else None
     now = time.time()
@@ -1261,7 +1328,7 @@ def cmd_sleep(args, view, conf):
     # 閉じる前に: そのセッションの claude がどこにもいないこと、ペインの前面にシェルしか残っていないこと
     closed, closable, ls_failed, unreadable = False, False, False, False
     while time.monotonic() < deadline + min(10.0, args.timeout):
-        now_ls = ls(sock)
+        now_ls = ls_quiet(sock)
         ls_failed = now_ls is None  # ls に失敗したときを「閉じた」と取り違えない
         if not ls_failed:
             w2 = pane_by_id(now_ls, wid)
@@ -1289,9 +1356,12 @@ def cmd_sleep(args, view, conf):
         # ペインはもう無い: 戻せるように印は付ける（その ID がまだどこかで動いていれば、wake は二重に開かない）
         print(f"claude-roster: ペインは閉じたが、{sid[:8]} がまだどこかで動いている（印は付ける）", file=sys.stderr)
     if not closed:
-        kitten(sock, "close-window", "--match", f"id:{wid}", "--ignore-no-match")
+        try:
+            kitten(sock, "close-window", "--match", f"id:{wid}", "--ignore-no-match")
+        except NoAnswer:
+            pass  # 閉じたかもしれないので、失敗とは決めずに下の ls で見る
         time.sleep(0.3)
-        after = ls(sock)
+        after = ls_quiet(sock)
         if after is None or pane_by_id(after, wid) is not None:
             # ペインが残ると次の保存で印が外れるので、ここでは書かない（閉じたあとの sleep は印を付けるだけ）
             why = "閉じたか ls で確かめられなかった" if after is None else "閉じなかった"
@@ -1301,7 +1371,7 @@ def cmd_sleep(args, view, conf):
     was_main = any(role in t["roles"] and "rows" in t for t in base["tabs"])
     write_roster(R.mark_sleeping(base, role, entry, time.time()), conf["generations"])
     print(f"寝かせた: {role}（{sid[:8]}。claude-roster wake {role} で起こす）")
-    if was_main and find_pane(ls(sock) or [], left):
+    if was_main and find_pane(ls_quiet(sock) or [], left):
         run_view(sock, left, None, False)  # 閉じたペインの分を等分割に戻す
     return 0
 
@@ -1387,7 +1457,7 @@ def wait_fork_session(sock, new, src_sid, timeout):
     """開いた NEW のペインの claude の、元と違うセッション ID（見えなければ None）。0.5 秒おきに timeout 秒まで。"""
     deadline = time.monotonic() + timeout
     while True:
-        w = find_pane(ls(sock) or [], new)
+        w = find_pane(ls_quiet(sock) or [], new)
         if w:
             sessions = live_sessions()
             ps = R.pane_session(w, {s["pid"]: s for s in sessions}, {s.get("sessionId"): s for s in sessions})
@@ -1408,7 +1478,7 @@ def cmd_fork(args, view, conf):
     # 名簿に足し終わるまで、自動の保存に半端な名簿を書かせない。--dry-run は何も書かないので、待たず、.lock も作らない
     lock = None if args.dry_run else roster_lock()
     rost = load_roster()
-    sock, data = find_kitty(args.to, view["left"], (rost or {}).get("sessions", {}).keys())
+    sock, data = find_kitty(args.to, view["left"], rost)
     if sock is None:
         die("対象の kitty が無い（claude-roster restore）")
     note_pane_config_dirs(data)
@@ -1529,7 +1599,7 @@ def wait_new_session(sock, role, sid, timeout):
     0.5 秒おきに timeout 秒まで。"""
     deadline = time.monotonic() + timeout
     while True:
-        w = find_pane(ls(sock) or [], role)
+        w = find_pane(ls_quiet(sock) or [], role)
         if w:
             sessions = live_sessions()
             ps = R.pane_session(w, {s["pid"]: s for s in sessions}, {s.get("sessionId"): s for s in sessions})
@@ -1562,7 +1632,7 @@ def cmd_new(args, view, conf):
     # 名簿に足し終わるまで、自動の保存に半端な名簿を書かせない。--dry-run は何も書かないので、待たず、.lock も作らない
     lock = None if args.dry_run else roster_lock()
     rost = load_roster()
-    sock, data = find_kitty(args.to, view["left"], (rost or {}).get("sessions", {}).keys())
+    sock, data = find_kitty(args.to, view["left"], rost)
     if sock is None:
         die("対象の kitty が無い（claude-roster restore）")
     note_pane_config_dirs(data)
@@ -1641,7 +1711,12 @@ def cmd_new(args, view, conf):
             write_prompt_file(pfile, prompt)
         except OSError as e:
             die(f"最初の文のファイルを書けない: {pfile}: {e}")
-    r = kitten(sock, *a, check=False)
+    try:
+        r = kitten(sock, *a, check=False)
+    except NoAnswer as e:
+        # 遅れて開くかもしれないので、最初の文のファイルは消さない（開けば claude-wait が読んで消す）
+        die(f"{e}。{role} は開いたかもしれない（名簿には足していない）。ペインを見て、無ければもう一度"
+            + (f"。最初の文のファイルは残した: {pfile}" if prompt is not None else ""))
     if r.returncode:
         pfile.unlink(missing_ok=True)  # 開かなかったので、読む相手がいない
         die(f"kitten @ launch に失敗: {r.stderr.strip()}")
@@ -1867,12 +1942,16 @@ def cmd_rename(args, view, conf):
         rb = None
     # kitty はロックの中で読む（読んでからロックを取るまでの間に wake OLD が終わると、OLD のペインを見落とすため）
     kitty_roles = set()
-    for _sock, data in kitties():
+    ks, silent = kitties()
+    for _sock, data in ks:
         note_pane_config_dirs(data)
         kitty_roles |= roles_in(data)
     rost = load_roster()
     if rost is None:
         die("名簿が無い（先に claude-roster save）", 3)
+    if silent:
+        lead_kitty(ks, silent, view["left"], rost)  # 統括のいる kitty を見られないなら、寝ているとは言えないので NoAnswer
+        print(f"注意: 答えない kitty の中は見ていない: {', '.join(silent)}", file=sys.stderr)
     pend = rename_pending()
     if pend is not None and (pend.get("old"), pend.get("new")) != (old, new):
         die(f"前の付け替え（{pend.get('old')} → {pend.get('new')}）が終わっていない。"
@@ -2089,12 +2168,16 @@ def cmd_forget(args, view, conf):
         rb = None
     # kitty はロックの中で読む（読んでからロックを取るまでの間に wake が終わると、ペインを見落とすため）
     kitty_roles = set()
-    for _sock, data in kitties():
+    ks, silent = kitties()
+    for _sock, data in ks:
         note_pane_config_dirs(data)
         kitty_roles |= roles_in(data)
     rost = load_roster()
     if rost is None:
         die("名簿が無い（先に claude-roster save）", 3)
+    if silent:
+        lead_kitty(ks, silent, view["left"], rost)  # 統括のいる kitty を見られないなら、寝ているとは言えないので NoAnswer
+        print(f"注意: 答えない kitty の中は見ていない: {', '.join(silent)}", file=sys.stderr)
     e = rost["sessions"].get(role)
     if e is None:
         die(f"{role} は名簿に無い（claude-roster show で見る）", 3)
@@ -2136,7 +2219,7 @@ def cmd_status(args, view, conf):
     rost = load_roster()
     if rost is None:
         die("名簿が無い（先に claude-roster save）")
-    sock, data = find_kitty(args.to, rost["left"], rost["sessions"].keys())
+    sock, data = find_kitty(args.to, rost["left"], rost)
     now_r = current_roster(sock, data, rost["left"], conf, view.get("leads") or ()) if sock else None
     age = time.time() - rost["saved_at"]
     print(f"名簿: {time.strftime('%F %T', time.localtime(rost['saved_at']))}（{age / 60:.0f} 分前）"
@@ -2391,7 +2474,7 @@ def cmd_reboot(args, view, conf):
     if not methods:
         die("切り離して動かす手段が無い（systemd-run も fork も使えない）。kitty を終わらせると続きを行えない", 3)
     old = load_roster()
-    sock, data = find_kitty(args.to, left, (old or {}).get("sessions", {}).keys())
+    sock, data = find_kitty(args.to, left, old)
     if sock is None:
         die("対象の kitty が無い（kitty ごと開くのは claude-roster restore）")
     from core import kitty_pid_from_socket
@@ -2828,12 +2911,13 @@ class RebootWorker(Worker):
         if guard_running(view["guard"]):
             return self.abort("保護するプロセス（view.guard。全画面のアプリなど）が動いている")
         sock, kpid = plan["socket"], plan["kitty_pid"]
-        self.before_socks = {s for s, _ in kitties()} | {sock}
+        # 中は聞かない（答えない kitty を落とすと、あとで起動し直した kitty と取り違える）
+        self.before_socks = set(live_kitty_sockets(ENV)) | {sock}
         if not RB.kitty_quit_ok(plan["kitty_start"], start_time(kpid)):
             self.say("kitty はもういない（誰かが終わらせた）。名簿から戻す")
             self.stop_started = self.killed_kitty = True
             return self.restore_and_check(view, conf, self.rost)
-        data = ls(sock)
+        data = ls_quiet(sock)
         if data is None:
             return self.abort("kitty は動いているが kitten @ ls に答えない")
         # 全員が idle か（--wait 秒まで待つ）。呼んだ claude も、もう数える
@@ -2845,7 +2929,7 @@ class RebootWorker(Worker):
             if not busy or time.monotonic() >= deadline:
                 break
             time.sleep(1.0)
-            data = ls(sock) or data
+            data = ls_quiet(sock) or data
         if busy and not plan.get("force"):
             return self.abort("idle でない claude がいる: " + "、".join(busy))
         self.rlock = roster_lock()
@@ -2882,7 +2966,7 @@ class RebootWorker(Worker):
                 self.next_files.append(nxt)
         # 止める直前にもう一度（restart と同じ）: 保存と指示の書き込みのあいだに動き出していないか、保護するプロセスは無いか
         self.test_point("before-recheck")
-        now_data = ls(sock)
+        now_data = ls_quiet(sock)
         if now_data is None:
             return self.abort("止める直前に kitten @ ls に答えなくなった")
         again = reboot_busy(reboot_panes(now_data)[0])
@@ -3029,7 +3113,7 @@ class RebootWorker(Worker):
     def wait_new_kitty(self, exclude, left, expect):
         deadline = time.monotonic() + envf("CLAUDE_ROSTER_REBOOT_NEW_KITTY_WAIT", 60)
         while True:
-            hits = [s for s, d in kitties() if s not in exclude and (left in roles_in(d) or set(expect) & roles_in(d))]
+            hits = [s for s, d in kitties(skip=exclude)[0] if left in roles_in(d) or set(expect) & roles_in(d)]
             if len(hits) == 1:
                 self.say(f"起動した kitty が現れた: {hits[0]}")
                 return hits[0]
@@ -3039,9 +3123,10 @@ class RebootWorker(Worker):
 
     def check(self, rost, expect, main, view, exclude, arranged=None):
         left = rost["left"]
-        hits = [(s, d) for s, d in kitties() if s not in exclude and (left in roles_in(d) or set(expect) & roles_in(d))]
+        ks, silent = kitties(skip=exclude)
+        hits = [(s, d) for s, d in ks if left in roles_in(d) or set(expect) & roles_in(d)]
         if len(hits) != 1:
-            why = "kitty が無い" if not hits else "起動し直した kitty が 2 つある"
+            why = ("kitty が答えない" if silent else "kitty が無い") if not hits else "起動し直した kitty が 2 つある"
             return [], [(r, why) for r in expect], None
         data = hits[0][1]
         panes, _ = reboot_panes(data)
@@ -3152,9 +3237,15 @@ def main(argv=None):
             die("名簿が無い")
         show(rost)
         return 0
-    return {"save": cmd_save, "restore": cmd_restore, "restart": cmd_restart, "status": cmd_status,
-            "sleep": cmd_sleep, "wake": cmd_wake, "fork": cmd_fork, "new": cmd_new, "rename": cmd_rename, "forget": cmd_forget,
-            "reboot": cmd_reboot}[args.cmd](args, view, conf)
+    cmd = {"save": cmd_save, "restore": cmd_restore, "restart": cmd_restart, "status": cmd_status,
+           "sleep": cmd_sleep, "wake": cmd_wake, "fork": cmd_fork, "new": cmd_new, "rename": cmd_rename, "forget": cmd_forget,
+           "reboot": cmd_reboot}[args.cmd]
+    try:
+        return cmd(args, view, conf)
+    except NoAnswer as e:
+        # ls は見るだけなので、そこで止まれば何もしていない（変えたあとの ls は、それぞれの所で受けている）
+        die(f"{e}" + ("" if e.verb == "ls" else
+                      "。頼んだことは済んだかもしれないので、claude-roster status とペインを見てから打ち直す"))
 
 
 if __name__ == "__main__":
