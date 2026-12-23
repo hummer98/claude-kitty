@@ -2342,6 +2342,13 @@ class Overlay(unittest.TestCase):
         tab = self._tab([{"id": 1, "window_ids": [8, 9]}], [{"id": 8, "user_vars": {}}, {"id": 9, "user_vars": {}}])
         self.assertEqual(overlay_ids(tab), {9})
 
+    def test_group_without_role_overlay_first(self):
+        # role の無いペイン（作業用のターミナル）に重ねた overlay が group の先頭に来ても、先に出来た（id の小さい）方が本体
+        from view import base_window, overlay_ids
+        tab = self._tab([{"id": 1, "window_ids": [12, 9, 8]}], [{"id": 12}, {"id": 9}, {"id": 8, "user_vars": {}}])
+        self.assertEqual(overlay_ids(tab), {9, 12})
+        self.assertEqual(base_window(tab, 12), 8)
+
     def test_group_with_two_roles_keeps_first(self):
         from view import overlay_ids
         tab = self._tab([{"id": 1, "window_ids": [8, 9]}],

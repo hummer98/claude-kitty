@@ -334,6 +334,18 @@ class Build(unittest.TestCase):
         self.assertNotIn("rows_unread", new["tabs"][0])
         self.assertEqual(R.carry_over(new, built(), 200.0, 3600)["tabs"][0]["rows"], [["a", "b"], ["c", "d"]])
 
+    def test_terminal_not_in_roster(self):
+        # 統括のタブに作業用のターミナル（role の無いペイン 8）があっても、名簿は無いときと同じ（claude-view だけが並べる）
+        ls = fake_ls()
+        main = ls[0]["tabs"][1]
+        main["windows"].append(win(8, None, [proc(108, "bash")]))
+        main["groups"].append({"id": 8, "windows": [8]})
+        state = main["layout_state"]
+        state["all_windows"]["window_groups"].append({"id": 8, "window_ids": [8]})
+        state["pairs"]["two"] = dict(state["pairs"]["two"], two={"horizontal": False, "one": 4, "two": 8})
+        r = R.build_roster(ls, fake_sessions(), "lead", tab_pane_fraction, now=100.0)
+        self.assertEqual(r, built())
+
     def test_tab_mark_stripped(self):
         ls = fake_ls()
         ls[0]["tabs"][0]["title"] = "● standby"

@@ -23,7 +23,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "lib"))
 from geometry import split_rects, tab_pane_fraction  # noqa: E402
-from view import lead_notes, lead_of_roles, plan, tab_lead, tab_plan, tab_rows  # noqa: E402
+from view import (Terminal, arrange, fold_terminals, keep_terminals, lead_notes, lead_of_roles, plan,  # noqa: E402
+                  read_rows, remove_role, tab_lead, tab_plan, tab_rows, terminals, without_terminals)
 
 VIEW = ROOT / "bin" / "claude-view"
 WORK = "claude-view-work"
@@ -35,6 +36,12 @@ a = sys.argv[1:]
 st = json.load(open(state_path))
 cmd = [x for i, x in enumerate(a) if x != "@" and x != "--to" and (i == 0 or a[i - 1] != "--to")]
 open(calls_path, "a").write(json.dumps(cmd) + "\n")
+if st.get("close_at") and cmd[:1] == [st["close_at"]["op"]]:
+    # その種類の操作の n 回目が届く直前に、利用者がペイン wid を閉じた
+    st["close_at"]["n"] -= 1
+    close_now = st["close_at"]["wid"] if st["close_at"]["n"] == 0 else None
+else:
+    close_now = None
 if st.get("fail_on") and st["fail_on"] in cmd:
     sys.exit(1)
 if st.get("fail_nth") and cmd[:1] == [st["fail_nth"][0]]:
@@ -91,11 +98,24 @@ def tab_of(wid):
 def front_tab():
     return next(t for t in st["tabs"] if t["id"] == st["active_tab"])
 
+def close(wid):
+    t = tab_of(wid)
+    t["tree"] = prune(t["tree"], wid)
+    if t["active"] == wid:
+        t["active"] = (leaves(t["tree"]) or [None])[0]
+
+if close_now is not None:
+    close(close_now)
+    st["close_at"] = None
+    json.dump(st, open(state_path, "w"))  # このあとの操作が失敗しても、閉じたことは残る
+
 if cmd[:1] == ["ls"]:
     tabs = []
     for t in st["tabs"]:
         ids = leaves(t["tree"])
         groups = [{"id": g, "windows": [g] + st["overlays"].get(str(g), [])} for g in ids]
+        if st.get("overlay_first"):  # kitty 0.51 で計測した並び（overlay が group の先頭に来る）
+            groups = [{"id": g["id"], "windows": g["windows"][::-1]} for g in groups]
         ls_state = {"class": t["layout"].capitalize(),
                     "all_windows": {"window_groups": [{"id": g["id"], "window_ids": g["windows"]} for g in groups]}}
         if t["layout"] == "splits":
@@ -127,6 +147,15 @@ if cmd[:1] == ["ls"]:
         dest = next(t for t in st["tabs"] if t["id"] == mv["to"])
         dest["tree"] = mv["wid"] if dest["tree"] is None else {"bias": 0.25, "one": mv["wid"], "two": dest["tree"]}
         st["move_after_ls"] = None
+    if st.get("close_after_ls") and st["ls_count"] == st["close_after_ls"]["n"]:
+        close(st["close_after_ls"]["wid"])  # ロックを待つ間に閉じた
+    op = st.get("open_after_ls")
+    if op and st["ls_count"] == op["n"]:
+        # ロックを待つ間に、beside のペインを割って wid が出た
+        t = tab_of(op["beside"])
+        t["tree"] = replace(t["tree"], op["beside"], {"horizontal": op.get("horizontal", True),
+                                                      "one": op["beside"], "two": op["wid"]})
+        t["active"] = op["wid"]
 elif cmd[:1] == ["set-tab-title"]:
     t = next(t for t in st["tabs"] if t["id"] == int(arg("--match").split(":")[1]))
     t["title"] = cmd[-1]
@@ -888,22 +917,22 @@ class EqualizeLeads(TabHarness):
         self.assertEqual(self.st()["focused"], 23)
 
 
-    # role の無いペインがあれば、何も送る前に止める（tall でも splits に戻さない）
-    def test_roleless_pane_in_lead_tab_stops_before_any_op(self):
+    # role の無いペイン（作業用のターミナル）があっても、中止せずに 1 枠として並べる（tall なら splits に戻してから）
+    def test_roleless_pane_in_lead_tab_is_arranged(self):
         for layout in ("splits", "tall"):
             with self.subTest(layout=layout):
                 self.set_leads_state(proj_layout=layout)
                 st = self.st(); del st["roles"]["24"]; self.state.write_text(json.dumps(st))
                 self.calls.unlink(missing_ok=True)
-                (self.d / "run" / "claude-view" / "errors.log").unlink(missing_ok=True)
                 r = self.run_view("equalize", "--balance", "--window", "23")
-                self.assertEqual(r.returncode, 1, r.stderr)
-                self.assertIn("このタブ（proj）に role の無いペインがある", r.stderr)
-                self.assertIn("統括 proj-main", r.stderr)
-                self.assertIn("role の無いペイン", self.errors())
-                self.assertEqual(self.changes(), [])
-                self.assertEqual(self.tab(2)["layout"], layout)
-                self.assertEqual(self.tab(2)["tree"], PROJ_TREE)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(self.errors(), "")
+                self.assertEqual(self.tab(2)["layout"], "splits")
+                tree = self.right_rows()
+                self.assertEqual([[g for g, *_ in row] for row in rows_of(tree["two"])], [[22, 23], [24, 25]])
+                self.assert_equal_rows(tree["two"], [2, 2])
+                self.assert_others_untouched()
+                self.assertEqual(self.st()["focused"], 23)
 
     # 途中で失敗しても、ペインを戻し、入力先を押したペインへ戻し、「●」を付け直す
     def test_failure_restores_focus_and_marks(self):
@@ -1019,6 +1048,287 @@ class EqualizeLeads(TabHarness):
         self.assertEqual(self.tab(2)["tree"], PROJ_TREE)
 
 
+# 統括のタブに、role の無いペイン 50（利用者が作業用に出したターミナル）がいる形。上段の右端
+TERM_TREE = {"bias": 0.3, "one": 1,
+             "two": {"horizontal": False, "bias": 0.7,
+                     "one": {"bias": 0.2, "one": 2, "two": {"one": 3, "two": 50}}, "two": 4}}
+# dev-a を上下に割って出した形（50 の上端は、1 段目と 2 段目の間）
+SPLIT_TREE = {"bias": 0.33, "one": 1,
+              "two": {"horizontal": False,
+                      "one": {"one": {"horizontal": False, "one": 2, "two": 50}, "two": 3}, "two": 4}}
+
+
+class ArrangeTerminal(TabHarness):
+    """統括のタブに作業用のターミナル（role の無いペイン）があっても、1 枠として並べて残す。
+
+    利用者の要望「再レイアウト時にターミナル(claude-codeではない）があってもレイアウトはしてほしい」。
+    """
+
+    LAST_LS = 1  # ロックを待つ直前の ls が何回目か（そのあとに閉じた・出たものを、ロックのあとの ls で見る）
+
+    def setUp(self):
+        super().setUp()
+        self.write_conf()
+        self.set_term()
+
+    def write_conf(self, **view):
+        self.conf.write_text(json.dumps({"view": dict({"guard": [], "left": "lead",
+                                                       "restore": [["dev-a"], ["dev-b"]]}, **view)}))
+
+    def set_term(self, tree=TERM_TREE, active=1, standby=None, **extra):
+        self.calls.unlink(missing_ok=True)
+        self.set_state(tree=standby or {"one": 11, "two": 12}, active=11, main_tree=tree, active_tab=1, **extra)
+        st = self.st()
+        st["tabs"][0]["active"] = st["focused"] = active
+        self.state.write_text(json.dumps(st))
+
+    def right(self):
+        """統括が左の列の縦 100% で、右側が等分であることを見て、右側の段（window id）を返す。"""
+        tree = self.tab(1)["tree"]
+        self.assertEqual(tree["one"], 1)
+        self.assertTrue(tree.get("horizontal", True))
+        rows = [[g for g, *_ in row] for row in rows_of(tree["two"])]
+        self.assert_equal_rows(tree["two"], [len(r) for r in rows])
+        self.assertAlmostEqual(tree["bias"], 1 / (max(map(len, rows)) + 1), delta=0.011)
+        return rows
+
+    def assert_ok(self, r, rows=None):
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+        got = self.right()
+        if rows is not None:
+            self.assertEqual(got, rows)
+        self.assertNotIn(WORK, [t["title"] for t in self.st()["tabs"]])
+        # ターミナルは、途中でも standby へ下げない（途中で止まると名簿の外の standby に残るため）
+        for c in self.changes():
+            if "standby" in c:
+                self.assertNotIn("id:50", c)
+        flat = json.dumps(self.changes())
+        for bad in ("close-window", "close-tab", "send-text", "send-key", "set-user-vars"):
+            self.assertNotIn(bad, flat)
+
+    # --- 1・2: equalize ---
+
+    def test_equalize_keeps_terminal_in_its_row(self):
+        self.assert_ok(self.run_view("equalize"), [[2, 3, 50], [4]])
+        self.assertEqual((self.st()["focused"], self.st()["active_tab"]), (1, 1))
+        # もう一度打っても同じ
+        self.assert_ok(self.run_view("equalize"), [[2, 3, 50], [4]])
+
+    def test_balance_counts_terminal(self):
+        r = self.run_view("equalize", "--balance")
+        self.assert_ok(r, [[2, 3], [50, 4]])
+        self.assertIn("段の人数をそろえた: dev-a,dev-b/#50,dev-c", r.stdout)
+
+    def test_balance_cuts_to_max_rows(self):
+        # 担当だけの段が 3 つあるときは、ターミナルをたたんだあと、--balance が今までどおり上限の段に切り直す
+        tree = {"one": 1, "two": {"horizontal": False, "one": 2, "two": {
+            "horizontal": False, "one": 3, "two": {"horizontal": False, "one": 50, "two": 4}}}}
+        self.set_term(tree)
+        self.assert_ok(self.run_view("equalize", "--balance"), [[2, 3], [50, 4]])
+
+    # --- 3・4: どの操作でも統括のタブに残り、ほかのタブのターミナルは動かない ---
+
+    def test_every_command_keeps_terminal(self):
+        cases = [
+            (["focus", "dev-a"], [[2, 50]]),
+            (["focus", "w-a"], [[11, 50]]),
+            (["pair", "dev-a", "dev-b"], [[2, 50], [3]]),
+            (["restore"], [[2, 50], [3]]),
+            (["rows", "dev-c,dev-b/dev-a"], [[4, 3, 50], [2]]),
+            (["add", "w-a"], [[2, 3, 50], [4, 11]]),
+            (["add", "w-a", "--row", "0"], [[2, 3, 50, 11], [4]]),
+            (["remove", "dev-b"], [[2, 50], [4]]),
+            (["swap", "dev-a", "dev-c"], [[4, 3, 50], [2]]),
+            (["swap", "dev-a", "w-a"], [[11, 3, 50], [4]]),
+            (["equalize"], [[2, 3, 50], [4]]),
+            (["all"], None),
+        ]
+        for args, rows in cases:
+            with self.subTest(args=args):
+                # 60 は standby にいる別のターミナル
+                self.set_term(standby={"one": {"one": 11, "two": 12}, "two": 60})
+                self.assert_ok(self.run_view(*args), rows)
+                self.assertIn(50, self.windows_of(1))
+                self.assertIn(60, self.windows_of(2))
+                self.assertNotIn("id:60", json.dumps(self.changes()))
+
+    def test_terminal_in_lower_row_stays_low(self):
+        tree = {"one": 1, "two": {"horizontal": False, "one": {"one": 2, "two": 3}, "two": {"one": 50, "two": 4}}}
+        self.set_term(tree)
+        self.assert_ok(self.run_view("pair", "dev-c", "dev-a"), [[4], [2, 50]])
+        self.set_term(tree)
+        self.assert_ok(self.run_view("focus", "dev-a"), [[2, 50]])  # その段が無ければ最後の段
+
+    def test_name_of_terminal_cannot_be_written(self):
+        # 文に出る名前（#50）は役割の名前ではない: 書いても見つからない
+        for args in (["focus", "#50"], ["add", "#50"], ["swap", "dev-a", "#50"], ["rows", "dev-a/#50"], ["focus", "50"]):
+            with self.subTest(args=args):
+                self.set_term()
+                r = self.run_view(*args)
+                self.assertEqual(r.returncode, 1)
+                self.assertIn("kitty に見つからない", r.stderr)
+                self.assertEqual(self.changes(), [])
+
+    def test_role_that_looks_like_terminal_name(self):
+        # 本物の役割が #50 でも、ターミナル 50 と取り違えない
+        self.set_term()
+        st = self.st(); st["roles"]["4"] = "#50"; self.state.write_text(json.dumps(st))
+        self.assert_ok(self.run_view("focus", "#50"), [[4, 50]])
+        self.assertEqual(self.windows_of(2), [2, 3, 11, 12])
+
+    def test_status_unchanged(self):
+        r = self.run_view("status")
+        self.assertEqual(r.stdout.splitlines()[0], "main *: lead, dev-a, dev-b, 50, dev-c")
+
+    # --- 14: 右側がターミナルだけ ---
+
+    def test_only_terminals_on_the_right(self):
+        for args in (["equalize"], ["equalize", "--balance"]):
+            with self.subTest(args=args):
+                self.set_term({"bias": 0.8, "one": 1, "two": 50})
+                self.assert_ok(self.run_view(*args), [[50]])
+        self.set_term({"bias": 0.8, "one": 1, "two": {"horizontal": False, "one": 2, "two": 50}})
+        self.assert_ok(self.run_view("remove", "dev-a"), [[50]])
+        self.assertIn(2, self.windows_of(2))
+        # 段が 1 つも残らなければ、ターミナルは新しい段 1 つにまとめる
+        self.set_term({"one": 1, "two": {"horizontal": False, "one": {"one": 2, "two": 50}, "two": {"one": 3, "two": 51}}})
+        self.assert_ok(self.run_view("rows", ""), [[50, 51]])
+
+    # --- 5: 上下に割って出したターミナル ---
+
+    def test_split_below_folds_into_row_above(self):
+        for args, rows in ((["equalize"], [[2, 3, 50], [4]]), (["equalize", "--balance"], [[2, 3], [50, 4]]),
+                           (["add", "w-a"], [[2, 3, 50], [4, 11]]), (["swap", "dev-a", "dev-c"], [[4, 3, 50], [2]])):
+            with self.subTest(args=args):
+                self.set_term(SPLIT_TREE)
+                self.assert_ok(self.run_view(*args), rows)
+
+    def test_split_below_without_max_rows_keeps_row(self):
+        self.write_conf(max_rows=None)
+        self.set_term(SPLIT_TREE)
+        self.assert_ok(self.run_view("equalize"), [[2, 3], [50], [4]])
+
+    # --- 6: 統括の列に入ったターミナル ---
+
+    def test_terminal_in_left_column_returns_to_rows(self):
+        for horizontal in (True, False):
+            for args, rows in ((["equalize"], [[2, 3], [4, 50]]), (["equalize", "--balance"], [[2, 3], [4, 50]])):
+                with self.subTest(args=args, horizontal=horizontal):
+                    self.set_term(dict(MAIN_TREE, one={"horizontal": horizontal, "one": 1, "two": 50}))
+                    r = self.run_view(*args)
+                    self.assert_ok(r, rows)
+                    self.assertIn("統括の列に入っていたペインを段に戻した: #50", r.stdout)
+
+    # --- 7: ロックを待つ間に閉じた・出た ---
+
+    def test_terminal_closed_while_waiting(self):
+        self.set_term(close_after_ls={"n": self.LAST_LS, "wid": 50})
+        self.assert_ok(self.run_view("equalize"), [[2, 3], [4]])
+
+    def test_pressed_terminal_closed_while_waiting(self):
+        self.set_term(active=50, close_after_ls={"n": 2, "wid": 50})
+        self.assert_ok(self.run_view("equalize", "--window", "50"), [[2, 3], [4]])
+        self.assertEqual((self.st()["focused"], self.st()["active_tab"]), (1, 1))  # 押したペインが無いので統括へ
+
+    def test_terminal_opened_while_waiting(self):
+        self.set_term(MAIN_TREE, open_after_ls={"n": self.LAST_LS, "wid": 50, "beside": 4})
+        self.assert_ok(self.run_view("equalize"), [[2, 3], [4, 50]])
+        self.set_term(MAIN_TREE, open_after_ls={"n": self.LAST_LS, "wid": 50, "beside": 2, "horizontal": False})
+        self.assert_ok(self.run_view("equalize", "--balance"), [[2, 3], [50, 4]])
+        # 1 つ閉じて 1 つ出た
+        self.set_term(close_after_ls={"n": self.LAST_LS, "wid": 50}, open_after_ls={"n": self.LAST_LS, "wid": 51, "beside": 4})
+        self.assert_ok(self.run_view("equalize"), [[2, 3], [4, 51]])
+
+    # --- 8: 途中の失敗（view.left のタブ） ---
+
+    def assert_terminals_home(self, wids):
+        for w in wids:
+            self.assertIn(w, self.windows_of(1))
+        self.assertNotIn(WORK, [t["title"] for t in self.st()["tabs"]])
+
+    def test_failure_brings_terminals_back(self):
+        two = {"one": 1, "two": {"horizontal": False, "one": {"one": 2, "two": 50}, "two": {"one": 4, "two": 51}}}
+        for extra in ({"fail_on": "bias"}, {"fail_on": "rotate"},
+                      *({"fail_nth": ["detach-window", n]} for n in (1, 3, 5, 8))):
+            for pressed in (None, 50):
+                with self.subTest(extra=extra, pressed=pressed):
+                    self.set_term(two, active=50, **json.loads(json.dumps(extra)))
+                    r = self.run_view("equalize", *(["--window", str(pressed)] if pressed else []))
+                    self.assertEqual(r.returncode, 1)
+                    self.assert_terminals_home([50, 51])
+                    self.assertEqual((self.st()["focused"], self.st()["active_tab"]), (pressed or 1, 1))
+
+    def test_terminal_closed_during_ops_leaves_no_other_behind(self):
+        two = {"one": 1, "two": {"horizontal": False, "one": {"one": 2, "two": 50}, "two": {"one": 4, "two": 51}}}
+        for n in range(1, 5):  # 移す前（stash・park の 4 回のうち）に 50 か 51 が閉じる
+            for gone, left in ((50, 51), (51, 50)):
+                with self.subTest(n=n, gone=gone):
+                    self.set_term(two, close_at={"op": "detach-window", "n": n, "wid": gone})
+                    r = self.run_view("equalize")
+                    self.assertNotEqual(r.returncode, 0)
+                    self.assert_terminals_home([left])
+                    self.assertEqual(self.st()["active_tab"], 1)
+
+    # --- 10: overlay・pinned・入力先 ---
+
+    def test_overlay_on_terminal(self):
+        for first in (False, True):
+            with self.subTest(overlay_first=first):
+                self.set_term(overlays={"50": [90, 91]}, overlay_first=first, active=50)
+                r = self.run_view("equalize", "--window", "91")
+                self.assert_ok(r, [[2, 3, 50], [4]])
+                self.assertEqual(self.st()["focused"], 91)
+                self.assertNotIn("id:90", json.dumps(self.changes()))
+
+    def test_pinned_first_and_pressed_terminal(self):
+        self.write_conf(pinned=["dev-b"])
+        self.set_term(active=50)
+        r = self.run_view("equalize", "--balance", "--window", "50")
+        self.assert_ok(r, [[3, 2], [50, 4]])
+        self.assertEqual(self.changes()[-1], ["focus-window", "--match", "id:50"])
+        self.assertEqual((self.st()["focused"], self.st()["active_tab"]), (50, 1))
+        self.set_term(active=50)
+        self.assert_ok(self.run_view("focus", "dev-a"), [[3, 2, 50]])
+
+    # --- 11: ターミナルの無いタブは今と同じ ---
+
+    def test_no_terminal_same_ops(self):
+        self.set_term(MAIN_TREE)
+        self.assert_ok(self.run_view("equalize"), [[2, 3], [4]])
+        want = []
+        ids = {"lead": 1, "dev-a": 2, "dev-b": 3, "dev-c": 4}
+        for op in plan("lead", [["dev-a", "dev-b"], ["dev-c"]], ["lead", "dev-a", "dev-b", "dev-c"]):
+            m = ["--match", f"id:{ids.get(op[1])}"] if len(op) > 1 else []
+            want.append({"park": lambda: ["detach-window", *m, "--target-tab", "@title", "--tab-title", "standby",
+                                          "--create-if-missing", "--stay-in-tab"],
+                         "bring": lambda: ["detach-window", *m, "--target-tab", "id:1"],
+                         "focus": lambda: ["focus-window", *m],
+                         "rotate": lambda: ["action", "layout_action", "rotate"],
+                         "bias": lambda: ["action", "layout_action", "bias", str(op[1])]}[op[0]]())
+        self.assertEqual(self.changes(), want)
+
+
+class LeadsTerminal(ArrangeTerminal):
+    """同じことを view.leads のタブで（--window だけがこの道を通る）。main のタブの統括を view.leads の役にして試す。"""
+
+    LAST_LS = 2
+
+    def write_conf(self, **view):
+        super().write_conf(**dict({"left": "boss", "leads": ["lead"]}, **view))
+
+    def run_view(self, *args, **env):
+        if args[0] == "equalize" and "--window" not in args:
+            args = (*args, "--window", "1")
+        elif args[0] != "equalize":
+            args = ("--left", "lead", *args)
+        return super().run_view(*args, **env)
+
+    # pinned は leads のタブでは使わない。操作の列は test_lead_tab_dry_run_is_plan_with_stash が見る
+    test_pinned_first_and_pressed_terminal = None
+    test_no_terminal_same_ops = None
+
+
 class EqualizeTabPure(unittest.TestCase):
     def test_tab_plan(self):
         self.assertEqual(tab_plan([]), [])
@@ -1062,6 +1372,64 @@ class EqualizeTabPure(unittest.TestCase):
                "groups": [{"id": i, "windows": [i]} for i in (11, 12, 13, 14, 15, 16)],
                "windows": [{"id": i} for i in (11, 12, 13, 14, 15, 16)]}
         self.assertEqual(tab_rows(tab, tab_pane_fraction), [[11, 12], [13], [14], [15, 16]])
+
+    # --- ターミナル（role の無いペイン）の段の処理 ---
+
+    def test_fold_terminals(self):
+        t, u = Terminal(50), Terminal(51)
+        self.assertEqual(fold_terminals([["a", "b"], [t], ["c"]], 2), [["a", "b", t], ["c"]])
+        self.assertEqual(fold_terminals([["a"], ["c"], [t]], 2), [["a"], ["c", t]])
+        self.assertEqual(fold_terminals([[t], ["a"], ["c"]], 2), [[t, "a"], ["c"]])   # 1 段目なら下の段の左端
+        self.assertEqual(fold_terminals([["a"], [t], ["c"], [u]], 2), [["a", t], ["c", u]])
+        self.assertEqual(fold_terminals([["a"], [t]], 2), [["a"], [t]])                # 上限を超えなければそのまま
+        self.assertEqual(fold_terminals([["a"], [t], ["c"]], None), [["a"], [t], ["c"]])
+        self.assertEqual(fold_terminals([["a"], ["b"], ["c", t]], 2), [["a"], ["b"], ["c", t]])  # 担当の段は変えない
+        self.assertEqual(fold_terminals([[t]], 1), [[t]])
+        self.assertEqual(fold_terminals([], 2), [])
+
+    def test_keep_terminals(self):
+        t, u = Terminal(50), Terminal(51)
+        now = [["a", t], ["b", u]]
+        self.assertEqual(keep_terminals([["b"]], now), [["b", t, u]])
+        self.assertEqual(keep_terminals([["b"], ["a"]], now), [["b", t], ["a", u]])
+        self.assertEqual(keep_terminals([], now), [[t, u]])
+        self.assertEqual(keep_terminals(now, now), now)
+        self.assertEqual(keep_terminals([["a"]], [["a"]]), [["a"]])
+
+    def test_arrange_order(self):
+        # たたむ → 操作 → 残す → pinned → balance の順
+        t = Terminal(50)
+        got = arrange([["a", "b"], [t], ["c", "p"]], lambda now: remove_role(now, "a"), ["p"], 2, True)
+        self.assertEqual(got.picked, [["b", t], ["c", "p"]])
+        self.assertEqual(got.pinned, [["p", "b", t], ["c"]])
+        self.assertEqual(got.rows, [["p", "b"], [t, "c"]])
+
+    def test_arrange_puts_strays_after_folding(self):
+        # 担当 s が統括の列に、ターミナルが段と段の間にいる: s をターミナルだけの段に入れて 3 段にしない
+        t = Terminal(50)
+        got = arrange([["a", "b"], [t], ["c"]], lambda now: now, max_rows=2, strays=["s"])
+        self.assertEqual(got.rows, [["a", "b", t], ["c", "s"]])
+        self.assertEqual(arrange([], lambda now: now, max_rows=2, strays=[t]).rows, [[t]])
+
+    def test_terminal_is_not_a_role_name(self):
+        self.assertEqual(str(Terminal(50)), "#50")
+        self.assertNotEqual(Terminal(50), "#50")
+        self.assertEqual(Terminal(50), Terminal(50))
+        self.assertEqual(len({Terminal(50), "#50", Terminal(50)}), 2)
+        self.assertEqual(without_terminals([["a", Terminal(50)], [Terminal(51)]]), [["a"]])
+        self.assertEqual(without_terminals([["a", Terminal(50)], [Terminal(51)]], keep={Terminal(51)}),
+                         [["a"], [Terminal(51)]])
+
+    def test_read_rows_needs_names_for_terminals(self):
+        # 名簿（claude-roster）は対応表を渡さないので、ターミナルを読まない
+        tab = {"windows": [{"id": 1, "user_vars": {"role": "lead"}}, {"id": 2, "user_vars": {"role": "a"}},
+                           {"id": 50, "user_vars": {}}, {"id": 51}]}
+        place = {1: (0, 0, .5, 1), 2: (.5, 0, .5, .5), 50: (.5, .5, .25, .5), 51: (.75, .5, .25, .5)}
+        fraction = lambda _tab, wid: place[wid]  # noqa: E731
+        self.assertEqual(read_rows(tab, "lead", fraction), ([["a"]], []))
+        self.assertEqual(terminals(tab), {50: Terminal(50), 51: Terminal(51)})
+        self.assertEqual(read_rows(tab, "lead", fraction, names=terminals(tab))[0],
+                         [["a"], [Terminal(50), Terminal(51)]])
 
 
 if __name__ == "__main__":
