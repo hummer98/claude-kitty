@@ -51,6 +51,7 @@ import argparse
 import fcntl
 import json
 import os
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -201,7 +202,7 @@ def execute(sock, ops, main_tab_id, roles, dry):
             # kitty 0.51 の rc には入力先にせずに移す手段が無い（WindowList.add_window の make_active）ので、すぐ続けて送る
             kitten(sock, "action", "--match", f"id:{op[1]}", "nth_window", "-1")
         elif kind == "stash":
-            # 統括のいないタブを並べ直す間だけ、作業用のタブへ移す。standby タブそのものを並べ直すこともあるので、
+            # 並べ直す間だけ、作業用のタブへ移す（統括のいないタブと view.leads のタブの全員、統括のタブのターミナル）。standby タブそのものを並べ直すこともあるので、
             # standby とは別の題にする（同じ題だと移らず、組み直しが崩れる）。全員を戻すと空になって kitty が消す
             kitten(sock, "detach-window", "--match", f"id:{roles[op[1]]}", "--target-tab", "@title",
                    "--tab-title", WORK_TAB, "--create-if-missing", "--stay-in-tab")
@@ -354,7 +355,9 @@ def check_lead_tab(osw_list, lead, pressed, tab_id):
     """leads の道で、ロックを待つ間に統括（lead）か押したペインが別のタブへ移っていたら、何も送らずに止める。
 
     統括のタブ・押したペインのタブ・最初に読んだタブ（tab_id）が同じであること。移った先のタブへ goto-layout や
-    detach-window が効いて、押していないタブを動かさないため。押したペイン（作業用のターミナル）が閉じていたら、統括だけを見る。
+    detach-window が効いて、押していないタブを動かさないため。押したペインが閉じていたら、統括だけを見る: 作業用の
+    ターミナルなら外して並べ直す。担当なら、閉じたことはここでは止めず、run_main・run_stack の validate が
+    「kitty に見つからない」で止める（tall から戻す前に閉じていれば、読み直した段組みに初めからいない）。
     """
     where = role_map(osw_list).get(lead)
     now = (tab_of_window(osw_list, pressed) if pressed is not None else None) or (where[1] if where else None)
@@ -520,24 +523,54 @@ def run_main(sock, args, conf, pressed=None, view_left=None, lead_tab_id=None):
     # 並べ替えたあとに付け直す（その間は hook に付けさせない）
     d = state_dir()
     kit = Kitten(KITTEN, sock)
-    with state_lock(d, timeout=5.0):
-        refresh_marks(kit, d, marks_left, clear=True)
-        if view_left is None and not stashed:
-            execute(sock, ops, main_tab["id"], roles, False)
-            refresh_marks(kit, d, marks_left)
-        else:
-            try:
+    try:
+        with state_lock(d, timeout=5.0):
+            refresh_marks(kit, d, marks_left, clear=True)
+            if view_left is None and not stashed:
                 execute(sock, ops, main_tab["id"], roles, False)
-            finally:
-                # 途中で失敗しても、作業用のタブに移したペインを元のタブへ戻し、入力先を押したペイン（無ければ統括）へ戻し、
-                # 外した「●」を付け直す（run_tab と同じ扱い）
-                bring_back(sock, stashed, main_tab["id"])
-                kitten(sock, "focus-window", "--match", f"id:{back_to}", check=False)
+                refresh_marks(kit, d, marks_left)
+            else:
                 try:
-                    refresh_marks(kit, d, marks_left)
-                except Exception as e:  # 付け直しの失敗で、元の失敗（die の終了コード）を隠さない
-                    log_error(f"タブの題の「●」を付け直せなかった: {type(e).__name__}: {e}")
+                    execute(sock, ops, main_tab["id"], roles, False)
+                finally:
+                    # 途中で失敗しても、作業用のタブに移したペインを元のタブへ戻し、入力先を押したペイン（無ければ統括）へ
+                    # 戻し、外した「●」を付け直す（run_tab と同じ扱い）
+                    bring_back(sock, stashed, main_tab["id"])
+                    kitten(sock, "focus-window", "--match", f"id:{back_to}", check=False)
+                    try:
+                        refresh_marks(kit, d, marks_left)
+                    except Exception as e:  # 付け直しの失敗で、元の失敗（die の終了コード）を隠さない
+                        log_error(f"タブの題の「●」を付け直せなかった: {type(e).__name__}: {e}")
+    except SystemExit:
+        if view_left is None:  # view.leads のタブの担当は、作業用のタブから戻してある
+            note_left_out(sock, args, without_terminals(rows))
+        raise
     status(sock)
+
+
+def note_left_out(sock, args, rows):
+    """並べ替えの途中で失敗したとき、統括のタブに戻れなかった担当がいれば、しようとしていた段組みに戻す命令を知らせる。
+
+    rows は操作のあとの段組み（ターミナルは抜いたもの。役割の名前で書けず、命令を打てばひとりでに残る）。equalize では
+    standby に下げた担当を引き戻せない（いま統括のタブにいるペインだけを並べる）し、all は初めから standby にいた担当まで
+    出すので、rows で書く。閉じた担当は外す（書くと「kitty に見つからない」で断られ、ほかの担当も戻せない）。
+    """
+    try:
+        rmap = role_map(json.loads(kitten(sock, "ls", check=False)))
+    except (ValueError, TypeError, KeyError):
+        rmap = None  # 読めなければ、誰が残ったか分からないので全員を書く
+    if rmap is not None:
+        rows = [row for row in ([r for r in row if r in rmap] for row in rows) if row]
+        lead = rmap.get(args.left)
+        if lead is None or all(rmap[r][1] is lead[1] for row in rows for r in row):
+            return
+    words = ["claude-view"]
+    if args.to:
+        words += ["--to", args.to]
+    if args.left_explicit:
+        words += ["--left", args.left]
+    log_note("途中で失敗したので、担当が standby に残ることがある。戻すには: "
+             + shlex.join([*words, "rows", "/".join(",".join(r) for r in rows)]))
 
 
 def bring_back(sock, wids, tab_id):
