@@ -5,11 +5,14 @@ reboot は kitty の中の claude が自分で呼び、呼んだ claude も kitt
 
 - worker_env: 作業プロセスの環境（CLAUDE_*・KITTY_* を消す。bin/claude-kitty と同じ理由）
 - detach_methods: 切り離す手段の順（Linux は systemd-run --user --scope、無ければ二重 fork。macOS は二重 fork）
-- busy_reason / unrostered_claudes / caller_pid: 止めてよいか・名簿に載らない claude・呼んだ claude
+- busy_reason / unrostered_claudes / closing_terminals / caller_pid: 止めてよいか・名簿に載らない claude・
+  閉じるターミナル・呼んだ claude
 - plan_lines: --dry-run と実行の前に出す計画
 - check_restored: 戻ったか（会話の ID・配置）の確認
 - notify_argv / failure_text: 失敗したときのデスクトップの通知（音なしで 1 つ）
 """
+import re
+
 # 呼んだ側の環境から作業プロセスに足す、claude-kitty 自身の設定（と試験用の置き場）。ペインごとに付く変数
 # （CLAUDE_WAIT_CLAUDE・CLAUDE_CONFIG_DIR。lib/roster.py の pane_command）は呼んだペインのものなので足さない
 KEEP_PREFIXES = ("CLAUDE_KITTY_", "CLAUDE_VIEW_", "CLAUDE_ROSTER_")
@@ -125,11 +128,10 @@ def busy_reason(role, pane, session_json, state_word, state_rec=None):
     return None
 
 
-def unrostered_claudes(osw_list, rostered, pane_fn, skip_fn=None):
-    """名簿に載らないペインで動いている claude: [(window id, 役割か None, セッション ID か None, pid)]。
+def unrostered_panes(osw_list, rostered, pane_fn, skip_fn=None):
+    """名簿に載らないペイン: (window, 役割か None, pane_fn の結果) を順に返す。overlay（skip_fn）は除く。
 
-    role の無いペイン・名前に区切り文字がある role・roster.ignore の role。止めるが、戻さない（名簿に無いので）。"""
-    out = []
+    role の無いペイン・名前に区切り文字がある role・roster.ignore の role。kitty と一緒に閉じ、名簿に無いので戻らない。"""
     for osw in osw_list or []:
         for tab in osw.get("tabs", []):
             skip = skip_fn(tab) if skip_fn else set()
@@ -139,15 +141,38 @@ def unrostered_claudes(osw_list, rostered, pane_fn, skip_fn=None):
                 role = (w.get("user_vars") or {}).get("role")
                 if role in rostered:
                     continue
-                ps = pane_fn(w)
-                if ps.get("state") == "running":
-                    out.append((w.get("id"), role, ps.get("session_id"), ps.get("front_pid") or ps.get("pid")))
-    return out
+                yield w, role, pane_fn(w)
+
+
+def unrostered_claudes(osw_list, rostered, pane_fn, skip_fn=None):
+    """名簿に載らないペインで動いている claude: [(window id, 役割か None, セッション ID か None, pid)]。
+    止めるが、戻さない（名簿に無いので）。"""
+    return [(w.get("id"), role, ps.get("session_id"), ps.get("front_pid") or ps.get("pid"))
+            for w, role, ps in unrostered_panes(osw_list, rostered, pane_fn, skip_fn) if ps.get("state") == "running"]
+
+
+def closing_terminals(osw_list, rostered, pane_fn, skip_fn=None):
+    """名簿に載らず、claude も動いていないペイン（作業用のターミナルなど）: [(window id, 役割か None, [前面のプログラムの名前])]。
+    まだ claude を開いていない claude-wait だけのペインも入れる（同じく閉じて戻らないので）。"""
+    return [(w.get("id"), role, program_names(w))
+            for w, role, ps in unrostered_panes(osw_list, rostered, pane_fn, skip_fn) if ps.get("state") != "running"]
+
+
+def program_names(win):
+    """ペインの前面のプログラムの名前（重複を除く。読めないものは入れない）。引数は秘密が混ざりうるので出さない。
+    cmdline を 1 つの長い文字列に書き換えるプロセスがあるので、先頭の要素も空白で切ってからファイル名を取る。"""
+    names = []
+    for p in win.get("foreground_processes") or []:
+        name = re.split(r"\s", (p.get("cmdline") or [""])[0] or "", maxsplit=1)[0].rsplit("/", 1)[-1].lstrip("-")
+        if name and name not in names:
+            names.append(name)
+    return names
 
 
 def plan_lines(sock, kitty_pid, stops, rost, launch, skipped, expected_rows, unrostered, caller_role, method,
-               waiting=()):
-    """計画の行。stops: [(役割, セッション ID, pid)]。launch/skipped: plan_restore の結果（kitty が無い前提）。"""
+               waiting=(), terminals=()):
+    """計画の行。stops: [(役割, セッション ID, pid)]。launch/skipped: plan_restore の結果（kitty が無い前提）。
+    terminals: closing_terminals の結果。"""
     out = [f"kitty: {sock}（pid {kitty_pid}）を終わらせ、名簿から起動し直す"]
     out.append(f"止める claude（{len(stops)} 人。SIGTERM で穏やかに。会話記録が書き終わるのを待つ）:")
     for role, sid, pid in stops:
@@ -171,6 +196,10 @@ def plan_lines(sock, kitty_pid, stops, rost, launch, skipped, expected_rows, unr
     for wid, role, sid, pid in unrostered:
         out.append(f"名簿に載らない claude（止めるが戻さない。claude --resume {sid or '<ID>'} で手で戻す）: "
                    f"window {wid}{f'（role {role}）' if role else ''} pid {pid}")
+    if terminals:
+        out.append(f"閉じるターミナル（戻さない）: {len(terminals)} つ（" + "、".join(
+            f"window {wid}{f'（role {role}）' if role else ''}{' ' if names else ''}{'・'.join(names)}"
+            for wid, role, names in terminals) + "）")
     if waiting:
         out.append("待受中（claude-state の waiting）の手の印は戻らない（会話と判断待ちの一覧は戻る）: " + ", ".join(waiting))
     out.append("戻らないもの: " + "、".join(NOT_RESTORED))

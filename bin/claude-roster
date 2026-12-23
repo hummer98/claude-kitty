@@ -2438,9 +2438,10 @@ def cmd_reboot(args, view, conf):
         print("注意: 実行すると断る。" + msg)
     elif busy:
         print("注意: idle でない claude がいるが、--force なので進める:\n  " + "\n  ".join(busy))
-    unrostered = RB.unrostered_claudes(data, set(new["sessions"]),
-                                       lambda w: R.pane_session(w, by_pid, {s.get("sessionId"): s for s in sessions}),
-                                       overlay_ids)
+    # --wait の間に開いたターミナルも入るように、最後に読んだ data で数える
+    outside = (data, set(new["sessions"]),
+               lambda w: R.pane_session(w, by_pid, {s.get("sessionId"): s for s in sessions}), overlay_ids)
+    unrostered, terminals = RB.unrostered_claudes(*outside), RB.closing_terminals(*outside)
     elsewhere = {sid: w for sid, w in busy_sessions(sessions).items() if sid not in pane_ids(panes)}
     launch, skipped, rows = reboot_expect(new, elsewhere, view["pinned"], view.get("max_rows"))
     order = sorted(stops, key=lambda s: (s["pid"] == caller, s["role"] == left))
@@ -2448,7 +2449,7 @@ def cmd_reboot(args, view, conf):
     waiting = [p["role"] or f"window {p['wid']}" for p in panes if p["ps"].get("state") == "running"
                and p["ps"].get("session_id") and R.wait_mark_lost(state_info(p["ps"]["session_id"])[1])]
     for line in RB.plan_lines(sock, kpid, [(s["role"], s["sid"], s["pid"]) for s in order], new, launch, skipped,
-                              rows, unrostered, caller_role, methods[0][0], waiting):
+                              rows, unrostered, caller_role, methods[0][0], waiting, terminals):
         print(line)
     if caller is None:
         print("呼んだ claude: 見当たらない（kitty の外から呼んだ）。すぐ始める")
