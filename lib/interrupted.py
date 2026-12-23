@@ -15,7 +15,7 @@ import proc
 from parked import claude_sessions_dir
 
 # 本体が止まっているとみなす status。shell は、背景のコマンドだけが残っているとき（2.1.357 の実物では、背景のコマンドが
-# あっても、本体の動作中と compact の間は busy、許可・質問の画面の間は waiting で、止めたあとに shell になった）
+# あっても、本体の動作中と手動の compact の間は busy、許可・質問の画面の間は waiting で、止めたあとに shell になった）
 STOPPED_STATUS = ("idle", "shell")
 # status がそうなってから・記録が最後に変わってから・文が送られてから、どれもこれだけ経つのを待つ（秒）。
 # 終わりがけの Stop の hook や、送った直後でまだ status が busy になっていないターンと競り合わないため
