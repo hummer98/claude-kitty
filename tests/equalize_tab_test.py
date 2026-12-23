@@ -14,6 +14,7 @@ kitty 0.51 のソースの動きをまねる:
 """
 import json
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -814,6 +815,7 @@ class EqualizeLeads(TabHarness):
         self.assertEqual(r.returncode, 1)
         self.assertEqual(self.windows_of(2), [21, 22, 23, 24, 25])
         self.assertEqual([t["title"] for t in self.st()["tabs"]], ["main", "proj", "standby", "dev"])
+        self.assertNotIn("戻すには", r.stderr)  # 全員を作業用のタブから戻したので、残った担当はいない
 
     # (2) leads のタブでは pinned を使わない
     def test_pinned_not_used_in_lead_tab(self):
@@ -1220,6 +1222,13 @@ class ArrangeTerminal(TabHarness):
                     self.assert_ok(r, rows)
                     self.assertIn("統括の列に入っていたペインを段に戻した: #50", r.stdout)
 
+    def test_all_with_role_in_left_column(self):
+        # 統括の列に入っているのが担当（dev-a）でも、all で 2 回数えない
+        self.set_term({"bias": 0.33, "one": {"one": 1, "two": 2},
+                       "two": {"horizontal": False, "one": {"one": 3, "two": 50}, "two": 4}},
+                      standby={"one": 11, "two": 12})
+        self.assert_ok(self.run_view("all"), [[3, 50, 4], [2, 11, 12]])
+
     # --- 7: ロックを待つ間に閉じた・出た ---
 
     def test_terminal_closed_while_waiting(self):
@@ -1236,6 +1245,14 @@ class ArrangeTerminal(TabHarness):
         self.assert_ok(self.run_view("equalize"), [[2, 3], [4, 50]])
         self.set_term(MAIN_TREE, open_after_ls={"n": self.LAST_LS, "wid": 50, "beside": 2, "horizontal": False})
         self.assert_ok(self.run_view("equalize", "--balance"), [[2, 3], [50, 4]])
+        # 統括の列を割って出た（段には読めない）
+        for horizontal in (True, False):
+            with self.subTest(horizontal=horizontal):
+                self.set_term(MAIN_TREE, open_after_ls={"n": self.LAST_LS, "wid": 50, "beside": 1,
+                                                        "horizontal": horizontal})
+                r = self.run_view("equalize")
+                self.assert_ok(r, [[2, 3], [4, 50]])
+                self.assertIn("段に戻した: #50", r.stdout)
         # 1 つ閉じて 1 つ出た
         self.set_term(close_after_ls={"n": self.LAST_LS, "wid": 50}, open_after_ls={"n": self.LAST_LS, "wid": 51, "beside": 4})
         self.assert_ok(self.run_view("equalize"), [[2, 3], [4, 51]])
@@ -1269,6 +1286,47 @@ class ArrangeTerminal(TabHarness):
                     self.assertNotEqual(r.returncode, 0)
                     self.assert_terminals_home([left])
                     self.assertEqual(self.st()["active_tab"], 1)
+
+    def recover(self, r):
+        """失敗の文に出た命令を、そのまま打つ。"""
+        line = next(x for x in r.stderr.splitlines() if "standby に残ることがある" in x)
+        words = shlex.split(line.split("戻すには: ")[1])
+        self.assertEqual(words[0], "claude-view")
+        st = self.st(); st["fail_on"] = None; self.state.write_text(json.dumps(st))
+        self.calls.unlink(missing_ok=True)
+        return super().run_view(*words[1:])
+
+    def test_failure_tells_how_to_bring_roles_back(self):
+        def failed(*args, **extra):
+            self.set_term(**extra)
+            r = super(ArrangeTerminal, self).run_view("--left", "lead", *args)
+            self.assertEqual(r.returncode, 1)
+            return r
+        # ターミナルが閉じた・kitty の操作が失敗した: 担当は standby に残り、文の命令で元の段に戻る
+        r = failed("equalize", close_at={"op": "detach-window", "n": 3, "wid": 50})
+        self.assertIn(2, self.windows_of(2))
+        self.assert_ok(self.recover(r), [[2, 3], [4]])
+        r = failed("equalize", fail_on="rotate")
+        self.assert_ok(self.recover(r), [[2, 3, 50], [4]])
+        # ターミナルの無いタブでも同じ
+        r = failed("equalize", tree=MAIN_TREE, fail_on="rotate")
+        self.assert_ok(self.recover(r), [[2, 3], [4]])
+        # 閉じた担当は命令に入れない（入れると「見つからない」で戻せない）
+        r = failed("equalize", close_at={"op": "detach-window", "n": 2, "wid": 3})
+        self.assertNotIn("dev-b", r.stderr)
+        self.assert_ok(self.recover(r), [[2, 50], [4]])
+        # しようとしていた形へ戻す: focus なら、ほかの担当は standby のまま
+        r = failed("focus", "dev-a", fail_nth=["detach-window", 5])  # 4 人を移したあと、dev-a を持ってくる所
+        self.assert_ok(self.recover(r), [[2, 50]])
+        self.assertEqual(self.windows_of(2), [3, 4, 11, 12])
+
+    def test_no_recovery_note_when_nobody_is_left_out(self):
+        # 幅をそろえる操作だけが失敗した: 全員が統括のタブに戻っているので、戻す命令は出さない
+        self.set_term({"one": 1, "two": 2}, fail_on="bias")
+        r = super().run_view("--left", "lead", "equalize")
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(self.windows_of(1), [1, 2])
+        self.assertNotIn("戻すには", r.stderr)
 
     # --- 10: overlay・pinned・入力先 ---
 

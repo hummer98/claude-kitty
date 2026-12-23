@@ -4,13 +4,15 @@ kitty の splits レイアウトでは:
 - 別タブのペインを detach-window で持ってくると、いま前にあるペインを左右に割って入る。
 - `layout_action rotate` は前にあるペインを含む分割の向きを左右↔上下に変える。
 - `layout_action bias N` は前にあるペインが、そのすぐ外側の分割で N% を占めるようにする。
-差分だけ動かすと形が前の状態に左右されるので、毎回いったん左以外を standby タブへ下げてから組み直す。
+差分だけ動かすと形が前の状態に左右されるので、毎回いったん左以外を統括のタブの外へ出してから組み直す。
+出す先は、担当は standby タブ、作業用のターミナル（role の無いペイン）と view.leads のタブの全員は作業用のタブ（WORK_TAB）。
 """
 
 from dataclasses import dataclass
 from typing import NamedTuple
 
-# 統括のいないタブを並べ直す間（claude-view equalize --window）だけペインを置くタブの題。claude-roster は
+# 並べ直す間だけペインを置くタブの題。置くのは、統括のいないタブと view.leads のタブの全員（claude-view equalize
+# --window）と、統括のタブの作業用のターミナル（どの操作でも）。claude-roster は
 # このタブを名簿に書かず、そこにいる役を前の名簿の位置に置く（並べ直しの途中の形を保存しない）
 WORK_TAB = "claude-view-work"
 

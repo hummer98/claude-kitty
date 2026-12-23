@@ -11,15 +11,26 @@
 - `claude-view`: 統括のタブ（`view.left`・`view.leads` のどちらも）に `role` の無いペイン（作業用に出したターミナルなど）があっても、中止せずに並べ替えるようにした。作業用のターミナルを出しておくと、等分割も `focus`・`add` なども効かなかったため。
   - ターミナルは担当と同じ 1 枠として並べ、どの操作でも統括のタブに残す（standby へ下げない）。上下に割って出したものは、段の数が `view.max_rows` を超える間、上の段の右端に入れる。並べ直しの間だけ作業用のタブ `claude-view-work` へ移し、途中で失敗しても戻す。
   - ほかのタブのターミナルは動かさない。最大化中（`stack`）は今までどおり足すだけ。名簿（`claude-roster`）には載せない。ターミナルの無いタブの動きは変わらない（[README の claude-view](README.md#claude-view統括用の配置)）。
+- `claude-view`: 並べ替えの途中で失敗して担当が standby に残ったとき、失敗の文に、戻す命令（`claude-view rows "…"`）を出すようにした。残ったことも戻し方も分からなかったため。
 - `claude-roster reboot`: 事前の表示（`--dry-run` と、予約のとき）に、閉じるターミナルを 1 行足した（例: `閉じるターミナル（戻さない）: 2 つ（window 24 sleep、window 31 bash）`）。kitty ごと終わらせるので作業用のターミナルも消えるが、表示に無く、気づけなかったため。出すのは window の番号とプログラムの名前だけで、引数は出さない。無ければ何も出さず、断る条件と終了コードは変わらない（[docs/roster.md](docs/roster.md#reboot)）。
-- PRACTICES.md・SETUP.md: ほかのペインを閉じる操作と、文字やキーの打ち込みを、「しない」から「ユーザーの許可があるときだけ行う」に改めた。ユーザーが頼んだ操作まで断る書き方だったため。ツールの動きは変わらない。
 
 ### 修正
 
 - `role` の無いペインに overlay（`claude-show` の画像など）を重ねたとき、kitty の並びによって overlay の方を本体と取り違えることがあった。先に出来たペイン（window id の小さい方）を本体とする。
 
+## [0.9.25] - 2026-12-24
+
+### 変更
+
+- PRACTICES.md・SETUP.md: ほかのペインを閉じる操作と、文字やキーの打ち込みを、「しない」から「ユーザーの許可があるときだけ行う」に改めた。ユーザーが頼んだ操作まで断る書き方だったため。ツールの動きは変わらない。
+
+### 修正
+
+- `claude-state`: Esc で止めたターンの「作業中」が、次に打つまで残っていたのを直した。止めたときは Stop の hook も `idle_prompt` の通知も来ないため、タブの色と一覧が誤り、手の空いた役割を `claude-roster` の `reboot` などが待ち続けていた。常駐の `claude-state watch` が Claude Code の `sessions/<pid>.json` の `status` を見て、止めてから 5〜7 秒ほどで外す（未読の色にはしない）。許可の確認を Esc で断った・質問の画面を Esc で閉じたあとに残る「待受中」も、同じ条件で外す（どれも Claude Code 2.1.357 の実物で、印が残ることを確認した。断った・閉じたあとは 10 秒ほどまで。許可の確認で「No」を選んだときは測っていない）。背景のコマンドが残っていても外れる。判断待ちの決め直し待ちも、そこで外れて色が戻る。`claude-state watch --once` は、印の残っている記録を出すだけで外さない（[README](README.md#claude-state状態の色)）。
+
 ### 上げるときに手で行うこと
 
+- `claude-state watch` を起動し直す（`systemctl --user restart claude-state-watch`、macOS は `launchctl kickstart -k gui/$(id -u)/claude-kitty.state-watch`）。
 - （任意）PRACTICES.md の作法を CLAUDE.md に写しているなら、「ペインを閉じない。send-text しない。」で始まる行を、新しい 2 行（許可の行と、同じセッション ID の行）に差し替える。
 
 ## [0.9.24] - 2026-12-23
@@ -818,7 +829,8 @@
 - 設定ファイル `~/.config/claude-kitty/config.json`（`view.left`・`view.restore`・`view.guard`）。
 - テスト `python3 tests/run.py`（標準ライブラリだけ。kitty や Chrome は偽物）。
 
-[Unreleased]: https://github.com/hummer98/claude-kitty/compare/v0.9.24...HEAD
+[Unreleased]: https://github.com/hummer98/claude-kitty/compare/v0.9.25...HEAD
+[0.9.25]: https://github.com/hummer98/claude-kitty/compare/v0.9.24...v0.9.25
 [0.9.24]: https://github.com/hummer98/claude-kitty/compare/v0.9.23...v0.9.24
 [0.9.23]: https://github.com/hummer98/claude-kitty/compare/v0.9.22...v0.9.23
 [0.9.22]: https://github.com/hummer98/claude-kitty/compare/v0.9.21...v0.9.22
