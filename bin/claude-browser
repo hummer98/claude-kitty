@@ -21,6 +21,7 @@ mode show: ユーザーに見せる。「常に最前面」で重ねる。kitty 
 kitty は縮めない（縮めると全ペインの claude-code が再描画で崩れることがある）。
 プロファイル名は起動し直しても変わらないもの（ペインの user var role > slot > セッション ID）。
 プロファイルは残すので、パスキー等のログインは一度人が済ませれば以後そのまま使える。
+新しいパスワードは Chrome に保存させない（設定の browser.save_passwords を true にすると、次に起動したときから保存する）。
 起動する Chrome（Chromium）は設定の browser.command、無ければ自動で探す（順は lib/browser.py。status に出る）。
 Flatpak / Snap の Chrome から見えない場所の file:// は、アプリから見える場所に写して開く（lib/sandboxfs.py）。
 窓の配置は KDE Plasma の KWin。macOS は試験的に、kitty の窓の矩形を CoreGraphics（lib/macwin.py）で読み、
@@ -35,6 +36,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 from pathlib import Path
@@ -65,6 +67,7 @@ CHROME = None
 BROWSER = None
 PROFILE_ROOT = None
 LEDGER = None
+SAVE_PASSWORDS = False
 STATE_DIR = runtime_dir() / "claude-browser"
 PLATFORM = sys.platform  # テストで偽の OS にするため
 CDP = HERE / "lib" / "cdp.mjs"
@@ -92,11 +95,12 @@ NO_BROWSER = (f"Chrome / Chromium が見つからない（探したもの: {SEAR
 
 
 def setup_browser(env=None, strict=True):
-    """起動する Chrome とプロファイルの置き場を決め、CHROME / PROFILE_ROOT / LEDGER に入れる。
+    """起動する Chrome とプロファイルの置き場を決め、CHROME / PROFILE_ROOT / LEDGER に入れる
+    （新しいパスワードを保存させるかの SAVE_PASSWORDS も）。
 
     見つからなくても止めない（list・profiles・close はプロファイルの置き場だけで動く）。止めるのは open。
     設定が壊れていれば、strict（open / move）なら止め、ほかは既定の探し方で続ける（close できなくならないように）。"""
-    global BROWSER, CHROME, PROFILE_ROOT, LEDGER
+    global BROWSER, CHROME, PROFILE_ROOT, LEDGER, SAVE_PASSWORDS
     env = os.environ if env is None else env
     try:
         conf = load_browser_config(env)
@@ -104,13 +108,14 @@ def setup_browser(env=None, strict=True):
         if strict:
             die(str(e))  # 壊れた設定のまま、別のブラウザ・別のプロファイルで開かない
         print(f"claude-browser: {e}（既定で続ける）", file=sys.stderr)
-        conf = {"enabled": True, "command": None, "profile_root": None}
+        conf = {"enabled": True, "command": None, "profile_root": None, "save_passwords": False}
     import shutil
     BROWSER = find_browser(conf, env, Path.home(), lambda n: shutil.which(n, path=env.get("PATH")),
                            os.path.exists, flatpak_has, os.uname().sysname)
     CHROME = BROWSER["command"]
     PROFILE_ROOT = BROWSER["profile_root"]
     LEDGER = PROFILE_ROOT / "ledger.json"
+    SAVE_PASSWORDS = conf["save_passwords"]
     return BROWSER
 
 
@@ -665,6 +670,58 @@ def has_page(port):
         return False
 
 
+def apply_password_saving(profile, save):
+    """Chrome が新しいパスワードを保存するかを、起動の前にプロファイルの設定（Default/Preferences）で決める。書いたら True。
+
+    save が偽（既定）なら保存を止める: ログインに使った ID・パスワードの写しを、プロファイルに溜めないため。
+    保存済みのパスワードは消さず、その自動入力も残る（消すのは Chrome の設定画面で）。
+    真なら、false の値だけを true に戻す（無い値は書かない: Chrome は何も書いていなければ保存する）。
+    Chrome は動いている間の書き換えを終わるときに上書きするので、起動する直前（動いていないとき）だけ呼ぶ。
+    読めない・壊れているファイルには触らない（ほかの設定を消さないため）。合わせられなくても開くこと自体は止めず、
+    stderr に 1 行出す（止めたつもりで止まっていないのに気づけるように）。"""
+    prefs = Path(profile) / "Default" / "Preferences"
+    tmp = None
+    try:
+        try:
+            data = json.loads(prefs.read_text(encoding="utf-8"))
+            mode = prefs.stat().st_mode & 0o777
+        except FileNotFoundError:
+            data, mode = {}, 0o600  # Chrome が作るときと同じ（閲覧に関わる情報が入る）
+        if not isinstance(data, dict):
+            raise ValueError("JSON のオブジェクトでない")
+        prof = data.get("profile")
+        if not isinstance(prof, dict):
+            prof = {}
+            if not save:
+                data["profile"] = prof
+        changed = False
+        # いまの Chrome で効くのは credentials_enable_service。password_manager_enabled は Chrome 159 では何にも効かないが、
+        # 古い版と Chromium 系のために一緒に書く（そちらで効くかは未確認）
+        for where, name in ((data, "credentials_enable_service"), (prof, "password_manager_enabled")):
+            if where.get(name) is False if save else where.get(name) is not False:
+                where[name] = save
+                changed = True
+        if not changed:
+            return False
+        # ASCII だけで書くと、対になっていないサロゲートもそのまま残せる。無限大は JSON に無いので ValueError にする
+        body = json.dumps(data, allow_nan=False)
+        prefs.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix="Preferences.claude-browser.", dir=prefs.parent)  # 0600 で出来る
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            os.fchmod(f.fileno(), mode)
+            f.write(body)
+        os.replace(tmp, prefs)
+        tmp = None
+        return True
+    except (OSError, ValueError, RecursionError) as e:  # RecursionError: 入れ子が深すぎる JSON
+        warn(f"パスワードの保存の設定を合わせられなかった（Chrome はこのまま開く）: {prefs}: {getattr(e, 'strerror', None) or e}")
+        return False
+    finally:
+        if tmp:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+
+
 def launch_argv(command, profile, port, cls, url):
     """Chrome の起動の引数。--class は X11 では WM_CLASS、Wayland では app_id になり、KWin はそれで窓を探す
     （ネイティブでも Flatpak でも同じ Chrome の引数なので、どちらでも効く）。"""
@@ -707,6 +764,7 @@ def cmd_open(args, key):
             die(NO_BROWSER)
         port = free_port()
         profile.mkdir(parents=True, exist_ok=True)
+        apply_password_saving(profile, SAVE_PASSWORDS)
         STATE_DIR.mkdir(parents=True, exist_ok=True)
         with keep_focus(cls, prep[1], prep[0]):
             with open(STATE_DIR / f"{key}.log", "wb") as log:  # 毎回作り直す（溜め込まない）

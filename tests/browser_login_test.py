@@ -781,7 +781,8 @@ class Config(unittest.TestCase):
 
     def test_browser_config_shape_unchanged(self):
         self.p.write_text(json.dumps({"browser": {"login_hosts": ["a.example"]}}))
-        self.assertEqual(load_browser_config({}, self.p), {"enabled": True, "command": None, "profile_root": None})
+        self.assertEqual(load_browser_config({}, self.p), {"enabled": True, "command": None, "profile_root": None,
+                                                           "save_passwords": False})
 
 
 class ManualTag(unittest.TestCase):

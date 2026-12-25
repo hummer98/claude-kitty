@@ -540,7 +540,8 @@ def check_browser(ctx, rep):
     try:
         conf = load_browser_config(ctx.env)
     except ValueError:
-        conf = {"enabled": True, "command": None, "profile_root": None}  # 壊れた設定は「設定: browser」の行で NG にする
+        # 壊れた設定は「設定: browser」の行で NG にする
+        conf = {"enabled": True, "command": None, "profile_root": None, "save_passwords": False}
 
     def flatpak_has(app):
         fp = ctx.which("flatpak")

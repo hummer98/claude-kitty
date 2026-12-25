@@ -28,6 +28,7 @@
     "enabled": true,
     "command": null,
     "profile_root": null,
+    "save_passwords": false,
     "login_hosts": []
   },
   "lang": {

@@ -24,7 +24,7 @@ from config import load_browser_config  # noqa: E402
 
 HOME = Path("/home/u")
 LEGACY = HOME / ".var/app/com.google.Chrome/claude-profiles"
-NONE = {"enabled": True, "command": None, "profile_root": None}
+NONE = {"enabled": True, "command": None, "profile_root": None, "save_passwords": False}
 
 
 def find(paths=(), flatpaks=(), dirs=(), conf=None, env=None, os_name="Linux"):
@@ -188,7 +188,8 @@ class Config(unittest.TestCase):
 
     def test_values(self):
         got = self.load({"browser": {"command": ["flatpak", "run", "com.google.Chrome"], "profile_root": "~/p"}})
-        self.assertEqual(got, {"enabled": True, "command": ["flatpak", "run", "com.google.Chrome"], "profile_root": "~/p"})
+        self.assertEqual(got, {"enabled": True, "command": ["flatpak", "run", "com.google.Chrome"], "profile_root": "~/p",
+                               "save_passwords": False})
         self.assertFalse(self.load({"browser": {"enabled": False}})["enabled"])
         self.assertTrue(self.load({"browser": {"enabled": True}})["enabled"])
 
@@ -198,6 +199,17 @@ class Config(unittest.TestCase):
             with self.assertRaises(ValueError, msg=repr(bad)) as cm:
                 self.load({"browser": {"enabled": bad}})
             self.assertIn("browser.enabled", str(cm.exception))
+
+    def test_save_passwords(self):
+        self.assertIs(self.load({"browser": {"save_passwords": True}})["save_passwords"], True)
+        self.assertIs(self.load({"browser": {"save_passwords": False}})["save_passwords"], False)
+
+    def test_bad_save_passwords(self):
+        # enabled と同じ。黙って「止める」に読み替えると、保存されると思っている人が気づけない（逆も）
+        for bad in ("true", "false", 0, 1, None, [], {}):
+            with self.assertRaises(ValueError, msg=repr(bad)) as cm:
+                self.load({"browser": {"save_passwords": bad}})
+            self.assertIn("browser.save_passwords", str(cm.exception))
 
     def test_bad_shapes(self):
         for bad in ({"browser": []}, {"browser": {"command": "google-chrome"}}, {"browser": {"command": []}},
@@ -385,6 +397,18 @@ exit 0
             self.assertIn("browser.enabled", r.stderr)
         self.assertFalse((self.log / "chrome.calls").exists())
 
+    def test_bad_save_passwords_stops_open_like_enabled(self):
+        self.put("google-chrome", self.LOGGING_CHROME)
+        self.cfg.write_text(json.dumps({"browser": {"save_passwords": "true"}}))
+        r = self.run_("--key", "role-x", "status")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("browser.save_passwords", r.stderr)
+        for cmd in (["open", "https://example.com"], ["move"]):
+            r = self.run_("--key", "role-x", *cmd)
+            self.assertEqual(r.returncode, 1, cmd)
+            self.assertIn("browser.save_passwords", r.stderr)
+        self.assertFalse((self.log / "chrome.calls").exists())
+
     def test_launch_argv_keeps_class_for_native(self):
         import importlib.machinery as m
         import importlib.util as u
@@ -397,6 +421,209 @@ exit 0
             self.assertIn("--class=claude-browser-role-x", argv)  # KWin は resourceClass でこの窓を探す
             self.assertIn("--user-data-dir=/p/role-x", argv)
             self.assertEqual(argv[-1], "https://e")
+
+
+class PasswordSaving(unittest.TestCase):
+    """Chrome を起動する前に、プロファイルのパスワードの保存を設定 browser.save_passwords に合わせる（apply_password_saving）。"""
+
+    def setUp(self):
+        import importlib.machinery as m
+        import importlib.util as u
+        loader = m.SourceFileLoader("claude_browser_pw", str(ROOT / "bin/claude-browser"))
+        self.b = u.module_from_spec(u.spec_from_loader("claude_browser_pw", loader))  # 差し替えるので、テストごとに読む
+        loader.exec_module(self.b)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.profile = self.root / "role-x"
+        self.prefs = self.profile / "Default" / "Preferences"
+
+    def put(self, data, mode=0o600):
+        self.prefs.parent.mkdir(parents=True, exist_ok=True)
+        self.prefs.write_text(data if isinstance(data, str) else json.dumps(data), encoding="utf-8")
+        self.prefs.chmod(mode)
+
+    def read(self):
+        return json.loads(self.prefs.read_text(encoding="utf-8"))
+
+    def apply(self, save=False, lines=0):
+        """(書いたか)。stderr に出た行の数も確認する。"""
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            wrote = self.b.apply_password_saving(self.profile, save)
+        self.assertEqual(len(err.getvalue().splitlines()), lines, err.getvalue())
+        if lines:  # 保存を止めるときも戻すときも出るので、どちらでも正しい文にする
+            self.assertIn("パスワードの保存の設定を合わせられなかった", err.getvalue())
+        return wrote
+
+    def names(self):
+        return sorted(p.name for p in self.prefs.parent.iterdir())
+
+    def mode(self):
+        return self.prefs.stat().st_mode & 0o777
+
+    # ---------- 止める（既定） ----------
+    def test_new_profile_gets_prefs(self):
+        old = os.umask(0o022)
+        self.addCleanup(os.umask, old)
+        self.assertTrue(self.apply())
+        self.assertEqual(self.read(), {"credentials_enable_service": False, "profile": {"password_manager_enabled": False}})
+        self.assertEqual(self.mode(), 0o600)
+        self.assertEqual(self.prefs.parent.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(self.names(), ["Preferences"])
+
+    def test_keeps_other_keys_and_turns_off(self):
+        self.put({"credentials_enable_service": True, "intl": {"accept_languages": "ja"}, "名前": "値",
+                  "profile": {"name": "x", "password_manager_enabled": True}})
+        cookies = self.prefs.with_name("Cookies")
+        cookies.write_bytes(b"c")
+        self.assertTrue(self.apply())
+        self.assertEqual(self.read(), {"credentials_enable_service": False, "intl": {"accept_languages": "ja"}, "名前": "値",
+                                       "profile": {"name": "x", "password_manager_enabled": False}})
+        self.assertEqual(self.names(), ["Cookies", "Preferences"])  # 一時ファイルを残さない
+        self.assertEqual(cookies.read_bytes(), b"c")
+
+    def test_existing_profile_without_the_keys(self):
+        self.put({"profile": {"name": "x"}})
+        self.assertTrue(self.apply())
+        self.assertEqual(self.read(), {"credentials_enable_service": False,
+                                       "profile": {"name": "x", "password_manager_enabled": False}})
+
+    def test_not_written_when_already_set(self):
+        self.put({"credentials_enable_service": False, "profile": {"password_manager_enabled": False}})
+        before = self.prefs.stat()
+        self.assertFalse(self.apply())
+        self.assertEqual((self.prefs.stat().st_ino, self.prefs.stat().st_mtime_ns), (before.st_ino, before.st_mtime_ns))
+
+    def test_profile_not_a_dict_is_replaced(self):
+        self.put({"profile": "odd"})
+        self.assertTrue(self.apply())
+        self.assertIs(self.read()["profile"]["password_manager_enabled"], False)
+
+    def test_mode_is_kept(self):
+        for mode in (0o600, 0o640, 0o644):
+            self.put({}, mode)
+            self.assertTrue(self.apply())
+            self.assertEqual(self.mode(), mode)
+
+    # ---------- 戻す（save_passwords: true） ----------
+    def test_true_turns_back_only_false_keys(self):
+        self.put({"credentials_enable_service": False, "a": 1, "profile": {"name": "x", "password_manager_enabled": False}})
+        self.assertTrue(self.apply(True))
+        self.assertEqual(self.read(), {"credentials_enable_service": True, "a": 1,
+                                       "profile": {"name": "x", "password_manager_enabled": True}})
+        self.assertFalse(self.apply(True))
+        self.put({"credentials_enable_service": False})
+        self.assertTrue(self.apply(True))
+        self.assertEqual(self.read(), {"credentials_enable_service": True})  # 無いキーは作らない
+
+    def test_true_leaves_missing_keys_and_file(self):
+        self.assertFalse(self.apply(True))
+        self.assertFalse(self.profile.exists())
+        for data in ({}, {"profile": {"name": "x"}}, {"profile": "odd"}):
+            self.put(data)
+            self.assertFalse(self.apply(True))
+            self.assertEqual(self.read(), data)
+
+    # ---------- 読めない・書けない ----------
+    def test_broken_prefs_untouched_and_told(self):
+        for body in ("{broken", "[]", "", "[" * 200000):
+            for save in (False, True):
+                with self.subTest(body[:10], save=save):
+                    self.put(body)
+                    self.assertFalse(self.apply(save, lines=1))
+                    self.assertEqual(self.prefs.read_text(), body)
+                    self.assertEqual(self.names(), ["Preferences"])
+
+    def test_not_utf8_untouched_and_told(self):
+        self.put("")
+        self.prefs.write_bytes(b'{"a": "\xff"}')
+        self.assertFalse(self.apply(lines=1))
+        self.assertEqual(self.prefs.read_bytes(), b'{"a": "\xff"}')
+
+    def test_unreadable_prefs_told(self):
+        self.prefs.mkdir(parents=True)  # フォルダなら、root で流しても読めない
+        for save in (False, True):
+            self.assertFalse(self.apply(save, lines=1))
+        self.assertEqual(self.names(), ["Preferences"])
+
+    def test_unwritable_told_and_no_temp_left(self):
+        data = {"credentials_enable_service": False, "profile": {"password_manager_enabled": True}}
+        for save in (False, True):
+            for where in ("replace", "fchmod"):
+                with self.subTest(where, save=save):
+                    self.put(data)
+                    with mock.patch.object(self.b.os, where, side_effect=OSError(28, "No space left on device")):
+                        self.assertFalse(self.apply(save, lines=1))
+                    self.assertEqual(self.read(), data)
+                    self.assertEqual(self.names(), ["Preferences"])
+
+    def test_value_that_cannot_be_written_back(self):
+        # 読むと無限大になる数は、書き戻すと JSON でなくなる（Chrome が設定を丸ごと捨てうる）ので、書かない
+        self.put('{"a": 1e999}')
+        self.assertFalse(self.apply(lines=1))
+        self.assertEqual(self.prefs.read_text(), '{"a": 1e999}')
+        self.assertEqual(self.names(), ["Preferences"])
+
+    def test_lone_surrogate_survives(self):
+        self.put('{"a": "\\ud800"}')
+        self.assertTrue(self.apply())
+        self.assertEqual(self.read()["a"], "\ud800")
+        self.assertIs(self.read()["credentials_enable_service"], False)
+
+    # ---------- open ----------
+    def open_(self, conf, pids=()):
+        """cmd_open を、偽の Chrome で動かす。(起動した瞬間の Preferences の中身のリスト, stderr)。"""
+        b = self.b
+        cfg = self.root / "config.json"
+        cfg.write_text(json.dumps({"browser": dict(conf, command=["chrome"], profile_root=str(self.root))}))
+        b.setup_browser({"CLAUDE_KITTY_CONFIG": str(cfg), "PATH": ""})
+        b.STATE_DIR = self.root / "state"
+        launched = []
+
+        def popen(*a, **k):
+            launched.append(self.prefs.read_text() if self.prefs.is_file() else None)
+        b.subprocess = SimpleNamespace(Popen=popen, DEVNULL=subprocess.DEVNULL)
+        b.running = lambda profile: (list(pids), 9222 if pids else None)
+        b.visible_url = lambda url: (url, None)
+        b.prepare = lambda args, st: (None, None)
+        b.keep_focus = lambda *a: contextlib.nullcontext()
+        b.placement = lambda st, *prep: st.update(mode="self", area="pane")
+        b.wait_http = b.wait_ready = b.wait_window = b.has_page = lambda *a: True
+        b.node = b.update_ledger = b.own_vars = b.kitty_ls = b.kitty_socket = b.own_window_id = lambda *a, **k: None
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            b.cmd_open(SimpleNamespace(url="http://x/"), "role-x")
+        return launched, err.getvalue()
+
+    def test_open_sets_prefs_before_launch(self):
+        off = {"credentials_enable_service": False, "profile": {"password_manager_enabled": False}}
+        on = {"credentials_enable_service": True, "profile": {"password_manager_enabled": True}}
+        for conf, want in (({}, off), ({"save_passwords": True}, on), ({"save_passwords": False}, off)):
+            launched, err = self.open_(conf)
+            self.assertEqual(([json.loads(x) for x in launched], err), ([want], ""), conf)
+
+    def test_open_goes_on_when_prefs_cannot_be_set(self):
+        self.put("{broken")
+        launched, err = self.open_({})
+        self.assertEqual((launched, len(err.splitlines())), (["{broken"], 1))
+        self.put({})
+        with mock.patch.object(self.b.os, "replace", side_effect=PermissionError(13, "Permission denied")):
+            launched, err = self.open_({})
+        self.assertEqual((launched, len(err.splitlines())), (["{}"], 1))
+        self.put('{"a": "\\ud800"}')
+        launched, err = self.open_({})
+        self.assertEqual((len(launched), err), (1, ""))
+
+    def test_running_chrome_is_left_alone(self):
+        # 動いている Chrome は、終わるときに自分の設定で上書きする。そのファイルを横から書き換えない
+        body = json.dumps({"credentials_enable_service": True})
+        self.put(body)
+        launched, err = self.open_({}, pids=[5])
+        self.assertEqual((launched, err, self.prefs.read_text()), ([], "", body))
+        self.prefs.unlink()
+        self.open_({}, pids=[5])
+        self.assertFalse(self.prefs.exists())
 
 
 class KWinErrors(unittest.TestCase):

@@ -242,17 +242,19 @@ def load_roster_config(env, path=None):
     return out
 
 
-DEFAULT_BROWSER = {"enabled": True, "command": None, "profile_root": None}
+DEFAULT_BROWSER = {"enabled": True, "command": None, "profile_root": None, "save_passwords": False}
 
 
 def load_browser_config(env, path=None):
-    """claude-browser の設定 {"enabled", "command", "profile_root"} を返す（無ければ既定: 使う・どちらも null で自動で探す）。
+    """claude-browser の設定 {"enabled", "command", "profile_root", "save_passwords"} を返す
+    （無ければ既定: 使う・command と profile_root は null で自動で探す・パスワードは保存しない）。
 
       {"browser": {"command": ["flatpak", "run", "com.google.Chrome"], "profile_root": "~/chrome-profiles"}}
 
     enabled が false なら claude-browser は Chrome を起動・操作せず、claude-show は OS の既定のアプリで開く
     （ブラウザの使い方を自分で決めている人の邪魔をしないため）。
     command は起動のコマンド（文字列のリスト。引数を足してもよい）。探す順と置き場の既定は lib/browser.py。
+    save_passwords が false なら、起動する Chrome に新しいパスワードを保存させない（bin/claude-browser の apply_password_saving）。
     壊れていれば ValueError（別のブラウザ・別のプロファイルで黙って開かないよう、呼ぶ側は止める）。"""
     path = Path(path) if path else config_path(env)
     out = dict(DEFAULT_BROWSER)
@@ -274,9 +276,12 @@ def load_browser_config(env, path=None):
     r = b.get("profile_root")
     if r is not None and not (isinstance(r, str) and r):
         raise ValueError(f"{path} の browser.profile_root はフォルダのパスの文字列か null: {r!r}")
+    s = b.get("save_passwords", False)
+    if not isinstance(s, bool):  # enabled と同じ: 書き間違いを黙ってどちらかに読み替えない
+        raise ValueError(f"{path} の browser.save_passwords は true / false: {s!r}")
     # login_hosts（load_login_hosts）はここでは見ない: 使う Chrome・プロファイルに関わらないので、書き間違いで
     # open・move（と claude-show）を止めない。claude-browser login が知らせて、足したホストなしで続ける
-    out.update(enabled=e, command=list(c) if c else None, profile_root=r)
+    out.update(enabled=e, command=list(c) if c else None, profile_root=r, save_passwords=s)
     return out
 
 

@@ -6,6 +6,13 @@
 
 ## [Unreleased]
 
+### 変更
+
+- `claude-browser`: 起動する Chrome に、新しいパスワードを保存させないようにした（保存するかの申し出も出ない）。ログインに使ったパスワードの写しが、プロファイルに溜まっていたため。
+  - 戻すには、設定の `browser.save_passwords` を `true` にする（[docs/config.md](docs/config.md#browserclaude-browserclaude-show-重ねる-chrome)）。どちらも、次に Chrome を起動したときから効く。`true` / `false` 以外を書くと、`open`・`move` は止まる。
+  - 保存済みのパスワードは消さない。その自動入力は残る。止めるには Chrome の設定画面で消す。
+  - 起動のたびに、プロファイルの設定（`Default/Preferences`）をこの値に合わせる。ほかの設定とログインの状態は残る。合わせられなければ stderr に 1 行出して、そのまま開く。
+
 ## [0.9.27] - 2026-12-25
 
 ### 変更

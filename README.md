@@ -178,6 +178,7 @@ map ctrl+shift+m launch --type=background claude-view hot @active-kitty-window-i
 - プロファイル名は起動し直しても変わらないもの: `--key` > ペインの user var `role` > `slot` > セッション ID。ログインが次回も残る。
 - 起動する Chrome は設定の `browser.command`、無ければ自動で探す: プロファイルの置き場が既にあるもの > ネイティブの Chrome（`google-chrome-stable`・`google-chrome`）> Flatpak の Chrome（`com.google.Chrome`）> ネイティブの Chromium（`chromium`・`chromium-browser`）> Flatpak の Chromium。どれを使うかは `status` と `claude-kitty doctor` に出る（[docs/config.md](docs/config.md#browserclaude-browserclaude-show-重ねる-chrome)）。
 - プロファイルと台帳 `ledger.json`（`profiles` で表示、`note TEXT` でメモ）の置き場: Flatpak なら `~/.var/app/<アプリ ID>/claude-profiles`、それ以外は `~/.local/share/claude-kitty/browser-profiles`（`browser.profile_root` で変える）。
+- 新しいパスワードは Chrome に保存させない（保存するかの申し出も出ない）。ログインに使ったパスワードの写しをプロファイルに溜めないため。保存させたいときは設定の `browser.save_passwords` を `true` にする（[docs/config.md](docs/config.md#browserclaude-browserclaude-show-重ねる-chrome)）。どちらも次に起動したときから効く。保存済みのパスワードは消さず、その自動入力は残る。止めるには Chrome の設定画面で消す。
 - 既存の Chrome はプロセスの引数（`--user-data-dir` と `--remote-debugging-port`）から見つけるので、state が消えても引き継ぎ・close できる。
 - `open URL [--mode self|show] [--ratio R] [--area pane|others|right] [--over SLOT|ID] [--focus kitty|browser|none] [--no-above]`
   - self（既定）: 自分だけで確認するとき。自分のペイン全体を覆う（他のペインの邪魔をしない）。既定の area は `pane`
