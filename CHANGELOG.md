@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+## [0.9.28] - 2026-12-26
+
 ### 変更
 
 - `claude-browser`: 起動する Chrome に、新しいパスワードを保存させないようにした（保存するかの申し出も出ない）。ログインに使ったパスワードの写しが、プロファイルに溜まっていたため。
@@ -855,7 +857,8 @@
 - 設定ファイル `~/.config/claude-kitty/config.json`（`view.left`・`view.restore`・`view.guard`）。
 - テスト `python3 tests/run.py`（標準ライブラリだけ。kitty や Chrome は偽物）。
 
-[Unreleased]: https://github.com/hummer98/claude-kitty/compare/v0.9.27...HEAD
+[Unreleased]: https://github.com/hummer98/claude-kitty/compare/v0.9.28...HEAD
+[0.9.28]: https://github.com/hummer98/claude-kitty/compare/v0.9.27...v0.9.28
 [0.9.27]: https://github.com/hummer98/claude-kitty/compare/v0.9.26...v0.9.27
 [0.9.26]: https://github.com/hummer98/claude-kitty/compare/v0.9.25...v0.9.26
 [0.9.25]: https://github.com/hummer98/claude-kitty/compare/v0.9.24...v0.9.25
