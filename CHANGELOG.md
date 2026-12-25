@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+## [0.9.27] - 2026-12-25
+
 ### 変更
 
 - `claude-browser`: 自分だけで確認するとき（`--mode self`、既定）は、Chrome も kitty も前に出さず、入力先も変えないようにした。別のアプリを使っている最中に、Chrome が最前面に出て、入力先も kitty に移っていたため（[README の claude-browser](README.md#claude-browser)）。
@@ -846,7 +848,8 @@
 - 設定ファイル `~/.config/claude-kitty/config.json`（`view.left`・`view.restore`・`view.guard`）。
 - テスト `python3 tests/run.py`（標準ライブラリだけ。kitty や Chrome は偽物）。
 
-[Unreleased]: https://github.com/hummer98/claude-kitty/compare/v0.9.26...HEAD
+[Unreleased]: https://github.com/hummer98/claude-kitty/compare/v0.9.27...HEAD
+[0.9.27]: https://github.com/hummer98/claude-kitty/compare/v0.9.26...v0.9.27
 [0.9.26]: https://github.com/hummer98/claude-kitty/compare/v0.9.25...v0.9.26
 [0.9.25]: https://github.com/hummer98/claude-kitty/compare/v0.9.24...v0.9.25
 [0.9.24]: https://github.com/hummer98/claude-kitty/compare/v0.9.23...v0.9.24
