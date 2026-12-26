@@ -3157,7 +3157,31 @@ class RestartWorker(Worker):
             stage, why = restart_stop(self.t, self.plan["timeout"])
         finally:
             lock.close()
-        return self.confirm() if stage == "ok" else (stage, why)
+        if stage != "ok":
+            return stage, why
+        stage, why = self.confirm()
+        if stage == "ok" and self.batch["mark_lost"] and self.remark():
+            self.batch["mark_lost"] = False
+        return stage, why
+
+    def remark(self):
+        """開き直して外れた待受中の手の印を付け直す。付いたら True（付けてよいかは claude-state がロックの中で決める）。"""
+        since = (read_state(self.batch["mark"]) or {}).get("at")
+        if since is None:
+            return False
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                r = subprocess.run([str(HERE / "bin/claude-state"), "remark", self.t["sid"], "--since", repr(since)],
+                                   capture_output=True, text=True, timeout=15, stdin=subprocess.DEVNULL)
+                said = r.stdout.strip() or f"終了コード {r.returncode}"
+            except (OSError, subprocess.SubprocessError) as e:
+                said = type(e).__name__
+            if said not in ("not yet", "busy") or time.monotonic() >= deadline:
+                break
+            time.sleep(0.5)
+        self.say(f"待受中の手の印の付け直し: {said}")
+        return said == "waiting"
 
     def confirm(self):
         """開き直した claude が、生き続けて、入力を受けられるか働いているか。入っている版で開いたか。"""

@@ -12,6 +12,7 @@
   - 統括（`view.left`）は最後。作業中の人と、入力欄に打ちかけの文がある人は待つ。1 人でも戻らなければ、残りの人は止めずに終わり、統括へ 1 通知らせる。
   - `--dry-run` で対象と飛ばす人を、`--status` で様子を見る。やめるのは `--cancel`。
   - `--night` を claude-waits の繰り返しの待ちに登録すると、夜（`claude-mode` が sleep）の間に自動で始まる。登録しなければ動かない。
+  - 開き直すと外れる待受中の手の印（`claude-state waiting`）は、付け直す（開き直したあとに人が打っていなければ）。
   - 設定 `roster.outdated.hold_cmd` で、いま開き直したくない役割を待たせられる（[docs/config.md](docs/config.md#rosterclaude-roster-セッションの名簿)）。
 
 ## [0.9.28] - 2026-12-26

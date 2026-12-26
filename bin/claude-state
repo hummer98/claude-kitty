@@ -15,6 +15,8 @@
   claude-state pending [SESSION_ID] [--json] [--clear]  判断待ちの一覧を出す（--clear は手で下ろす。下ろした時刻より前に
                                  終わったターンの判定の結果は、あとで届いても捨てる。docs/pending.md）
   claude-state judge SESSION_ID  判断待ちの判定の待ち行列を処理する（Stop の hook が切り離して起動する。手では呼ばない）
+  claude-state remark SESSION_ID --since T   開き直しで外れた手の待ちを付け直す（claude-roster restart --outdated が呼ぶ。手では
+                                 呼ばない）。T（止め始めた時刻）のあとに人が打った・ターンが始まったなら付けない
   claude-state repaint [--to SOCKET]   記録から全ペインの背景を塗り直す（kitty が設定を読み直すと色が消えるため）
   claude-state watch [--to SOCKET]... [--interval 1]   常駐。done のペインを見たら idle に戻す（systemd のユーザーサービスで動かす）。
                                  ディスクの使用率も見て、閾値を超えたら知らせる（config.json の disk_watch。lib/diskwatch.py）。
@@ -174,6 +176,33 @@ def apply_pending(event, payload, env, now, counter=None):
         if not isinstance(wid, int) or not isinstance(sock, str):
             return "no pane"
         return _apply(event, payload, env, now, d, sid, wid, sock, hooked=False, counter=counter)
+
+
+def apply_remark(env, sid, since, now=None):
+    """開き直すと外れた手の待ち（tag なし）を付け直す（claude-roster restart --outdated から）。since は止め始めた時刻。
+
+    apply_pending と同じく、呼んだプロセスのペインではなく、記録にあるペインに効かせる。付けるのは、開き直しの SessionStart が
+    もう通っていて（通る前に付けると消される）、そのあとに何も始まっていないときだけ: 人が答えたあとや、ほかのターンが
+    終わったあとに、古い問いの印を付けないため。答え: waiting / not yet（まだ通っていない）/ moved on / busy など。"""
+    now = time.time() if now is None else now
+    if env.get("CLAUDE_KITTY_STATE") == "off":
+        return "off"
+    if not valid_session_id(sid):
+        return "no session id"
+    d = state_dir(env)
+    with session_lock(d, sid) as got:
+        if not got:
+            return "busy"
+        prev = load(state_file(d, sid))
+        if prev is None or (prev.get("updated") or 0) <= since:
+            return "not yet"
+        rec = normalize(prev)
+        if rec["main"] or rec["waits"] or rec["agents"] or rec.get("state") == "done" or (rec.get("prompt_at") or 0) >= since:
+            return "moved on"
+        wid, sock = prev.get("window"), prev.get("socket")
+        if not isinstance(wid, int) or not isinstance(sock, str):
+            return "no pane"
+        return _apply("manual-waiting", {"session_id": sid}, env, now, d, sid, wid, sock, hooked=False)
 
 
 def apply_interrupted(env, sid, sockets, now):
@@ -860,6 +889,7 @@ def main(argv=None):
     p = sub.add_parser("pending"); p.add_argument("session", nargs="?"); p.add_argument("--json", action="store_true")
     p.add_argument("--clear", action="store_true", help="判断待ちを手で下ろす")
     p = sub.add_parser("judge"); p.add_argument("session")
+    p = sub.add_parser("remark"); p.add_argument("session"); p.add_argument("--since", type=float, required=True)
     p = sub.add_parser("watch"); p.add_argument("--to", action="append", help="見る kitty の socket（何度でも。省くと設定か $XDG_RUNTIME_DIR/kitty-*）")
     p.add_argument("--interval", type=float, default=1.0); p.add_argument("--once", action="store_true", help="1 回だけ見て終わる（確認用）")
     args = ap.parse_args(argv)
@@ -912,6 +942,9 @@ def main(argv=None):
         return 0
     if args.cmd == "pending":
         return cmd_pending(env, args.session, args.json, args.clear)
+    if args.cmd == "remark":
+        print(apply_remark(env, args.session, args.since))
+        return 0
     if args.cmd == "judge":
         return cmd_judge(env, args.session)
     if args.cmd == "watch":

@@ -729,6 +729,80 @@ class Manual(RolloutBase):
                 self.assertTrue(str(p).startswith(str(self.d)), p)
 
 
+class Remark(RolloutBase):
+    """待受中の手の印の付け直し（受入 24・29）。本物の claude-state と、SessionStart の hook を通す。"""
+
+    def setUp(self):
+        super().setUp()
+        self.after = self.d / "after"  # SessionStart のあとに起きること（この試験が書く sh の文）
+        self.after.write_text("")
+        h = self.d / "bin/hook"
+        h.write_text(f"""#!/bin/bash
+export KITTY_WINDOW_ID=2 KITTY_LISTEN_ON="unix:$XDG_RUNTIME_DIR/kitty-{self.kitty.pid}" CLAUDE_STATE_SKIP_NESTED_CHECK=1
+state() {{ python3 "{ROOT}/bin/claude-state" hook "$1"; }}
+echo "{{\\"session_id\\":\\"$1\\",\\"source\\":\\"resume\\"}}" | state SessionStart
+sid=$1; . "{self.after}"
+echo done >> "{self.d}/hook.log"
+""")
+        h.chmod(0o755)
+        self.env.update(FAKE_HOOK=str(h), CLAUDE_KITTY_STATE="on", CLAUDE_ROSTER_ROLLOUT_ALIVE="2")  # hook が終わってから確認が済む
+        self.open_all("dev-a")
+        self.hooked(1)
+        self.assertEqual(self.wid("dev-a"), 2)
+        self.sock = f"unix:{self.d}/rt/kitty-{self.kitty.pid}"
+
+    def hooked(self, n):
+        f = self.d / "hook.log"
+        self.wait_until(lambda: f.exists() and len(f.read_text().split()) >= n, what=f"hook {n} 回目の終わり")
+
+    def rec(self):
+        return json.loads((self.d / "rt/claude-state" / f"{self.sid['dev-a']}.json").read_text())
+
+    def ask(self, **kw):
+        self.write_state("dev-a", asked(window=2, socket=self.sock, role="dev-a", updated=time.time(), **kw))
+
+    def end(self):
+        self.outdated()
+        b = self.batch_end()
+        self.assertEqual(self.status_of(b), {"dev-a": "done"}, b)
+        return b["line"]
+
+    def test_mark_comes_back(self):  # 受入 24
+        self.ask()
+        self.assertNotIn("印が外れた", self.end())
+        rec = self.rec()
+        self.assertEqual((rec["state"], rec["reason"], list(rec["waits"])), ("waiting", "manual", ["manual"]))
+        self.assertGreater(rec["waits"]["manual"]["at"], 1e9)  # 前の記録が残ったのではなく、付け直したもの
+        sent = [" ".join(json.loads(x)) for x in (self.d / "kitten.log").read_text().splitlines()]
+        self.assertTrue([x for x in sent if "set-colors --match id:2 " in x], sent)  # 記録にあるペインに塗る
+
+    def test_no_mark_before_none_after(self):
+        self.write_state("dev-a", {"state": "idle", "window": 2, "socket": self.sock})
+        self.assertNotIn("印が外れた", self.end())
+        self.assertFalse(self.rec().get("waits"))
+
+    def test_user_typed_after_reopening(self):  # 受入 29
+        for name, then in (("打っただけ", ""), ("ターンも終わった", 'echo "{\\"session_id\\":\\"$sid\\"}" | state Stop\n')):
+            with self.subTest(name):
+                self.after.write_text('echo "{\\"session_id\\":\\"$sid\\",\\"prompt\\":\\"hi\\"}" | state UserPromptSubmit\n' + then)
+                if then:
+                    self.refresh()
+                    self.version(NEWER)
+                self.ask()
+                self.outdated()
+                line = self.batch_end(2 if then else 1)["line"]
+                self.assertIn("印が外れた: dev-a", line)
+                self.assertEqual(self.rec()["waits"], {})
+
+    def test_not_before_session_start(self):
+        """SessionStart がまだなら待つ（前に付けると、SessionStart が消すため）。"""
+        cmd = [sys.executable, str(ROOT / "bin/claude-state"), "remark", self.sid["dev-a"], "--since", repr(time.time() + 60)]
+        self.ask()
+        self.assertEqual(subprocess.run(cmd, env=self.env, capture_output=True, text=True).stdout.strip(), "not yet")
+        (self.d / "rt/claude-state" / f"{self.sid['dev-a']}.json").unlink()
+        self.assertEqual(subprocess.run(cmd, env=self.env, capture_output=True, text=True).stdout.strip(), "not yet")
+
+
 class Night(RolloutBase):
     SINCE = 1000.5
 
