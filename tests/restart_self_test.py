@@ -68,7 +68,9 @@ class Refusal(unittest.TestCase):
 
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "偽の claude が /proc を読む")
-class Live(unittest.TestCase):
+class LiveBase(unittest.TestCase):
+    """偽の kitty・claude と本物の claude-wait（試験は持たない。restart_outdated_test も使う）。"""
+
     def setUp(self):
         base = os.environ.get("TMPDIR")
         self.tmp = tempfile.TemporaryDirectory(dir=base if base and os.path.isdir(base) else None)
@@ -268,6 +270,9 @@ class Live(unittest.TestCase):
         self.wait_until(lambda: subprocess.run(["pgrep", "-f", "--", name], capture_output=True).stdout, what="保護するプロセス")
         self.config([name])
 
+
+@unittest.skipUnless(sys.platform.startswith("linux"), "偽の claude が /proc を読む")
+class Live(LiveBase):
     # ---- ほかの役割（その場の restart） ----
 
     def test_guard_does_not_stop_restart_of_others(self):  # 受入 1

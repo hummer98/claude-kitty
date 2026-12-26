@@ -199,7 +199,8 @@ def load_state_config(env, path=None):
             "left": env.get("CLAUDE_VIEW_LEFT") or left, "pending_judge": judge, "session_title": title}
 
 
-DEFAULT_ROSTER = {"models": {}, "ignore": [], "generations": 5, "keep_absent_hours": 24, "claude": {}}
+DEFAULT_ROSTER = {"models": {}, "ignore": [], "generations": 5, "keep_absent_hours": 24, "claude": {},
+                  "outdated": {"hold_cmd": None}}
 
 
 def _plain(v):
@@ -208,9 +209,10 @@ def _plain(v):
 
 
 def load_roster_config(env, path=None):
-    """claude-roster の設定 {"models", "ignore", "generations", "keep_absent_hours", "claude"} を返す（無ければ既定）。
+    """claude-roster の設定 {"models", "ignore", "generations", "keep_absent_hours", "claude", "outdated"} を返す（無ければ既定）。
 
     claude はフォルダ → claude の代わりに claude-wait が開くコマンド（CLAUDE_WAIT_CLAUDE。プロジェクトごとの包み）。
+    outdated.hold_cmd は restart --outdated で待たせる役割を 1 行に 1 つ出すコマンド（/bin/sh -c で動かす）。
 
     壊れていれば ValueError（別のモデルで開き直さないよう、呼ぶ側は既定に戻さずに止める）。"""
     path = Path(path) if path else config_path(env)
@@ -238,7 +240,12 @@ def load_roster_config(env, path=None):
         raise ValueError(f"{path} の roster.generations は 1〜50")
     if isinstance(h, bool) or not isinstance(h, (int, float)) or h < 0:
         raise ValueError(f"{path} の roster.keep_absent_hours は 0 以上の数")
-    out.update(models=r.get("models", {}), ignore=r.get("ignore", []), generations=g, keep_absent_hours=h, claude=c)
+    o = r.get("outdated", {})
+    # 打ち間違いを黙って読み飛ばすと、待たせるはずの人を止めてしまうので、知らない項目も断る
+    if not isinstance(o, dict) or set(o) - {"hold_cmd"} or not (o.get("hold_cmd") is None or _plain(o["hold_cmd"])):
+        raise ValueError(f"{path} の roster.outdated は {{\"hold_cmd\": コマンドの文字列}}")
+    out.update(models=r.get("models", {}), ignore=r.get("ignore", []), generations=g, keep_absent_hours=h, claude=c,
+               outdated={"hold_cmd": o.get("hold_cmd")})
     return out
 
 

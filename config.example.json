@@ -81,7 +81,8 @@
     "ignore": ["scratch"],
     "generations": 5,
     "keep_absent_hours": 24,
-    "claude": {"~/work/app": "~/bin/claude-bypass-app"}
+    "claude": {"~/work/app": "~/bin/claude-bypass-app"},
+    "outdated": {"hold_cmd": null}
   },
   "relay": {
     "enabled": true,

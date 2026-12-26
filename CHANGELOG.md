@@ -6,6 +6,14 @@
 
 ## [Unreleased]
 
+### 追加
+
+- `claude-roster restart --outdated`: Claude Code を更新したあと、古い版で動いている全員を、手の空いた人から 1 人ずつ、同じペイン・同じ会話で開き直す。これまでは 1 人ずつ `restart` を打つか、全員の手が空くのを待って `reboot` するしかなかったため（[docs/roster.md](docs/roster.md#版の古い全員を開き直す--outdated)）。
+  - 統括（`view.left`）は最後。作業中の人と、入力欄に打ちかけの文がある人は待つ。1 人でも戻らなければ、残りの人は止めずに終わり、統括へ 1 通知らせる。
+  - `--dry-run` で対象と飛ばす人を、`--status` で様子を見る。やめるのは `--cancel`。
+  - `--night` を claude-waits の繰り返しの待ちに登録すると、夜（`claude-mode` が sleep）の間に自動で始まる。登録しなければ動かない。
+  - 設定 `roster.outdated.hold_cmd` で、いま開き直したくない役割を待たせられる（[docs/config.md](docs/config.md#rosterclaude-roster-セッションの名簿)）。
+
 ## [0.9.28] - 2026-12-26
 
 ### 変更

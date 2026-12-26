@@ -4305,6 +4305,7 @@ SIDE_TESTS = {
     "mode_test": "Mode",
     "reboot_test": "Reboot",
     "restart_self_test": "RestartSelf",
+    "restart_outdated_test": "RestartOutdated",
     "forget_test": "Forget",
     "standby_equal_test": "StandbyEqual",
     "roster_silent_test": "RosterSilent",

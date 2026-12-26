@@ -166,6 +166,7 @@ hook は `tools/install.sh --hooks=lang` と明示したときだけ入ります
 | `generations` | `5` | 残す名簿の世代の数（1〜50） |
 | `keep_absent_hours` | `24` | ペインが無くなった役割を、自動の保存で名簿に残す時間（`claude-roster sleep` で寝かせた役割には効かない。ずっと残す） |
 | `claude` | `{}` | フォルダ → 開き直すときに claude の代わりに使う、引数なしの実行ファイル（`claude-wait` の `CLAUDE_WAIT_CLAUDE`。1 語として起動するので、引数が要るなら包みのスクリプトに書く。空白・制御文字は使えない）。プロジェクトごとに権限のモードや環境の守りを決めた包みを使うとき。いちばん長く当たるフォルダを選ぶ。先頭の `~` は広げる |
+| `outdated` | `{"hold_cmd": null}` | `hold_cmd`: `claude-roster restart --outdated` で、いま開き直さずに待たせる役割を出すコマンド（文字列。`/bin/sh -c` で動かし、標準出力の 1 行に 1 つの役割名）。例 `{"outdated": {"hold_cmd": "~/bin/roles-in-use"}}`。0 以外で終わる・10 秒で終わらないときは、だれも止めずに待つ。`outdated` に知らない項目があると読み込みで止まる（打ち間違いで、待たせるはずの人を止めないため） |
 
 名簿の場所は `$CLAUDE_ROSTER_DIR`（既定 `~/.local/share/claude-kitty`）。詳細は [roster.md](roster.md)。
 
