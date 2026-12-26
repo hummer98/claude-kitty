@@ -74,7 +74,7 @@ class LiveBase(unittest.TestCase):
     def setUp(self):
         base = os.environ.get("TMPDIR")
         self.tmp = tempfile.TemporaryDirectory(dir=base if base and os.path.isdir(base) else None)
-        d = self.d = Path(self.tmp.name)
+        d = self.d = Path(self.tmp.name).resolve()  # TMPDIR がリンクを通っていても、claude の $PWD（実体）と比べられるように
         for sub in ("sessions", "rt", "bin", "data", "work", "other", "logs"):
             (d / sub).mkdir()
         (d / "rt").chmod(0o700)

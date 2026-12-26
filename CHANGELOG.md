@@ -15,6 +15,10 @@
   - 開き直すと外れる待受中の手の印（`claude-state waiting`）は、付け直す（開き直したあとに人が打っていなければ）。
   - 設定 `roster.outdated.hold_cmd` で、いま開き直したくない役割を待たせられる（[docs/config.md](docs/config.md#rosterclaude-roster-セッションの名簿)）。
 
+### 修正
+
+- `claude-roster restart`（その場・自分の予約）: 止める直前の確認の途中で人が送信すると、作業中になったばかりの claude を止めることがあった。合図の直前に、セッションの記録をもう一度読むようにした。
+
 ## [0.9.28] - 2026-12-26
 
 ### 変更

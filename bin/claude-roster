@@ -985,6 +985,35 @@ def stop_check(t):
     return batch_marks(b)
 
 
+def last_look(t):
+    """合図の直前の、最後の一目。(段階, 理由)。よければ (None, None)。
+
+    stop_check は kitten や claude-state を起こすので、idle を見てから終わるまでに時間がかかり、その間に人が送信すると、
+    作業中の claude を止めてしまう（送信した瞬間の入力欄は空に見える）。ここはファイルを読むだけで、セッションの記録を最後に見る。"""
+    def state(sid):
+        from kstate import alive, load, state_dir, state_file
+        try:
+            rec = load(state_file(state_dir(ENV), sid))
+        except ValueError:
+            return "", None
+        return (rec.get("state") or "", rec) if rec and alive(rec) else ("", None)
+
+    word, state_rec = state(t["sid"])
+    front_state = state(t["old_sid"]) if t["bg"] else None
+    if t["had_state"] and not word:
+        return "unknown", "claude-state の記録を読めない"
+    by_pid = {s["pid"]: s for s in live_sessions()}
+    rec = by_pid.get(t["rec_pid"])
+    if not rec or not rec.get("sessionId"):
+        return "unknown", "セッションの記録を読めない"
+    if rec["sessionId"] != t["sid"]:
+        return "changed", f"会話が変わった（{t['sid'][:8]} → {rec['sessionId'][:8]}）"
+    why = R.restart_not_idle(t["role"], rec, word, state_rec)
+    if not why and t["bg"]:
+        why = R.parked_front_refusal(t["role"], by_pid.get(t["front"]), *front_state)
+    return ("busy", why) if why else (None, None)
+
+
 def restart_stop(t, timeout):
     """止めて、開き直したのを確認する（その場の restart と、自分の予約の両方が使う）。(段階, 文)。
 
@@ -1031,6 +1060,8 @@ def _restart_stop(t, timeout, nxt):
     restart_test_point("before-recheck")
     # 止める直前にもう一度: 同じプロセスのまま idle か（確認してから送るまでの間に動き出していないか）
     stage, why = stop_check(t)
+    if not stage:
+        stage, why = last_look(t)
     if stage:
         nxt.unlink(missing_ok=True)
         return stage, why
@@ -2500,7 +2531,9 @@ def write_json(path, data):
     """書きかけを読ませないよう、別のファイルに書いてから置き換える。"""
     path = Path(path)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False))
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)  # 役割や失敗の理由が入るので本人だけ
+    with os.fdopen(fd, "w") as fh:
+        fh.write(json.dumps(data, ensure_ascii=False))
     os.replace(tmp, path)
 
 
@@ -2661,7 +2694,7 @@ def pane_text(sock, wid):
     """ペインの画面（色つき）。読めなければ None。打ちかけの文が入るので、呼ぶ側は中身を出さない。"""
     try:
         r = kitten(sock, "get-text", "--ansi", "--match", f"id:{wid}", check=False)
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, ValueError, subprocess.SubprocessError):  # ValueError: 文字として読めない（UnicodeDecodeError）
         return None
     return r.stdout if r.returncode == 0 else None
 
@@ -2691,9 +2724,10 @@ def held_roles(cmd):
     """設定 roster.outdated.hold_cmd が出した役割: (名前の集合か None, 失敗の説明)。無ければ空。"""
     if not cmd:
         return set(), None
+    from waits import run_group  # 時間切れのとき、コマンドの起こした子もグループごと止める（30 秒ごとに呼ぶので、残ると増え続ける）
     limit = envf("CLAUDE_ROSTER_ROLLOUT_HOLD_TIMEOUT", 10)
     try:
-        r = subprocess.run(["/bin/sh", "-c", cmd], capture_output=True, text=True, timeout=limit, stdin=subprocess.DEVNULL)
+        r = run_group(["/bin/sh", "-c", cmd], timeout=limit)
     except subprocess.TimeoutExpired:
         return None, f"{limit:.0f} 秒で終わらない"
     except (OSError, ValueError) as e:
@@ -2867,7 +2901,8 @@ def start_rollout(args, view, conf, targets, skipped, night=None):
 
 def cmd_outdated(args, view, conf):
     targets, skipped, versions, rows = outdated_people(args, view)
-    if rows and not versions and not any(r["blocked"] is None and r["installed"] for r in rows):
+    able = [r for r in rows if r["blocked"] is None]
+    if able and not any(r["installed"] for r in able):
         for role, why in skipped:
             print(f"飛ばす: {role}（{why}）")
         die("入っている Claude Code の版を読めない（だれも開き直さない）")
@@ -3183,29 +3218,67 @@ class RestartWorker(Worker):
         self.say(f"待受中の手の印の付け直し: {said}")
         return said == "waiting"
 
+    def follow(self, gone):
+        """確認の間に claude が終わったとき、ほかの操作（手動の restart・reboot・sleep）のためかを見る。
+
+        答え: (開き直した claude の pid, None) / (None, 済みとみなす理由) / (None, None)＝落ちたか、人が閉じた。
+        restart と sleep は役割の「止める」ロックを、reboot は reboot のロックを終わりまで持つので、持たれている間は待つ。
+        人の /exit は、起動してすぐ落ちたのと確かには見分けられないので、失敗のままにする（全員が落ちる版で進み続けないため）。"""
+        t = self.t
+        grace, deadline = envf("CLAUDE_ROSTER_ROLLOUT_FOLLOW", 3), time.monotonic() + 300
+        quiet = None
+        while True:
+            locks = [reboot_lock(shared=True), role_lock("stop", self.role)]
+            held = None in locks
+            for x in locks:
+                if x is not None:
+                    x.close()
+            # ロックを見たあとに読む（放された直後なら、放す前に書かれたものが必ず見える）
+            rec = R.reopened_record(live_sessions(), t["sid"], gone)
+            if rec:
+                return rec["pid"], None
+            entry = ((load_roster() or {}).get("sessions") or {}).get(self.role) or {}
+            if entry.get("sleeping") and entry.get("session_id") == t["sid"]:
+                self.batch["mark_lost"] = False  # 寝かせたのは人。印の付け直しも知らせも要らない
+                return None, "開き直したあとに寝かされた"
+            now = time.monotonic()
+            quiet = None if held else quiet or now
+            if now >= deadline or (quiet is not None and now - quiet >= grace):
+                return None, None
+            time.sleep(0.2)
+
     def confirm(self):
         """開き直した claude が、生き続けて、入力を受けられるか働いているか。入っている版で開いたか。"""
         pid, want, before = self.t["reopened_pid"], self.batch["want"], self.batch["before"]
         st, t0 = start_time(pid), time.monotonic()
         alive_for, limit = envf("CLAUDE_ROSTER_ROLLOUT_ALIVE", 10), envf("CLAUDE_ROSTER_ROLLOUT_BACK_WAIT", 60)
-        opened = None
+        opened, gone = None, {self.t["target"]}
         while True:
             # 会話の ID でなく pid で追う（開き直した直後に人が /clear しても、戻ったことは変わらない）
             rec = next((s for s in live_sessions() if s.get("pid") == pid), None) or {}
             took = time.monotonic() - t0
             if st is None or start_time(pid) != st:
-                return "failed", f"開き直した claude（pid {pid}）が {took:.0f} 秒で終わった"
+                gone.add(pid)
+                again, why = self.follow(gone)
+                if again is None:
+                    return ("ok", why) if why else ("failed", f"開き直した claude（pid {pid}）が {took:.0f} 秒で終わった")
+                self.say(f"ほかの操作で開き直された（pid {pid} → {again}）")
+                pid, st, t0, opened = again, start_time(again), time.monotonic(), None
+                continue
             if opened is None and rec.get("version"):
                 opened = rec["version"]
                 self.batch["opened"] = opened
                 if not RO.opened_ok(before, want, opened) and not RO.opened_ok(
                         before, want, opened, installed_version(self.t["waiter_pid"], self.t["cwd"])):
+                    self.batch["usable"] = True  # 動いてはいるので、急がない
                     return "failed", f"入っている版（{want}）でなく {opened} で開いた"
             if opened and took >= alive_for:
                 status, screen = rec.get("status"), None
                 if status == "idle":
                     text = pane_text(self.t["socket"], self.t["wid"])
                     screen = RO.is_choice_screen(text) if text and text.strip() else None
+                    if screen is None and len(gone) > 1:
+                        screen = False  # ほかの操作（reboot）でペインが替わると画面を読めない。その操作が戻ったことを見ている
                 if RO.back_state(status, screen):
                     return "ok", f"{before} → {opened}（pid {pid}）"
             if took >= limit:
@@ -3216,12 +3289,12 @@ class RestartWorker(Worker):
     def end_batch(self, stage, why):
         """組の 1 人の終わり: 知らせず、結果を書くだけ（進行役が読む）。進行役がもういなければ、止めたあとの失敗だけは知らせる。"""
         b = self.batch
-        shell = stage == "failed" and start_time(self.t["target"]) != self.t["start"] and not sid_live(self.t["sid"])
         if stage == "failed" and not coordinator_alive(b):
             text = f"claude-roster restart --outdated: {self.role} を止め始めたあとに失敗した（進行役も終わっている）: {why}"
             if self.role == self.plan["left"] or not self.send_relay(self.plan["left"], self.failure_text(text)):
                 self.desktop(text)
-        self.finish({"stage": stage, "why": why, "want": b.get("want"), "opened": b.get("opened"), "shell": shell,
+        self.finish({"stage": stage, "why": why, "want": b.get("want"), "opened": b.get("opened"),
+                     "urgent": stage == "failed" and not b.get("usable"),
                      "mark_lost": bool(b.get("mark_lost")) and stage in ("ok", "failed")})
         return 0 if stage == "ok" else 1
 
@@ -3261,7 +3334,7 @@ class RolloutWorker(Worker):
         self.count = 0
         self.want = None  # 最後に開こうとした版
         self.opened = []
-        self.shell = False
+        self.urgent = False  # 夜でも、その場で知らせる失敗があった
 
     def run(self):
         if self.cancelled():
@@ -3415,7 +3488,7 @@ class RolloutWorker(Worker):
         self.want = res.get("want") or self.want
         if res.get("opened"):
             self.opened.append(res["opened"])
-        self.shell = self.shell or bool(res.get("shell"))
+        self.urgent = self.urgent or bool(res.get("urgent"))
         p["mark_lost"] = bool(res.get("mark_lost"))
         if res["stage"] == "changed" and start_time(t["target"]) != t["start"]:
             p["status"] = "waiting"
@@ -3458,8 +3531,7 @@ class RolloutWorker(Worker):
                 how = "途中で死んだ" if not alive else "終わらない"
                 begun = read_state(mark)
                 if mark.exists():
-                    gone = start_time(t["target"]) != t["start"] and not sid_live(t["sid"])
-                    return {"stage": "failed", "why": f"止め始めたあと、作業プロセスが{how}", "shell": gone,
+                    return {"stage": "failed", "why": f"止め始めたあと、作業プロセスが{how}", "urgent": True,
                             "want": (begun or {}).get("want")}
                 if alive:
                     return {"stage": "failed", "why": f"作業プロセスが{how}"}  # まだ動いているので、次の人へ進まない
@@ -3483,9 +3555,10 @@ class RolloutWorker(Worker):
             save_outdated(data, path)
         except OSError as e:
             self.say(f"記録を書けない: {e}")
-        # 知らせは組につき 1 通。夜は claude-waits の道（--night の stdout）で届くので、だれかがシェルに戻ったままのときだけ送る
+        # 知らせは組につき 1 通。夜は claude-waits の道（--night の stdout）で届くので、
+        # 使える状態に戻ったと言えない人がいるときだけ送る（シェルに戻った・確認の画面で止まった・時間切れのあとで終わりうる）
         lead_failed = any(p["lead"] and p["status"] == "failed" for p in self.people)
-        if lead_failed or ((self.night is None or self.shell) and not self.send_relay(self.left, f"{line}\nログ: {self.log_path}")):
+        if lead_failed or ((self.night is None or self.urgent) and not self.send_relay(self.left, f"{line}\nログ: {self.log_path}")):
             self.desktop(line)
         self.save(people=RO.summary(self.people), line=line)
         self.finish({"stage": stage, "why": why, "line": line})

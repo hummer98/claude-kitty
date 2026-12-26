@@ -51,6 +51,7 @@ VERSIONED = FAKE_CLAUDE.replace("sid=$2; model=\"\"", r"""
 v=$(cat ./.version 2>/dev/null || cat "$FAKE_VERSION")
 if [ "$1" = --version ]; then echo "$PWD" >> "$FAKE_LOGDIR/version.log"; [ -n "$v" ] || exit 1; echo "$v (Claude Code)"; exit 0; fi
 [ -s "$FAKE_LOGDIR/open-as" ] && v=$(cat "$FAKE_LOGDIR/open-as")
+[ -s "$FAKE_START_DELAY_FILE" ] && sleep "$(cat "$FAKE_START_DELAY_FILE")"
 sid=$2; model=""
 """, 1).replace(
     '''"$([ -n "$nm" ] && printf ',"name":"%s"' "$nm")" >''', '''",\\"version\\":\\"$v\\"" >''')
@@ -60,9 +61,17 @@ case " $* " in *" get-text "*)
   for a in "$@"; do case "$a" in id:*) n=${a#id:};; esac; done
   echo "get-text $n" >> "$FAKE_LOGDIR/text.log"
   cat "$FAKE_LOGDIR/screen-$n" 2>/dev/null || cat "$FAKE_LOGDIR/screen"
+  . "$(dirname "$0")/at-last" on-text
   exit 0;;
 esac
-exec "$(dirname "$0")/kitten-flaky" "$@"
+"$(dirname "$0")/kitten-flaky" "$@"; rc=$?
+case " $* " in *" ls "*) . "$(dirname "$0")/at-last" on-ls;; esac
+exit $rc
+"""
+
+# 続きの指示（.next）があり、まだ止めていない間 = 止める直前の最後の確認の中。そのときに $FAKE_LOGDIR/<引数 1> の文を 1 回だけ動かす
+AT_LAST = r"""f="$FAKE_LOGDIR/$1"
+if [ -f "$f" ] && ls "$XDG_RUNTIME_DIR"/claude-wait/*.next > /dev/null 2>&1; then mv "$f" "$f.ran"; . "$f.ran"; fi
 """
 
 
@@ -251,6 +260,7 @@ class RolloutBase(base.LiveBase):
         for name, body in (("claude", VERSIONED), ("kitten", KITTEN)):
             (d / "bin" / name).write_text(body)
             (d / "bin" / name).chmod(0o755)
+        (d / "bin/at-last").write_text(AT_LAST)
         (d / "bin/active").write_text('#!/bin/sh\nexit "$(cat "$FAKE_LOGDIR/active.rc")"\n')
         (d / "bin/active").chmod(0o755)
         (d / "logs/active.rc").write_text("1")
@@ -344,6 +354,14 @@ class RolloutBase(base.LiveBase):
         tmp.write_text(json.dumps({"mode": mode, "since": since}))
         os.replace(tmp, f)
 
+    def send_during(self, what, role):
+        """止める直前の確認の what（on-ls・on-text・on-state）を答えた瞬間に、人が送信して busy になる。"""
+        f = self.d / "sessions" / f"{self.panes[role]['front']}.json"
+        (self.d / "logs" / what).write_text(f"sed 's/\"status\": *\"idle\"/\"status\":\"busy\"/' '{f}' > '{f}.tmp' && mv '{f}.tmp' '{f}'\n")
+
+    def failed_versions(self):
+        return json.loads((self.d / "state/claude-kitty/restart-outdated.json").read_text())["failed_versions"]
+
     def coordinator(self):
         return self.batches()[-1]["pid"]
 
@@ -379,8 +397,10 @@ class Manual(RolloutBase):
         self.assertEqual(seq, ["term", "start"] * 3)  # 1 人が戻ってから次の人を止める
         for r in self.ROLES:
             js = self.session(r)
-            self.assertEqual((js["version"], js["cwd"]), (NEW, str(self.d / "work")))
-            self.assertIn(f"start {self.sid[r]} model=opus cwd={self.d / 'work'}", self.lines()[3:])
+            work = os.path.realpath(self.d / "work")  # TMPDIR がリンクを通っていても、claude の $PWD は実体
+            self.assertEqual((js["version"], os.path.realpath(js["cwd"])), (NEW, work))
+            opened = [x.split(" cwd=") for x in self.lines()[3:] if x.startswith(f"start {self.sid[r]} ")]
+            self.assertEqual([(a, os.path.realpath(b)) for a, b in opened], [(f"start {self.sid[r]} model=opus", work)])
             self.assertIsNone(self.panes[r]["wait"].poll())  # 同じ claude-wait = 同じペイン
         self.assertEqual({m["pid"] for m in self.marks()}, pids)  # 合図の相手は、計画の pid だけ
         self.assertIsNone(other.poll())
@@ -419,6 +439,14 @@ class Manual(RolloutBase):
         self.version("")
         self.assertIn("版を読めない", self.outdated(ok=(1,)).stderr)
         self.assertFalse(list(self.d.glob("rt/claude-roster/restart-*")))
+
+    def test_nobody_can_be_reopened(self):  # 版を読めないのとは別
+        self.open_all("dev-a")
+        self.set_session("dev-a", kind="bg")
+        r = self.outdated()
+        self.assertIn("飛ばす: dev-a（背景", r.stdout)
+        self.assertIn("開き直せる人の中に、古い版の人はいない", r.stdout)
+        self.assertNotIn("版を読めない", r.stderr)
 
     def test_bad_arguments(self):
         for args in (["restart"], ["restart", "--night"], ["restart", "--outdated", "dev-a"], ["restart", "--outdated", "--model", "x"],
@@ -521,6 +549,88 @@ class Manual(RolloutBase):
         self.assertEqual((self.terms(), self.marks()), ([], []))
         self.assertFalse(self.next_file().exists())
 
+    def test_sent_while_reading_the_screen(self):  # 受入 2・7（送信した瞬間の入力欄は空に見える）
+        self.open_all("dev-a")
+        self.send_during("on-text", "dev-a")
+        self.outdated()
+        self.wait_why("dev-a", "status=busy")
+        self.assertTrue((self.d / "logs/on-text.ran").exists())
+        self.assertEqual((self.terms(), self.marks()), ([], []))
+        self.assertFalse(self.next_file().exists())
+        self.set_session("dev-a", status="idle")
+        self.assertEqual(self.status_of(self.batch_end()), {"dev-a": "done"})
+
+    def test_sent_right_before_the_stop_of_a_reservation(self):
+        """自分の予約: 最後の kitten ls の間に送信された。"""
+        self.open_all("dev-a", status="busy")
+        self.reserve()
+        self.send_during("on-ls", "dev-a")
+        self.set_session("dev-a", status="idle")
+        self.wait_until(lambda: (self.d / "logs/on-ls.ran").exists(), what="最後の ls")
+        self.wait_until(lambda: not self.next_file().exists(), what="続きの指示を消した")
+        self.assertEqual(self.terms(), [])
+        self.set_session("dev-a", status="idle")
+        self.assertEqual(self.result()["stage"], "ok")
+
+    def test_sent_right_before_the_stop_of_a_restart(self):
+        """その場の restart: 最後の claude-state get の間に送信された。"""
+        self.open_all("dev-a")
+        shim = self.d / "bin/python3"
+        shim.write_text(f"""#!/bin/sh
+case "$1" in */claude-state) . "{self.d}/bin/at-last" on-state;; esac
+exec "{sys.executable}" "$@"
+""")
+        shim.chmod(0o755)
+        self.send_during("on-state", "dev-a")
+        self.assertIn("status=busy", self.roster("restart", "dev-a", ok=(3,)).stderr)
+        self.assertTrue((self.d / "logs/on-state.ran").exists())
+        self.assertEqual(self.terms(), [])
+        self.assertFalse(self.next_file().exists())
+
+    def confirming(self, *roles):
+        """dev-a が開き直って、戻ったかの確認の途中（ALIVE 秒）にする。"""
+        self.env["CLAUDE_ROSTER_ROLLOUT_ALIVE"] = "3"
+        self.open_all(*roles)
+        self.outdated()
+        self.wait_until(lambda: (self.session("dev-a") or {}).get("version") == NEW, what="開き直した")
+        time.sleep(0.8)  # 専用のプロセスが開き直したのを見つけて、止めるロックを放す
+        self.refresh()
+
+    def test_manual_restart_while_confirming(self):
+        self.confirming("dev-a", "dev-b")
+        self.assertIn("開き直した", self.roster("restart", "dev-a").stdout)
+        b = self.batch_end()
+        self.assertEqual(self.status_of(b), {"dev-a": "done", "dev-b": "done"}, b)
+        self.assertEqual(self.terms(), ["dev-a", "dev-a", "dev-b"])
+        self.assertEqual(self.failed_versions(), [])
+
+    def test_slow_manual_restart_while_confirming(self):
+        """止まってから開くまでが長くても、止めるロックが持たれている間は待つ。"""
+        self.env["CLAUDE_ROSTER_ROLLOUT_FOLLOW"] = "0.3"
+        self.env["FAKE_START_DELAY_FILE"] = str(self.d / "delay")
+        self.confirming("dev-a")
+        (self.d / "delay").write_text("2")
+        self.roster("restart", "dev-a")
+        self.assertEqual(self.status_of(self.batch_end()), {"dev-a": "done"})
+
+    def test_sleep_while_confirming(self):
+        self.env.update(FAKE_LS_LIVE="1", FAKE_LS_AUTOCLOSE="1")
+        self.confirming("lead", "dev-a", "dev-b")
+        self.assertIn("寝かせた", self.roster("sleep", "dev-a").stdout)
+        b = self.batch_end()
+        self.assertEqual(self.status_of(b), {"lead": "done", "dev-a": "done", "dev-b": "done"}, b)
+        self.assertEqual(self.failed_versions(), [])
+
+    def test_broken_screen_text(self):
+        """文字として読めない画面の人は待つだけで、ほかの人は続く。"""
+        self.open_all("dev-a", "dev-b")
+        Path(self.screen_file("dev-a")).write_bytes(EMPTY.encode() + b"\xff\xfe")
+        self.outdated()
+        self.wait_until(lambda: self.terms() == ["dev-b"], what="dev-b")
+        self.wait_why("dev-a", "入力欄が空か分からない")
+        self.screen("dev-a", EMPTY)
+        self.assertEqual(self.status_of(self.batch_end()), {"dev-a": "done", "dev-b": "done"})
+
     def test_draft_until_the_limit(self):
         self.env["CLAUDE_ROSTER_ROLLOUT_LIMIT"] = "1.5"
         self.open_all("dev-a")
@@ -553,6 +663,19 @@ class Manual(RolloutBase):
         self.outdated()
         self.wait_why("dev-a", "待たせている")
         self.assertEqual((self.terms(), self.marks()), ([], []))
+
+    def test_hold_cmd_timeout_leaves_nothing_running(self):
+        self.env["CLAUDE_ROSTER_ROLLOUT_HOLD_TIMEOUT"] = "0.5"
+        self.config(outdated={"hold_cmd": f"sleep 300 & echo $! > '{self.d}/child'; wait"})
+        self.open_all("dev-a")
+        self.outdated()
+        self.wait_why("dev-a", "終わらない")
+        pid = int((self.d / "child").read_text())
+        self.addCleanup(lambda: P.alive(pid) and os.kill(pid, signal.SIGKILL))
+        self.outdated("--cancel")
+        self.batch_end()
+        pid = int((self.d / "child").read_text())
+        self.wait_until(lambda: not P.alive(pid), t=3, what="hold_cmd の子の終わり")
 
     def test_only_one_batch_and_cancel(self):  # 受入 11
         self.open_all("dev-a", status="busy")
@@ -696,6 +819,18 @@ class Manual(RolloutBase):
         b = self.batch_end()
         self.assertEqual(self.status_of(b), {"dev-a": "done", "dev-b": "done"})
         self.assertEqual(sorted(self.terms()), ["dev-a", "dev-b"])
+
+    def test_own_reservation_is_not_overtaken(self):  # 受入 22（予約がある間、組はその人を止めない）
+        self.open_all("dev-a")
+        self.screen("dev-a", DRAFT)
+        self.outdated()
+        self.wait_why("dev-a", "打ちかけ")
+        self.env["CLAUDE_ROSTER_RESTART_SETTLE"] = "4"  # 予約の方を遅くして、組が先に止められる形にする
+        self.reserve()
+        self.screen("dev-a", EMPTY)
+        self.wait_why("dev-a", "ほかで予約してある")
+        self.assertEqual(self.status_of(self.batch_end()), {"dev-a": "done"})
+        self.assertEqual((self.terms(), self.marks()), (["dev-a"], []))  # 止めたのは予約の方
 
     def test_short_conflict_is_retried(self):  # 受入 28
         self.open_all("dev-a")
@@ -957,6 +1092,30 @@ class Night(RolloutBase):
         self.batch_end()
         self.assertEqual(self.relayed(), 1)
         self.assertIn("失敗: dev-a", self.night(0))
+
+    def test_stuck_at_a_choice_is_told_at_once(self):  # 受入 4'・20（夜でもその場で 1 通）
+        self.open_all("dev-a")
+        self.hook(f"open({self.screen_file('dev-a')!r}, 'w').write({TRUST!r})\n", at="after-term")
+        self.night(1)
+        self.batch_end()
+        self.assertEqual(self.relayed(), 1)
+
+    def test_not_stopped_in_time_is_told_at_once(self):
+        """時間切れのあとで終わると、続きの指示が無いのでシェルに戻る。"""
+        self.open_pane("dev-a", status="idle", FAKE_IGNORE_TERM="1")
+        self.version(NEW)
+        self.outdated("--night", "--timeout", "1", ok=(1,))
+        self.assertEqual(self.status_of(self.batch_end()), {"dev-a": "failed"})
+        self.assertEqual(self.relayed(), 1)
+
+    def test_record_is_private(self):
+        self.open_all("dev-a")
+        old = os.umask(0o022)
+        self.addCleanup(os.umask, old)
+        self.night(1)
+        self.batch_end()
+        f = self.d / "state/claude-kitty/restart-outdated.json"
+        self.assertEqual(f.stat().st_mode & 0o777, 0o600)
 
     def test_crashed_coordinator_and_reboot_of_the_pc(self):  # 受入 17・30
         self.open_all("dev-a", status="busy")
