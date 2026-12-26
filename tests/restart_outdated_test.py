@@ -929,6 +929,15 @@ echo done >> "{self.d}/hook.log"
                 self.assertIn("印が外れた: dev-a", line)
                 self.assertEqual(self.rec()["waits"], {})
 
+    def test_user_typed_and_saw_the_answer(self):  # 受入 29
+        """打って、ターンが終わり、人が見て idle になった: 残っている手がかりは、打った時刻だけ。"""
+        said = 'echo "{\\"session_id\\":\\"$sid\\",\\"prompt\\":\\"hi\\"}" | state '
+        self.after.write_text(said + "UserPromptSubmit\n" + said + "Stop\n" + said + "seen\n")
+        self.ask()
+        self.assertIn("印が外れた: dev-a", self.end())
+        rec = self.rec()
+        self.assertEqual((rec["state"], rec["waits"], rec["main"]), ("idle", {}, False))
+
     def test_not_before_session_start(self):
         """SessionStart がまだなら待つ（前に付けると、SessionStart が消すため）。"""
         cmd = [sys.executable, str(ROOT / "bin/claude-state"), "remark", self.sid["dev-a"], "--since", repr(time.time() + 60)]
