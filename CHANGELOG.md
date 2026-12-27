@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+## [0.9.29] - 2026-12-27
+
 ### 追加
 
 - `claude-roster restart --outdated`: Claude Code を更新したあと、古い版で動いている全員を、手の空いた人から 1 人ずつ、同じペイン・同じ会話で開き直す。これまでは 1 人ずつ `restart` を打つか、全員の手が空くのを待って `reboot` するしかなかったため（[docs/roster.md](docs/roster.md#版の古い全員を開き直す--outdated)）。
@@ -13,6 +15,7 @@
   - `--dry-run` で対象と飛ばす人を、`--status` で様子を見る。やめるのは `--cancel`。
   - `--night` を claude-waits の繰り返しの待ちに登録すると、夜（`claude-mode` が sleep）の間に自動で始まる。登録しなければ動かない。
   - 開き直すと外れる待受中の手の印（`claude-state waiting`）は、付け直す（開き直したあとに人が打っていなければ）。
+  - Artifact のコメントの自動の見張りは、開き直すと止まる。戻すには、その Artifact をもう一度公開する。
   - 設定 `roster.outdated.hold_cmd` で、いま開き直したくない役割を待たせられる（[docs/config.md](docs/config.md#rosterclaude-roster-セッションの名簿)）。
 
 ### 修正
@@ -870,7 +873,8 @@
 - 設定ファイル `~/.config/claude-kitty/config.json`（`view.left`・`view.restore`・`view.guard`）。
 - テスト `python3 tests/run.py`（標準ライブラリだけ。kitty や Chrome は偽物）。
 
-[Unreleased]: https://github.com/hummer98/claude-kitty/compare/v0.9.28...HEAD
+[Unreleased]: https://github.com/hummer98/claude-kitty/compare/v0.9.29...HEAD
+[0.9.29]: https://github.com/hummer98/claude-kitty/compare/v0.9.28...v0.9.29
 [0.9.28]: https://github.com/hummer98/claude-kitty/compare/v0.9.27...v0.9.28
 [0.9.27]: https://github.com/hummer98/claude-kitty/compare/v0.9.26...v0.9.27
 [0.9.26]: https://github.com/hummer98/claude-kitty/compare/v0.9.25...v0.9.26
