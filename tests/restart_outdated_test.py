@@ -61,16 +61,17 @@ case " $* " in *" get-text "*)
   for a in "$@"; do case "$a" in id:*) n=${a#id:};; esac; done
   echo "get-text $n" >> "$FAKE_LOGDIR/text.log"
   cat "$FAKE_LOGDIR/screen-$n" 2>/dev/null || cat "$FAKE_LOGDIR/screen"
-  . "$(dirname "$0")/at-last" on-text
+  at=on-text; . "$(dirname "$0")/at-last"
   exit 0;;
 esac
 "$(dirname "$0")/kitten-flaky" "$@"; rc=$?
-case " $* " in *" ls "*) . "$(dirname "$0")/at-last" on-ls;; esac
+case " $* " in *" ls "*) at=on-ls; . "$(dirname "$0")/at-last";; esac
 exit $rc
 """
 
-# 続きの指示（.next）があり、まだ止めていない間 = 止める直前の最後の確認の中。そのときに $FAKE_LOGDIR/<引数 1> の文を 1 回だけ動かす
-AT_LAST = r"""f="$FAKE_LOGDIR/$1"
+# 続きの指示（.next）があり、まだ止めていない間 = 止める直前の最後の確認の中。そのときに $FAKE_LOGDIR/$at の文を 1 回だけ動かす
+# （「. ファイル 引数」の引数は dash では渡らないので、変数で渡す）
+AT_LAST = r"""f="$FAKE_LOGDIR/$at"
 if [ -f "$f" ] && ls "$XDG_RUNTIME_DIR"/claude-wait/*.next > /dev/null 2>&1; then mv "$f" "$f.ran"; . "$f.ran"; fi
 """
 
@@ -577,7 +578,7 @@ class Manual(RolloutBase):
         self.open_all("dev-a")
         shim = self.d / "bin/python3"
         shim.write_text(f"""#!/bin/sh
-case "$1" in */claude-state) . "{self.d}/bin/at-last" on-state;; esac
+case "$1" in */claude-state) at=on-state; . "{self.d}/bin/at-last";; esac
 exec "{sys.executable}" "$@"
 """)
         shim.chmod(0o755)
