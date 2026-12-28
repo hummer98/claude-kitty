@@ -907,7 +907,7 @@ def target_tab(roster, role, pinned=()):
 # ---- restart ---------------------------------------------------------------
 
 IDLE_WORDS = ("", "idle", "done")
-# 待受中のうち、同じ会話を開き直してよい待ちの鍵: 手で付けた「問いを残した」（claude-state waiting、tag なし）だけ。
+# 待受中のうち、同じ会話を開き直してよい待ちの鍵: セッションが付けた待ち（claude-state waiting、tag なし）だけ。
 # 判断待ちの一覧（pending）は waits の外にあり、resume の SessionStart で戻るので、いつでもよい
 REOPEN_OK_WAITS = ("manual",)
 

@@ -206,7 +206,7 @@ systemctl --user daemon-reload && systemctl --user enable --now claude-roster-sa
 
 | 待ち | 開き直すか | 理由 |
 |---|---|---|
-| 手で付けた「問いを残した」（`claude-state waiting`、tag なし） | 通す | 問いは会話の中にあり、resume で戻る。待受中の印は resume で外れる（下） |
+| セッションが付けた待ち（`claude-state waiting`、tag なし） | 通す | 問いは会話の中にあり、resume で戻る。待受中の印は resume で外れる（下） |
 | 判断待ちの一覧（pending） | 通す | resume の SessionStart で一覧が戻り、待受中の色とタブの「●」も戻る（SessionEnd で記録が消えても残しておいた一覧を戻す） |
 | 名前つきの待ち（`claude-state waiting --tag`。`claude-browser login wait` の `login` など） | 断る | 背景で動くツールが付け外しする印。開き直すと、ツールの待ちと食い違いうる |
 | 許可の確認・AskUserQuestion・入力の求め（elicitation） | 断る | その場の画面の上の問い。開き直すと消える（その間はたいてい本体も動いている扱いで、そちらでも断る） |
@@ -215,7 +215,7 @@ systemctl --user daemon-reload && systemctl --user enable --now claude-roster-sa
 
 `~/.claude/sessions` の `status` が `idle` でなければ、待受中でも断る（許可の確認が出ている最中などを通さないため）。
 resume の SessionStart は待ち（waits）を空にし、判断待ちの一覧だけを戻すので、判断待ちが無い（か決め直し待ちの）ときは、
-手で付けた待受中の印（色・「●」）は開き直すと外れる。restart はその前に「注意: … 開き直すと外れる」を出し、reboot は計画に役割を出す。
+セッションが付けた待ち（色・「●」）は開き直すと外れる。restart はその前に「注意: … 開き直すと外れる」を出し、reboot は計画に役割を出す。
 `sleep` はペインを閉じてユーザーへの問いが画面から消えるので、待受中はいままでどおり断る（`--force` で省く）。
 6. 止まらなければ（既定 30 秒）、続きの指示を消す（あとで人が /exit したときに勝手に開き直さない）。
 
@@ -495,7 +495,7 @@ kitty の外から呼んだときは呼んだ claude がいないので、作業
 
 | 戻る | 戻らない |
 |---|---|
-| 名簿の役割のペイン（タブ・統括のタブの段組み・等分割・`view.pinned`）、フォルダ、モデル、会話（同じ ID を resume）、`config_dir`、寝ている役割は寝たまま。会話に付いているもの（タスクリスト・会話の中で登録した cron・claude-state の判断待ちの一覧と、それによる待受中の印）は resume で戻る（cron は Linux で 1 回確認: 一覧に残り、次の時刻に発火した） | ペインの背景のシェルとそのジョブ（claude の背景のタスクを含む）、スクロールバック、`claude-browser`・`claude-show` の重ね表示、claude-state の手で付けた待受中（waiting）の印（判断待ちの一覧が無い役割を計画に出す。会話と判断待ちの一覧は戻る）、claude と claude-wait 以外でペインの前面にいたプロセス、名簿に載らない claude（止めるだけ）、名簿に載らないターミナル（閉じるだけ）、保存の前からペインが無かった役割 |
+| 名簿の役割のペイン（タブ・統括のタブの段組み・等分割・`view.pinned`）、フォルダ、モデル、会話（同じ ID を resume）、`config_dir`、寝ている役割は寝たまま。会話に付いているもの（タスクリスト・会話の中で登録した cron・claude-state の判断待ちの一覧と、それによる待受中の印）は resume で戻る（cron は Linux で 1 回確認: 一覧に残り、次の時刻に発火した） | ペインの背景のシェルとそのジョブ（claude の背景のタスクを含む）、スクロールバック、`claude-browser`・`claude-show` の重ね表示、セッションが付けた待ち（`claude-state waiting`。判断待ちの一覧が無い役割を計画に出す。会話と判断待ちの一覧は戻る）、claude と claude-wait 以外でペインの前面にいたプロセス、名簿に載らない claude（止めるだけ）、名簿に載らないターミナル（閉じるだけ）、保存の前からペインが無かった役割 |
 
 ### 失敗したときに手で戻す
 

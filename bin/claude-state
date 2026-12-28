@@ -2,7 +2,7 @@
 """Claude Code のセッションの状態（working / waiting / done / idle）を、kitty のペインの背景色で見せる。
 
   claude-state hook EVENT        Claude Code の hook から呼ぶ（stdin に hook の JSON）。決して失敗しない
-  claude-state waiting           「ふつうの文で問いを残した」と手で付ける（人が打てば working に戻り、次のターンで呼び直さなければその終わりで消える）
+  claude-state waiting           セッションが「ふつうの文で問いを残した」と付ける待ち（人が打てば working に戻り、次のターンで呼び直さなければその終わりで消える）
   claude-state waiting --tag T [--clear]   名前つきの待ちを付ける・外す（--clear は同じ tag のものだけ。tag を省いた
                                  --clear は名前の無い待ちを外す）。外れ方は名前の無い待ちと同じだが、tag login（claude-browser login wait）
                                  はターンの規則と人の入力では外れず、--clear と SessionStart でだけ外れる。tag つきは、記録が無い・
@@ -472,10 +472,10 @@ def nq_kind_of(event, payload, env):
     return nq_kind(payload.get("prompt"))
 
 
-NQ_CONTEXT = ("[claude-state] ユーザーの文の最後の「nq」は、前からの判断待ち（まだ答えていない問い）を下ろす印とみなした。"
+NQ_CONTEXT = ("[claude-state] ユーザーの文の最後の「nq」は、前からの判断待ちと、セッションが付けた待ち（まだ答えていない問い）を下ろす印とみなした。"
               "前の問いを聞き直さなくてよく、返答で nq に触れなくてよい。明らかに文の一部なら、文の一部として読んでよい。")
-NQ_CONTEXT_FAILED = ("[claude-state] ユーザーの文の最後の「nq」は、前からの判断待ちを下ろしたいという印とみなした（下ろすのには"
-                     "失敗し、一覧は残っている）。返答で nq に触れなくてよい。明らかに文の一部なら、文の一部として読んでよい。")
+NQ_CONTEXT_FAILED = ("[claude-state] ユーザーの文の最後の「nq」は、前からの判断待ちと、セッションが付けた待ちを下ろす印とみなした"
+                     "（下ろすのには失敗し、待ちが残っていることがある）。返答で nq に触れなくてよい。明らかに文の一部なら、文の一部として読んでよい。")
 NQ_FAILED = ("busy", "error", "nested claude")
 # 文を作るところで失敗したときの止め方（nq_output を呼ばずに出せる形で持つ）
 NQ_FAILED_LINE = "待ちを下ろせなかった（{}）。この区画で claude-state pending --clear と claude-state waiting --clear を打つと下ろせる"

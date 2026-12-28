@@ -965,6 +965,33 @@ echo done >> "{self.d}/hook.log"
                 self.assertEqual((self.rec()["waits"], "nq_at" in self.rec()), ({}, True))
                 self.assertEqual((self.d / "nq.out").read_text().count('"block"'), i + 1)
 
+    def test_mark_is_read_after_a_running_nq(self):
+        """nq の hook が時刻を取ったあと、書く前（kitten を待つ間）に印を読みに行く: 書き終わるのを待ち、下ろした印を見ない。"""
+        slow = self.d / "bin/slow-kitten"
+        slow.write_text(f"#!/bin/sh\ntouch '{self.d}/in-kitten'\nsleep 1\necho '[]'\n")
+        slow.chmod(0o755)
+        self.ask()
+        p = subprocess.Popen([sys.executable, str(ROOT / "bin/claude-state"), "hook", "UserPromptSubmit"], text=True,
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             env=dict(self.env, CLAUDE_KITTY_KITTEN=str(slow), KITTY_WINDOW_ID="2", KITTY_LISTEN_ON=self.sock,
+                                      CLAUDE_STATE_SKIP_NESTED_CHECK="1"))
+        p.stdin.write(json.dumps({"session_id": self.sid["dev-a"], "prompt": "nq"}))
+        p.stdin.close()
+        self.wait_until((self.d / "in-kitten").exists, what="nq の hook が kitten を呼ぶ")
+        self.assertIn("manual", self.rec()["waits"])  # まだ書いていない
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            m = load_roster_bin("claude_roster_read_mark")
+            w = m.RestartWorker.__new__(m.RestartWorker)
+            w.t, w.batch = {"sid": self.sid["dev-a"]}, {}
+            # ロックを持ったままコマンドを起動しない（同じセッションの hook を長く待たせないため）
+            with mock.patch.object(m.subprocess, "run", side_effect=AssertionError("コマンドを起動した")):
+                w.read_mark()
+        self.assertIn('"block"', p.stdout.read())
+        p.stdout.close()
+        self.assertEqual(p.wait(10), 0)
+        self.assertIs(w.batch["mark_lost"], False)
+        self.assertLess(self.rec()["nq_at"], w.batch["mark_read"])
+
     def test_not_before_session_start(self):
         """SessionStart がまだなら待つ（前に付けると、SessionStart が消すため）。"""
         cmd = [sys.executable, str(ROOT / "bin/claude-state"), "remark", self.sid["dev-a"], "--since", repr(time.time() + 60)]

@@ -2,7 +2,7 @@
 
 状態は 4 つ:
   working  作業中（ユーザーの入力を受けてから終わるまで）
-  waiting  待受中（許可の確認・AskUserQuestion・手で付けた「問いを残した」・判断待ちの一覧 pending）
+  waiting  待受中（許可の確認・AskUserQuestion・セッションが付けた待ち・判断待ちの一覧 pending）
   done     終わって、まだユーザーがそのペインを見ていない（完了・未読）
   idle     終わって何も待っていない（done のペインを見たあと）
 目立たせるのは waiting だけにする（working・done・idle は控えめ）。
@@ -326,7 +326,7 @@ def transition(prev, event, payload, now):
             del waits[k]
 
     def new_turn():
-        # 手の「問いを残した」は付けたターンのもの。本体の新しいターンが始まったら印を付け、そのターンの Stop までに
+        # セッションが付けた待ちは、付けたターンのもの。本体の新しいターンが始まったら印を付け、そのターンの Stop までに
         # 付け直されなければ外す（最後の返答が問いでなくなったのに待受の色が残らないよう）。ターンの途中に来た
         # UserPromptSubmit では付けない（付けたそのターンで消えてしまう）
         if rec["main"] or rec.get("quiet"):
@@ -350,7 +350,7 @@ def transition(prev, event, payload, now):
         else:
             # 本体が入力を受けた = 本体の問い・許可の画面は閉じている。サブエージェントの待ちは、そのエージェントの
             # hook で外す（背景の作業の完了の通知や、他のセッションからの依頼でも UserPromptSubmit は来るため）。
-            # 手の「問いを残した」は、人が打ったときはすぐ外す（そうでなければ、このターンの Stop で外す）
+            # セッションが付けた待ちは、人が打ったときはすぐ外す（そうでなければ、このターンの Stop で外す）
             human = not _system_prompt(payload.get("prompt"))
             drop(lambda k, w: w.get("agent") is None and not w.get("hold") and (human or w.get("kind") != "manual"))
             if human:
@@ -385,7 +385,7 @@ def transition(prev, event, payload, now):
             rec["seen"] = rec["seen_before"]
         else:
             rec["seen"] = False  # 応答が 1 回終わった = 新しく読むものがある（見ていれば呼ぶ側が seen にする）
-        # 担当が手で「問いを残した」と付けたターンの Stop では待受のまま。次のターン（他のセッションからのメッセージ・
+        # セッションが待ちを付けたターンの Stop では待受のまま。次のターン（他のセッションからのメッセージ・
         # 背景の作業の完了の通知で始まったものも）で付け直さなければ、そのターンの Stop で外す
         # StopFailure（API のエラーなど）では返答を書けていないので、前のターンで付けた待ちは次のターンまで残す
         drop(lambda k, w: w.get("agent") is None

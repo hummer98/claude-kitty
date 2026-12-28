@@ -36,8 +36,9 @@ def stop_ok(word, rec):
     return wait_refusal(word, rec) is None
 
 
+# セッションが付けた待ちは、付いている役割があるときだけ、役割の名前と一緒に別の行で出す（plan_lines の waiting）
 NOT_RESTORED = ("ペインの背景のシェルとそのジョブ（claude の背景のタスクを含む）", "ペインのスクロールバック",
-                "claude-browser・claude-show の重ね表示", "claude-state の手で付けた待受中の印（判断待ちの一覧は戻る）",
+                "claude-browser・claude-show の重ね表示",
                 "claude と claude-wait 以外でペインの前面にいたプロセス",
                 "kitty のペインの大きさの細かい違い（等分割に戻す）")
 

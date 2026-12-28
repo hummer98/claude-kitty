@@ -990,7 +990,7 @@ class Cli(unittest.TestCase):
         # 開き直したあと、判断待ちの一覧と一緒に、待受中の色とタブの「●」が戻ること
         self.answers([Q])
         self.turn("色を決めたい", "トンマナ A・B・C のどれにしますか")
-        self.assertEqual(self.cli("waiting").returncode, 0)  # 担当が手で付けた「問いを残した」
+        self.assertEqual(self.cli("waiting").returncode, 0)  # セッションが付けた待ち
         waiting_bg = ["@", "--to", "unix:/fake/kitty-1", "set-colors", "--match", "id:4", "background=#2e2a22"]
         mark = ["@", "--to", "unix:/fake/kitty-1", "set-tab-title", "--match", "id:3", "● standby"]
         for end in (True, False):  # SessionEnd が来た（SIGTERM で穏やかに終わった）・来なかった
@@ -1025,7 +1025,7 @@ class Cli(unittest.TestCase):
                                "hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "suppressOriginalPrompt": True}})
 
     def with_two(self, manual=False):
-        """判断待ち 2 件の記録を作る（manual なら担当が手で付けた「問いを残した」も）。"""
+        """判断待ち 2 件の記録を作る（manual なら、セッションが付けた待ちも）。"""
         self.answers([Q + ["もう 1 つ"]])
         self.turn("色を決めたい", "トンマナ A・B・C のどれにしますか。もう 1 つ")
         if manual:
