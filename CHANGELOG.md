@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+## [0.9.30] - 2026-12-28
+
 ### 変更
 
 - `nq`: 判断待ちの一覧だけでなく、セッションが `claude-state waiting` で付けた待ちも下ろす。これまでは、要らなくなった問いを `nq` で下ろしても、その待ちがあると待受中の色が残っていた（[docs/pending.md](docs/pending.md#nqその区画で-1-語で下ろす)）。
@@ -881,7 +883,8 @@
 - 設定ファイル `~/.config/claude-kitty/config.json`（`view.left`・`view.restore`・`view.guard`）。
 - テスト `python3 tests/run.py`（標準ライブラリだけ。kitty や Chrome は偽物）。
 
-[Unreleased]: https://github.com/hummer98/claude-kitty/compare/v0.9.29...HEAD
+[Unreleased]: https://github.com/hummer98/claude-kitty/compare/v0.9.30...HEAD
+[0.9.30]: https://github.com/hummer98/claude-kitty/compare/v0.9.29...v0.9.30
 [0.9.29]: https://github.com/hummer98/claude-kitty/compare/v0.9.28...v0.9.29
 [0.9.28]: https://github.com/hummer98/claude-kitty/compare/v0.9.27...v0.9.28
 [0.9.27]: https://github.com/hummer98/claude-kitty/compare/v0.9.26...v0.9.27
