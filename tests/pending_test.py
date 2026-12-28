@@ -1001,7 +1001,7 @@ class Cli(unittest.TestCase):
             self.hook("SessionStart", {"source": "resume"})
             st = self.state()
             self.assertEqual((st["state"], st["reason"], st["pending"]["items"]), ("waiting", "pending", Q), end)
-            self.assertEqual(st["waits"], {}, end)  # 手の待ちは戻らない（判断待ちが待受中を保つ）
+            self.assertEqual(st["waits"], {}, end)  # セッションが付けた待ちは戻らない（判断待ちが待受中を保つ）
             calls = self.kcalls()[n:]
             if end:
                 self.assertIn(waiting_bg, calls)

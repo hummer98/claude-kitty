@@ -1658,7 +1658,7 @@ class StateTransition(unittest.TestCase):
         self.assertEqual(transition(s, "UserPromptSubmit", {}, 3)["state"], "working")
 
     def test_manual_waiting_cleared_when_main_works_after_stop(self):
-        # 手の待ちを付けたターンの後、人が打たずに（他のセッションの依頼・背景の完了の通知）本体が動き始めたら外す
+        # 待ちを付けたターンの後、人が打たずに（他のセッションの依頼・背景の完了の通知）本体が動き始めたら外す
         for prompt in (None, peer_prompt("順番です"), "<task-notification>\n<task-id>x</task-id>"):
             evs = [("UserPromptSubmit", {}), ("manual-waiting", {}), ("Stop", {})]
             if prompt is not None:
@@ -1861,7 +1861,7 @@ class StateInterruptsAndSessions(unittest.TestCase):
     def test_idle_prompt_keeps_done_manual_and_subagents(self):
         self.assertIsNone(transition({"state": "done"}, "Notification", {"notification_type": "idle_prompt"}, 1))
         w = transition({"state": "idle"}, "manual-waiting", {}, 1)
-        # 付けたターンを Esc で止めても手の待ちは残る（次のターンで本体が動くか、そのターンが終われば外れる）
+        # 付けたターンを Esc で止めても、セッションが付けた待ちは残る（次のターンで本体が動くか、そのターンが終われば外れる）
         self.assertIsNone(transition(w, "Notification", {"notification_type": "idle_prompt"}, 2))
         bt = [{"id": "b", "type": "subagent", "status": "running"}]
         _, rec = run_events([("UserPromptSubmit", {}), ("SubagentStart", {"agent_id": "b"}),
@@ -1878,7 +1878,7 @@ class StateInterruptsAndSessions(unittest.TestCase):
             self.assertEqual(transition(w, "SessionStart", {"source": src}, 2)["state"], "idle", src)
 
     def test_system_prompts_keep_subagent_and_manual_waits(self):
-        # 背景のタスクの完了の通知・他のセッションからの依頼は人の入力でない: サブエージェントの待ちも手の待ちも残す
+        # 背景のタスクの完了の通知・他のセッションからの依頼は人の入力でない: サブエージェントの待ちも、セッションが付けた待ちも残す
         for prompt in ("<task-notification>\n<task-id>x</task-id>", peer_prompt("これを直して")):
             _, rec = run_events([("UserPromptSubmit", {}), ("SubagentStart", {"agent_id": "a"}),
                                  ("PermissionRequest", dict(BASH_A, agent_id="a")), ("manual-waiting", {}),
@@ -1886,7 +1886,7 @@ class StateInterruptsAndSessions(unittest.TestCase):
             self.assertEqual((rec["state"], sorted(w["kind"] for w in rec["waits"].values())),
                              ("waiting", ["manual", "permission"]), prompt)
             self.assertEqual([w["agent"] for w in rec["waits"].values() if w["kind"] == "permission"], ["a"])
-        # 人が打てば手の待ちと本体の待ちは消える（サブエージェントの待ちは、そのエージェントの hook で消える）
+        # 人が打てば、セッションが付けた待ちと本体の待ちは消える（サブエージェントの待ちは、そのエージェントの hook で消える）
         r = transition(rec, "UserPromptSubmit", {"prompt": "続けて"}, 999)
         self.assertEqual([w["agent"] for w in r["waits"].values()], ["a"])
         r = transition(r, "PostToolUse", dict(BASH_A, agent_id="a"), 1000)
@@ -1923,7 +1923,7 @@ class StateInterruptsAndSessions(unittest.TestCase):
         self.assertEqual((st["state"], st["waits"]), ("done", {}))
 
     def test_manual_wait_of_an_earlier_turn_ends_on_escape(self):
-        # Esc で止めると Stop が来ない。入力欄に戻った通知で、Stop と同じく前のターンの手の待ちを外す
+        # Esc で止めると Stop が来ない。入力欄に戻った通知で、Stop と同じく前のターンで付けた待ちを外す
         _, rec = run_events([("UserPromptSubmit", {}), ("manual-waiting", {}), ("Stop", {}),
                              ("UserPromptSubmit", {"prompt": peer_prompt("この件を進めて")}),
                              ("Notification", {"notification_type": "idle_prompt"})])
@@ -1951,7 +1951,7 @@ class StateInterruptsAndSessions(unittest.TestCase):
         self.assertEqual((rec["state"], rec["reason"]), ("waiting", "manual"))
 
     def test_manual_wait_kept_through_stop_failure(self):
-        # StopFailure は返答を書けていない: 前のターンの手の待ちは残し、次のターンの Stop で外す
+        # StopFailure は返答を書けていない: 前のターンで付けた待ちは残し、次のターンの Stop で外す
         _, rec = run_events([("UserPromptSubmit", {}), ("manual-waiting", {}), ("Stop", {}),
                              ("UserPromptSubmit", {"prompt": peer_prompt("この件を進めて")}), ("StopFailure", {})])
         self.assertEqual((rec["state"], rec["reason"]), ("waiting", "manual"))

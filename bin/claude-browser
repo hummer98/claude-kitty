@@ -934,7 +934,7 @@ if (w && a && a !== w && a.resourceClass === {json.dumps(cls)}) workspace.active
 def mark_waiting(on, env=None, until=None, retry_sleep=0.5):
     """自分のペインを待受中にする・戻す（claude-state waiting --tag login。音・通知は鳴らさない）。失敗しても止めない。
     付けるときは、期限（until、UNIX 時刻）と自分の pid を渡す: この待ちが SIGKILL などで落ちて外せなくても、
-    期限を過ぎるか、このプロセスがいなくなれば、印はふつうの手の待ちとして外れる（lib/state.py の stale_holds）。
+    期限を過ぎるか、このプロセスがいなくなれば、印はふつうの待ち（セッションが付けた待ち）として外れる（lib/state.py の stale_holds）。
     claude-state がほかの書き込みと重なって "busy" を返したら、1 回だけやり直す。"""
     argv = [sys.executable, str(HERE / "bin" / "claude-state"), "waiting", "--tag", "login"]
     if on:

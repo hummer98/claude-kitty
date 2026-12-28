@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""claude-browser login（ログイン画面の判定・人の前に出す・抜けるまで待つ・台帳）と、claude-state の名前つきの手の待ち。
+"""claude-browser login（ログイン画面の判定・人の前に出す・抜けるまで待つ・台帳）と、claude-state の名前つきの待ち。
 
 本物の Chrome・Node・KWin・kitty・claude-state は動かさない（CDP の結果・窓の配置・待受中の印は差し替える）。
 台帳は一時のフォルダにだけ書く（本物のプロファイルの置き場に触れない）。
@@ -786,14 +786,14 @@ class Config(unittest.TestCase):
 
 
 class ManualTag(unittest.TestCase):
-    """claude-state waiting --tag login（名前つきの手の待ち）。"""
+    """claude-state waiting --tag login（名前つきの待ち）。"""
 
     def test_set_and_clear_only_own_tag(self):
         rec = transition({"state": "working", "main": True}, "manual-waiting", {}, 1)
         rec = transition(rec, "manual-waiting", {"tag": "login"}, 2)
         self.assertEqual(set(rec["waits"]), {"manual", "manual:login"})
         rec = transition(rec, "manual-clear", {"tag": "login"}, 3)
-        self.assertEqual(set(rec["waits"]), {"manual"})  # 担当が自分で付けた手の待ちは残る
+        self.assertEqual(set(rec["waits"]), {"manual"})  # 担当が自分で付けた待ちは残る
         self.assertEqual(rec["state"], "waiting")
 
     def test_tagged_wait_makes_waiting_and_clears(self):
@@ -830,7 +830,7 @@ class ManualTag(unittest.TestCase):
         self.assertNotIn("manual", rec["waits"])  # 人が打てば外れる（今までどおり）
 
     def test_other_tags_follow_manual_rules(self):
-        # login 以外の tag は、今までの手の待ちと同じ外れ方（次のターンで本体が動き始めたら外れる）
+        # login 以外の tag は、名前の無い待ちと同じ外れ方（次のターンで本体が動き始めたら外れる）
         rec = transition({"state": "working", "main": True}, "manual-waiting", {"tag": "other"}, 1)
         rec = transition(rec, "Stop", {}, 2)
         self.assertIsNone(transition(rec, "Notification", {"notification_type": "permission_prompt"}, 3))
@@ -1290,7 +1290,7 @@ class HoldExpiry(unittest.TestCase):
         # 生きている印は人の入力でも残る
         kept = transition(rec, "UserPromptSubmit", {"prompt": "hi"}, 3)
         self.assertIn("manual:login", kept["waits"])
-        # 期限切れの印は、ふつうの手の待ちと同じ規則で外れる
+        # 期限切れの印は、ふつうの待ちと同じ規則で外れる
         gone = transition(rec, "UserPromptSubmit", {"prompt": "hi", "_stale_holds": ["manual:login"]}, 30)
         self.assertNotIn("manual:login", gone["waits"])
 

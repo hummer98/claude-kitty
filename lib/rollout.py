@@ -231,7 +231,7 @@ def result_line(people, stage, why, skipped=(), night=False, versions=()):
         out.append(f"手を付けていない {len(left)}: {'、'.join(p['role'] for p in left)}")
     lost = [p["role"] for p in people if p.get("mark_lost")]
     if lost:
-        out.append(f"待受中の手の印が外れた: {'、'.join(lost)}")
+        out.append(f"セッションが付けた待ちが外れた: {'、'.join(lost)}")
     if stage in ("cancelled", "error", "crashed"):
         out.append(f"途中で終わった（{why}）")
     head = "版の古いセッションの開き直し" + ("（夜の自動）" if night else "")

@@ -3,8 +3,8 @@
 
   claude-state hook EVENT        Claude Code の hook から呼ぶ（stdin に hook の JSON）。決して失敗しない
   claude-state waiting           「ふつうの文で問いを残した」と手で付ける（人が打てば working に戻り、次のターンで呼び直さなければその終わりで消える）
-  claude-state waiting --tag T [--clear]   名前つきの手の待ちを付ける・外す（--clear は同じ tag のものだけ。tag を省いた
-                                 --clear は手の待ちを外す）。外れ方は手の待ちと同じだが、tag login（claude-browser login wait）
+  claude-state waiting --tag T [--clear]   名前つきの待ちを付ける・外す（--clear は同じ tag のものだけ。tag を省いた
+                                 --clear は名前の無い待ちを外す）。外れ方は名前の無い待ちと同じだが、tag login（claude-browser login wait）
                                  はターンの規則と人の入力では外れず、--clear と SessionStart でだけ外れる。tag つきは、記録が無い・
                                  ペインのいまのセッションと違うときは何もしない
   claude-state get [SESSION_ID]  状態を 1 語で出す（記録が無ければ空）
@@ -15,7 +15,7 @@
   claude-state pending [SESSION_ID] [--json] [--clear]  判断待ちの一覧を出す（--clear は手で下ろす。下ろした時刻より前に
                                  終わったターンの判定の結果は、あとで届いても捨てる。docs/pending.md）
   claude-state judge SESSION_ID  判断待ちの判定の待ち行列を処理する（Stop の hook が切り離して起動する。手では呼ばない）
-  claude-state remark SESSION_ID --since T [--checked T2]   開き直しで外れた手の待ちを付け直す（claude-roster restart --outdated が呼ぶ。手では
+  claude-state remark SESSION_ID --since T [--checked T2]   開き直しで外れた、セッションが付けた待ちを付け直す（claude-roster restart --outdated が呼ぶ。手では
                                  呼ばない）。T（止め始めた時刻）のあとに人が打った・ターンが始まったなら付けない。
                                  T2（付け直すかを決める記録を読んだ時刻）からあとに nq で下ろしていても付けない
   claude-state repaint [--to SOCKET]   記録から全ペインの背景を塗り直す（kitty が設定を読み直すと色が消えるため）
@@ -187,7 +187,7 @@ def apply_pending(event, payload, env, now):
 
 
 def apply_remark(env, sid, since, checked=None, now=None):
-    """開き直すと外れた手の待ち（tag なし）を付け直す（claude-roster restart --outdated から）。since は止め始めた時刻。
+    """開き直しで外れた、セッションが付けた待ち（tag なし）を付け直す（claude-roster restart --outdated から）。since は止め始めた時刻。
 
     apply_pending と同じく、呼んだプロセスのペインではなく、記録にあるペインに効かせる。付けるのは、開き直しの SessionStart が
     もう通っていて（通る前に付けると消される）、そのあとに何も始まっていないときだけ: 人が答えたあとや、ほかのターンが
@@ -207,7 +207,7 @@ def apply_remark(env, sid, since, checked=None, now=None):
             return "not yet"
         rec = normalize(prev)
         if (rec.get("nq_at") or 0) >= (since if checked is None else checked):
-            return "moved on (nq)"  # 呼ぶ側が「印が外れた」と知らせないように分ける（下ろしたのは人）
+            return "moved on (nq)"  # 呼ぶ側が「待ちが外れた」と知らせないように分ける（下ろしたのは人）
         if rec["main"] or rec["waits"] or rec["agents"] or rec.get("state") == "done" or (rec.get("prompt_at") or 0) >= since:
             return "moved on"
         wid, sock = prev.get("window"), prev.get("socket")
@@ -218,7 +218,7 @@ def apply_remark(env, sid, since, checked=None, now=None):
 
 def apply_interrupted(env, sid, sockets, now):
     """止めたターン（lib/interrupted.py）の印を外す（watch から）。idle_prompt の通知を受けたときと同じ処理を通す
-    （手の待ち・サブエージェント・判断待ちの扱いを二重に書かないため）。
+    （セッションが付けた待ち・サブエージェント・判断待ちの扱いを二重に書かないため）。
 
     候補に挙げてから書くまでに次のターンや /clear が入ることがあるので、ロックの中で記録と status を読み直す。
     ロックは待たない（hook が書いている最中なら、次の回にやり直す）。"""
@@ -265,7 +265,7 @@ def _apply(event, payload, env, now, d, sid, wid, sock, hooked=True, trace=None)
             payload = dict(payload, _notice_turn=True)
     dead = stale_holds(prev, now, hold_alive)
     if dead:
-        payload = dict(payload, _stale_holds=dead)  # 期限切れ・付けたプロセスがいない印は、ふつうの手の待ちとして扱う
+        payload = dict(payload, _stale_holds=dead)  # 期限切れ・付けたプロセスがいない印は、ふつうの待ちとして扱う
     if trace is not None:
         trace.update(prev=prev or {}, dead=dead)
     new = transition(prev, event, payload, now)
@@ -938,10 +938,10 @@ def main(argv=None):
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("hook"); p.add_argument("event")
     p = sub.add_parser("waiting")
-    p.add_argument("--tag", help="名前つきの手の待ち（英小文字・数字・- _）。外すときに、ほかの手の待ちを外さない")
-    p.add_argument("--clear", action="store_true", help="付けた手の待ち（--tag ならその tag のもの）を外す")
-    p.add_argument("--until", type=float, help="tag login の印の期限（UNIX 時刻）。過ぎたら、ふつうの手の待ちとして外れる")
-    p.add_argument("--pid", type=int, help="tag login の印を付けたプロセス。いなくなったら、ふつうの手の待ちとして外れる")
+    p.add_argument("--tag", help="名前つきの待ち（英小文字・数字・- _）。外すときに、ほかの待ちを外さない")
+    p.add_argument("--clear", action="store_true", help="付けた待ち（--tag ならその tag のもの）を外す")
+    p.add_argument("--until", type=float, help="tag login の印の期限（UNIX 時刻）。過ぎたら、ふつうの待ちとして外れる")
+    p.add_argument("--pid", type=int, help="tag login の印を付けたプロセス。いなくなったら、ふつうの待ちとして外れる")
     p = sub.add_parser("get"); p.add_argument("session", nargs="?")
     p = sub.add_parser("paint"); p.add_argument("session"); p.add_argument("text")
     p = sub.add_parser("list"); p.add_argument("--json", action="store_true")

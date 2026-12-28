@@ -1242,7 +1242,7 @@ def cmd_restart(args, view, conf):
               f"{'、背景セッションの host' if sj.get('kind') == 'bg' else ''}）")
     if R.wait_mark_lost(rec) or R.wait_mark_lost(front_rec):
         # resume の SessionStart は待ち（waits）を空にし、判断待ちの一覧だけを戻す（lib/state.py）
-        print(f"注意: {args.role} の待受中の手の印（claude-state waiting）は、開き直すと外れる（会話の問いはそのまま）")
+        print(f"注意: {args.role} の、セッションが付けた待ち（claude-state waiting）は、開き直すと外れる（会話の問いはそのまま）")
     if args.dry_run:
         return 0
     stage, said = restart_stop(t, args.timeout)
@@ -2634,7 +2634,7 @@ def cmd_reboot(args, view, conf):
     elsewhere = {sid: w for sid, w in busy_sessions(sessions).items() if sid not in pane_ids(panes)}
     launch, skipped, rows = reboot_expect(new, elsewhere, view["pinned"], view.get("max_rows"))
     order = sorted(stops, key=lambda s: (s["pid"] == caller, s["role"] == left))
-    # 開き直すと待受中の手の印が外れる役割（判断待ちの一覧は resume で戻るので、それだけの待受中は出さない）
+    # 開き直すと、セッションが付けた待ちが外れて待受中でなくなる役割（判断待ちの一覧は resume で戻るので、それだけの待受中は出さない）
     waiting = [p["role"] or f"window {p['wid']}" for p in panes if p["ps"].get("state") == "running"
                and p["ps"].get("session_id") and R.wait_mark_lost(state_info(p["ps"]["session_id"])[1])]
     for line in RB.plan_lines(sock, kpid, [(s["role"], s["sid"], s["pid"]) for s in order], new, launch, skipped,
@@ -3209,7 +3209,7 @@ class RestartWorker(Worker):
             self.batch["mark_lost"] = R.wait_mark_lost(state_info(self.t["sid"])[1])
 
     def remark(self):
-        """開き直して外れた待受中の手の印を付け直す。付いたか、nq で下ろされていて要らなければ True
+        """開き直して外れた、セッションが付けた待ちを付け直す。付いたか、nq で下ろされていて要らなければ True
         （付けてよいかは claude-state がロックの中で決める）。"""
         since = (read_state(self.batch["mark"]) or {}).get("at")
         if since is None:
@@ -3226,7 +3226,7 @@ class RestartWorker(Worker):
             if said not in ("not yet", "busy") or time.monotonic() >= deadline:
                 break
             time.sleep(0.5)
-        self.say(f"待受中の手の印の付け直し: {said}")
+        self.say(f"セッションが付けた待ちの付け直し: {said}")
         return said in ("waiting", "moved on (nq)")
 
     def follow(self, gone):

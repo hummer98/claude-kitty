@@ -174,7 +174,7 @@ class Decide(unittest.TestCase):
         ps[2]["why"] = "戻らない"
         ps[0]["mark_lost"] = True
         line = RO.result_line(ps, "failed", "戻らない", [("z", "背景")], True, [NEW])
-        for x in ("夜の自動", NEW, "済み 1", "飛ばした 1: z（背景）", "失敗: c（戻らない）", "手を付けていない 2: b、lead", "印が外れた: a"):
+        for x in ("夜の自動", NEW, "済み 1", "飛ばした 1: z（背景）", "失敗: c（戻らない）", "手を付けていない 2: b、lead", "待ちが外れた: a"):
             self.assertIn(x, line)
         self.assertNotIn("\n", line)
         RO.close(ps, "failed")
@@ -866,7 +866,7 @@ exec "{sys.executable}" "$@"
 
 
 class Remark(RolloutBase):
-    """待受中の手の印の付け直し（受入 24・29）。本物の claude-state と、SessionStart の hook を通す。"""
+    """セッションが付けた待ちの付け直し（受入 24・29）。本物の claude-state と、SessionStart の hook を通す。"""
 
     def setUp(self):
         super().setUp()
@@ -905,7 +905,7 @@ echo done >> "{self.d}/hook.log"
 
     def test_mark_comes_back(self):  # 受入 24
         self.ask()
-        self.assertNotIn("印が外れた", self.end())
+        self.assertNotIn("待ちが外れた", self.end())
         rec = self.rec()
         self.assertEqual((rec["state"], rec["reason"], list(rec["waits"])), ("waiting", "manual", ["manual"]))
         self.assertGreater(rec["waits"]["manual"]["at"], 1e9)  # 前の記録が残ったのではなく、付け直したもの
@@ -914,7 +914,7 @@ echo done >> "{self.d}/hook.log"
 
     def test_no_mark_before_none_after(self):
         self.write_state("dev-a", {"state": "idle", "window": 2, "socket": self.sock})
-        self.assertNotIn("印が外れた", self.end())
+        self.assertNotIn("待ちが外れた", self.end())
         self.assertFalse(self.rec().get("waits"))
 
     def test_user_typed_after_reopening(self):  # 受入 29
@@ -927,7 +927,7 @@ echo done >> "{self.d}/hook.log"
                 self.ask()
                 self.outdated()
                 line = self.batch_end(2 if then else 1)["line"]
-                self.assertIn("印が外れた: dev-a", line)
+                self.assertIn("待ちが外れた: dev-a", line)
                 self.assertEqual(self.rec()["waits"], {})
 
     def test_user_typed_and_saw_the_answer(self):  # 受入 29
@@ -935,12 +935,12 @@ echo done >> "{self.d}/hook.log"
         said = 'echo "{\\"session_id\\":\\"$sid\\",\\"prompt\\":\\"hi\\"}" | state '
         self.after.write_text(said + "UserPromptSubmit\n" + said + "Stop\n" + said + "seen\n")
         self.ask()
-        self.assertIn("印が外れた: dev-a", self.end())
+        self.assertIn("待ちが外れた: dev-a", self.end())
         rec = self.rec()
         self.assertEqual((rec["state"], rec["waits"], rec["main"]), ("idle", {}, False))
 
     def test_user_typed_nq(self):
-        """印を読んでから付け直すまでの間に nq で下ろした: 付け直さず、「印が外れた」とも知らせない。"""
+        """印を読んでから付け直すまでの間に nq で下ろした: 付け直さず、「待ちが外れた」とも知らせない。"""
         out = str(self.d / "nq.out")
         type_nq = ("import subprocess\n"
                    f"subprocess.run([sys.executable, {str(ROOT / 'bin/claude-state')!r}, 'hook', 'UserPromptSubmit'], text=True,\n"
@@ -961,7 +961,7 @@ echo done >> "{self.d}/hook.log"
                 self.outdated()
                 b = self.batch_end(i + 1)
                 self.assertEqual(self.status_of(b), {"dev-a": "done"}, b)
-                self.assertNotIn("印が外れた", b["line"])
+                self.assertNotIn("待ちが外れた", b["line"])
                 self.assertEqual((self.rec()["waits"], "nq_at" in self.rec()), ({}, True))
                 self.assertEqual((self.d / "nq.out").read_text().count('"block"'), i + 1)
 

@@ -91,7 +91,7 @@ def stale_holds(prev, now, alive):
 
 
 def manual_key(tag):
-    """手の待ちの鍵: tag が無ければ "manual"、あれば "manual:<tag>"（tag は英小文字・数字・- _ の 32 文字まで）。"""
+    """claude-state waiting で付けた待ちの鍵: tag が無ければ "manual"、あれば "manual:<tag>"（tag は英小文字・数字・- _ の 32 文字まで）。"""
     if tag is None or tag == "":
         return "manual"
     if not isinstance(tag, str) or not MANUAL_TAG.fullmatch(tag):
@@ -265,7 +265,7 @@ def _reconcile(agents, tasks, now):
 def transition(prev, event, payload, now):
     """前の状態 prev（state ファイルの中身か None）と hook のイベントから、次の記録を返す。
 
-    記録は待ち（waits: 鍵 → {kind, agent, at}。許可の待ちは形に合うツール名 tool も持つ。手の待ちは、付けた後のターンに入ると older も持つ）・
+    記録は待ち（waits: 鍵 → {kind, agent, at}。許可の待ちは形に合うツール名 tool も持つ。セッションが付けた待ちは、付けた後のターンに入ると older も持つ）・
     サブエージェント（agents: id → {type, start, end, bg}）・本体が動いているか（main）・終わったあと見たか（seen）を持ち、state はそこから derive() で決める。
     変えないときは None。SessionEnd は {"state": "end"}（ファイルを消して色を戻す）。
     """
@@ -300,7 +300,7 @@ def transition(prev, event, payload, now):
     a = _agent(payload)
     waits, agents = rec["waits"], rec["agents"]
     for k in payload.get("_stale_holds") or []:
-        # もう効かない印（呼ぶ側が stale_holds で調べた）: ふつうの手の待ちに戻す（このあとの規則で外れる）
+        # もう効かない印（呼ぶ側が stale_holds で調べた）: ふつうの待ちに戻す（このあとの規則で外れる）
         w = waits.get(k)
         if isinstance(w, dict):
             for f in ("hold", "expires", "pid", "pstart"):
@@ -345,7 +345,7 @@ def transition(prev, event, payload, now):
         # 文の最後に nq があれば人が打った文: 貼り付けの中に通知の印があっても、下ろしてふつうのターンとして始める
         if payload.get("_notice") and not payload.get("_nq") and not rec["main"]:
             # 他のセッションからの通知で始まったターン: 前の状態（idle / done）のまま見せ、終わっても done にしない
-            # （前のターンの手の待ちは、ほかのターンと同じくこのターンの Stop で外す）
+            # （前のターンでセッションが付けた待ちは、ほかのターンと同じくこのターンの Stop で外す）
             rec["quiet"] = True
         else:
             # 本体が入力を受けた = 本体の問い・許可の画面は閉じている。サブエージェントの待ちは、そのエージェントの
@@ -387,7 +387,7 @@ def transition(prev, event, payload, now):
             rec["seen"] = False  # 応答が 1 回終わった = 新しく読むものがある（見ていれば呼ぶ側が seen にする）
         # 担当が手で「問いを残した」と付けたターンの Stop では待受のまま。次のターン（他のセッションからのメッセージ・
         # 背景の作業の完了の通知で始まったものも）で付け直さなければ、そのターンの Stop で外す
-        # StopFailure（API のエラーなど）では返答を書けていないので、前のターンの手の待ちは次のターンまで残す
+        # StopFailure（API のエラーなど）では返答を書けていないので、前のターンで付けた待ちは次のターンまで残す
         drop(lambda k, w: w.get("agent") is None
              and (w.get("kind") != "manual" or (w.get("older") and event == "Stop")))
         if event == "StopFailure":
@@ -420,7 +420,7 @@ def transition(prev, event, payload, now):
     elif event == "PreToolUse":
         busy()
         # armed は PR #1 の版が書いた印（前の版の記録を読んだときのため。今の版は書かない）
-        # 手の待ちを付けたターンの後で、本体が動き始めた（名前つきの手の待ち manual:<tag> も同じ）
+        # 待ちを付けたターンの後で、本体が動き始めた（名前つきの待ち manual:<tag> も同じ）
         if a is None:
             drop(lambda k, w: w.get("agent") is None and w.get("kind") == "manual"
                  and (w.get("older") or w.get("armed")))
@@ -455,7 +455,7 @@ def transition(prev, event, payload, now):
             interrupted = rec["main"]
             rec["main"] = False
             rec["quiet"] = False
-            # Esc で止めたターンも Stop と同じ: 前のターンの手の待ちは外す
+            # Esc で止めたターンも Stop と同じ: 前のターンで付けた待ちは外す
             drop(lambda k, w: w.get("agent") is None and (w.get("kind") != "manual" or w.get("older")))
             # 前面のサブエージェントは本体のターンの中でしか動かない。入力欄に戻っているなら終わっている
             for k in [k for k, v in agents.items() if v.get("end") is None and not v.get("bg")]:
@@ -478,7 +478,7 @@ def transition(prev, event, payload, now):
             return None
     elif event == "manual-waiting":
         # tag つき（claude-state waiting --tag login など）は別の鍵に持つ: 外すとき（manual-clear）に、担当が
-        # 自分で付けた手の待ちまで外さないため。外れ方（人が打てば外れる・次のターンの Stop で外れる）は同じ
+        # 自分で付けた待ちまで外さないため。外れ方（人が打てば外れる・次のターンの Stop で外れる）は同じ
         waits[manual_key(payload.get("tag"))] = {"kind": "manual", "agent": None, "at": now}
         if payload.get("tag") in HELD_TAGS:
             exp = payload.get("expires")

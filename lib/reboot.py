@@ -31,7 +31,7 @@ FALLBACK_PREFIXES = ("LC_", "XDG_")
 
 def stop_ok(word, rec):
     """reboot で止めてよい claude-state か。restart と同じ規則（lib/roster.py の wait_refusal）: 空・idle・done はよい。
-    waiting（待受中）は、記録で本体もサブエージェントも動いておらず、待ちが手の待ち（tag なし）と判断待ちだけのとき。"""
+    waiting（待受中）は、記録で本体もサブエージェントも動いておらず、残っているのが、セッションが付けた待ち（tag なし）と判断待ちだけのとき。"""
     from roster import wait_refusal
     return wait_refusal(word, rec) is None
 
@@ -203,7 +203,7 @@ def plan_lines(sock, kitty_pid, stops, rost, launch, skipped, expected_rows, unr
             f"window {wid}{f'（role {role}）' if role else ''}{' ' if names else ''}{'・'.join(names)}"
             for wid, role, names in terminals) + "）")
     if waiting:
-        out.append("待受中（claude-state の waiting）の手の印は戻らない（会話と判断待ちの一覧は戻る）: " + ", ".join(waiting))
+        out.append("セッションが付けた待ち（claude-state waiting）は戻らない（会話と判断待ちの一覧は戻る）: " + ", ".join(waiting))
     out.append("戻らないもの: " + "、".join(NOT_RESTORED))
     if method:
         out.append(f"切り離し: {method}")

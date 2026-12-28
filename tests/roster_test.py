@@ -992,7 +992,7 @@ class Carry(unittest.TestCase):
         self.assertNotEqual(R.signature(a), R.signature(b))
 
 
-# 待受中の記録の形（lib/state.py）。手の待ち（claude-state waiting、tag なし）で、本体もサブエージェントも止まっている
+# 待受中の記録の形（lib/state.py）。セッションが付けた待ち（claude-state waiting、tag なし）で、本体もサブエージェントも止まっている
 ASKED = {"state": "waiting", "waits": {"manual": {"kind": "manual", "agent": None, "at": 1}}, "main": False, "agents": {}}
 PENDING = {"items": ["色は A・B のどちらにしますか"], "at": 1, "stale": False}
 
@@ -1028,7 +1028,7 @@ class WaitRefusal(unittest.TestCase):
         self.assertIn("名前つきの待ち（login）", R.wait_refusal("waiting", asked(waits={"manual:login": login})))
         self.assertIn("名前つきの待ち（deploy）",
                       R.wait_refusal("waiting", asked(waits={"manual:deploy": {"kind": "manual", "at": 1}})))
-        # ふつうの手の待ちと一緒でも、ほかの種類が 1 つあれば断る
+        # 名前の無い待ちと一緒でも、ほかの種類が 1 つあれば断る
         both = asked(waits={"manual": ASKED["waits"]["manual"], "manual:login": login})
         self.assertIn("login", R.wait_refusal("waiting", both))
         self.assertIn("AskUserQuestion", R.wait_refusal("waiting", asked(waits={"ask:t1": {"kind": "ask", "at": 1}})))
@@ -1038,7 +1038,7 @@ class WaitRefusal(unittest.TestCase):
         self.assertIn("許可の確認か入力の求め", R.wait_refusal("waiting", asked(waits=note)))
         self.assertIn("分からない待ち（zzz）", R.wait_refusal("waiting", asked(waits={"x": {"kind": "zzz"}})))
         self.assertIn("claude-relay", R.wait_refusal("waiting", asked(waits={}, relay={"at": 1})))
-        # 手の待ちの鍵でも、印（hold）なら断る（期限つきでツールが外す印）
+        # 名前の無い待ちの鍵でも、印（hold）なら断る（期限つきでツールが外す印）
         self.assertIn("名前つきの待ち",
                       R.wait_refusal("waiting", asked(waits={"manual": dict(ASKED["waits"]["manual"], hold=True)})))
 
@@ -2642,7 +2642,7 @@ json.dump({{"waiter_pid": pid, "wait_id": {SID_A!r}, "session_id": {SID_A!r}, "c
         self.pane_ls(p, front)
         self.write_state(SID_A, asked())
         out = self.roster("restart", "a", "--model", "haiku").stdout
-        self.assertIn("待受中の手の印（claude-state waiting）は、開き直すと外れる", out)
+        self.assertIn("セッションが付けた待ち（claude-state waiting）は、開き直すと外れる", out)
         self.assertIn("開き直した", out)
         self.assertEqual(self.lines(), [f"start {SID_A} model=opus cwd={self.d / 'work'}", f"term {SID_A}",
                                         f"start {SID_A} model=haiku cwd={self.d / 'work'}"])

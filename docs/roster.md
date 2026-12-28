@@ -208,7 +208,7 @@ systemctl --user daemon-reload && systemctl --user enable --now claude-roster-sa
 |---|---|---|
 | 手で付けた「問いを残した」（`claude-state waiting`、tag なし） | 通す | 問いは会話の中にあり、resume で戻る。待受中の印は resume で外れる（下） |
 | 判断待ちの一覧（pending） | 通す | resume の SessionStart で一覧が戻り、待受中の色とタブの「●」も戻る（SessionEnd で記録が消えても残しておいた一覧を戻す） |
-| tag つきの手の待ち（`claude-browser login wait` の `login` など） | 断る | 背景で動くツールが付け外しする印。開き直すと、ツールの待ちと食い違いうる |
+| 名前つきの待ち（`claude-state waiting --tag`。`claude-browser login wait` の `login` など） | 断る | 背景で動くツールが付け外しする印。開き直すと、ツールの待ちと食い違いうる |
 | 許可の確認・AskUserQuestion・入力の求め（elicitation） | 断る | その場の画面の上の問い。開き直すと消える（その間はたいてい本体も動いている扱いで、そちらでも断る） |
 | 別の端末から届いて渡していない知らせ（claude-relay） | 断る | 開き直すと印が外れる |
 | 記録が読めない・前の版の記録（本体が動いていないか分からない） | 断る | |
@@ -331,7 +331,7 @@ Claude Code を更新しても、動いているセッションは古い版の�
 - Claude Code の Artifact のコメントを自動で見張っているセッションは、開き直すと見張りが止まる。戻すには、その Artifact をもう一度公開する。
 - 打ちかけの文で待つのは `--outdated` だけ。1 人の `restart` は今までどおり、打ちかけの文が消える。
 - 組の途中で Claude Code がまた更新されても続ける。先に済んだ人は、次に `--outdated` を打ったときに新しい版になる。
-- 待受中の手の印（`claude-state waiting`）は開き直すと外れるので、付け直す（1 人の `restart` では外れたまま）。戻るのは色と「●」だけ。
+- セッションが付けた待ち（`claude-state waiting`）は開き直すと外れるので、付け直す（1 人の `restart` では外れたまま）。戻るのは色と「●」だけ。
   開き直したあとに人が打った・ターンが始まったときは付けない。付け直さなかった人の名前は、結果の 1 行に出す。
   途中で `nq` を打って下ろした待ちも付け直さない（下ろしたのは人なので、名前は出さない）。
 

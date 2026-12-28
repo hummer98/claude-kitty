@@ -918,9 +918,9 @@ def wait_refusal(word, rec):
 
     空・idle・done はよい。waiting（待受中）は「何も実行しておらず、人の返事を待っている」ときだけよい:
     記録（rec）で本体が動いておらず（main が偽）、動いているサブエージェントも無く（待ちが 1 つでもあると、背景の
-    サブエージェントが動いていても waiting になる。lib/state.py の derive）、待ちが手の待ち（tag なし）と判断待ち
+    サブエージェントが動いていても waiting になる。lib/state.py の derive）、残っているのが、セッションが付けた待ち（tag なし）と判断待ち
     （pending）だけのとき。許可の確認・AskUserQuestion・通知の待ちは、その場の画面の上の問いで、開き直すと消える。
-    tag つきの手の待ち（claude-browser login wait の login など）は、背景で動くツールが付け外しする印で、開き直すと
+    名前つき（tag つき）の待ち（claude-browser login wait の login など）は、背景で動くツールが付け外しする印で、開き直すと
     ツールの待ちと食い違いうる。relay（別の端末から届いて渡していない）は開き直すと印が外れる。どれも断る。"""
     if word in IDLE_WORDS:
         return None
@@ -949,7 +949,7 @@ def wait_refusal(word, rec):
 
 
 def wait_mark_lost(rec):
-    """開き直すと外れる待受中の印があるか: 手の待ち（tag なし）が付いていて、判断待ち（pending）が無い・決め直し待ち。
+    """開き直すと外れる待受中の印があるか: セッションが付けた待ち（tag なし）があって、判断待ち（pending）が無い・決め直し待ち。
     resume の SessionStart は待ち（waits）を空にし、判断待ちだけを戻す（lib/state.py の transition）。"""
     if not isinstance(rec, dict):
         return False

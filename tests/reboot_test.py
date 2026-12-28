@@ -268,7 +268,7 @@ class Pure(unittest.TestCase):
         self.assertIn(f"claude --resume {SID_C}", text)
         self.assertIn("スクロールバック", text)
         self.assertIn("切り離し: systemd-run", text)
-        self.assertIn("待受中（claude-state の waiting）の手の印は戻らない（会話と判断待ちの一覧は戻る）: a", text)
+        self.assertIn("セッションが付けた待ち（claude-state waiting）は戻らない（会話と判断待ちの一覧は戻る）: a", text)
 
     def closing(self, windows, rostered=("a",), overlays=()):
         """windows を 1 つのタブに並べたときの (名簿に載らない claude, 閉じるターミナル, その計画の行)。"""
@@ -1163,12 +1163,12 @@ class Live(unittest.TestCase):
         self.write_state(SID_A, dict(base, agents={}))
         out = self.reboot("--dry-run").stdout
         self.assertNotIn("実行すると断る", out)
-        self.assertIn("待受中（claude-state の waiting）の手の印は戻らない（会話と判断待ちの一覧は戻る）: a", out)
+        self.assertIn("セッションが付けた待ち（claude-state waiting）は戻らない（会話と判断待ちの一覧は戻る）: a", out)
         # 判断待ちの一覧もあれば、待受中の色は resume で戻るので、印の注意には出さない
         self.write_state(SID_A, dict(base, agents={}, pending={"items": ["A か B か"], "at": 1, "stale": False}))
         out = self.reboot("--dry-run").stdout
         self.assertNotIn("実行すると断る", out)
-        self.assertNotIn("手の印は戻らない（会話と判断待ちの一覧は戻る）: a", out)
+        self.assertNotIn("セッションが付けた待ち（claude-state waiting）は戻らない（会話と判断待ちの一覧は戻る）: a", out)
         # claude-browser のログイン待ち（tag login）は断る
         self.write_state(SID_A, dict(base, agents={}, waits={"manual:login": {"kind": "manual", "at": 1, "hold": True,
                                                                              "expires": 9e9}}))
