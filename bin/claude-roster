@@ -3184,7 +3184,7 @@ class RestartWorker(Worker):
         if want == self.batch["before"]:
             return "changed", f"もう入っている版（{want}）と同じ"
         self.batch["want"] = want
-        self.batch["mark_lost"] = R.wait_mark_lost(state_info(self.t["sid"])[1])
+        self.read_mark()
         lock = self.reserve_lock()
         if lock is None:
             return "held", f"{self.role} の開き直しが、ほかで予約してある"
@@ -3199,15 +3199,26 @@ class RestartWorker(Worker):
             self.batch["mark_lost"] = False
         return stage, why
 
+    def read_mark(self):
+        """開き直すと外れる待受中の印があるかと、読んだ時刻を控える（このあとに nq で下ろされたら付け直さない）。
+
+        記録のロックの中で読む: 書いている途中の nq（時刻はもう取った）と重なると、時刻が前なのに印がまだ残って見えるため。"""
+        from kstate import session_lock, state_dir
+        with session_lock(state_dir(ENV), self.t["sid"]):
+            self.batch["mark_read"] = time.time()
+            self.batch["mark_lost"] = R.wait_mark_lost(state_info(self.t["sid"])[1])
+
     def remark(self):
-        """開き直して外れた待受中の手の印を付け直す。付いたら True（付けてよいかは claude-state がロックの中で決める）。"""
+        """開き直して外れた待受中の手の印を付け直す。付いたか、nq で下ろされていて要らなければ True
+        （付けてよいかは claude-state がロックの中で決める）。"""
         since = (read_state(self.batch["mark"]) or {}).get("at")
         if since is None:
             return False
         deadline = time.monotonic() + 5
         while True:
             try:
-                r = subprocess.run([str(HERE / "bin/claude-state"), "remark", self.t["sid"], "--since", repr(since)],
+                r = subprocess.run([str(HERE / "bin/claude-state"), "remark", self.t["sid"], "--since", repr(since),
+                                    "--checked", repr(self.batch["mark_read"])],
                                    capture_output=True, text=True, timeout=15, stdin=subprocess.DEVNULL)
                 said = r.stdout.strip() or f"終了コード {r.returncode}"
             except (OSError, subprocess.SubprocessError) as e:
@@ -3216,7 +3227,7 @@ class RestartWorker(Worker):
                 break
             time.sleep(0.5)
         self.say(f"待受中の手の印の付け直し: {said}")
-        return said == "waiting"
+        return said in ("waiting", "moved on (nq)")
 
     def follow(self, gone):
         """確認の間に claude が終わったとき、ほかの操作（手動の restart・reboot・sleep）のためかを見る。

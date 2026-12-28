@@ -333,6 +333,7 @@ Claude Code を更新しても、動いているセッションは古い版の�
 - 組の途中で Claude Code がまた更新されても続ける。先に済んだ人は、次に `--outdated` を打ったときに新しい版になる。
 - 待受中の手の印（`claude-state waiting`）は開き直すと外れるので、付け直す（1 人の `restart` では外れたまま）。戻るのは色と「●」だけ。
   開き直したあとに人が打った・ターンが始まったときは付けない。付け直さなかった人の名前は、結果の 1 行に出す。
+  途中で `nq` を打って下ろした待ちも付け直さない（下ろしたのは人なので、名前は出さない）。
 
 記録: `$XDG_RUNTIME_DIR/claude-roster/restart-batch-<時刻>-<pid>` の `.json`・`.log`・`.state.json`・`.result.json`。1 人ごとの分は
 `restart-<時刻>-<進行役の pid>-<番号>`（`.stopping` は止め始めた印）。

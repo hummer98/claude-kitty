@@ -149,6 +149,10 @@ def normalize(prev):
         rec.pop("pending", None)
     if not _num(rec.get("pending_cut_at")):
         rec.pop("pending_cut_at", None)
+    if not _num(rec.get("nq_at")):
+        rec.pop("nq_at", None)
+    if "nq_at" not in rec or rec.get("nq_ended") is not True:
+        rec.pop("nq_ended", None)
     return rec
 
 
@@ -194,8 +198,11 @@ def derive(rec):
 
 
 # 比べる欄（どれかが変われば記録を書き直す）。pending_cut_at（判断待ちを nq・--clear で下ろした時刻）を入れるのは、
-# 一覧が空のときに下ろしても時刻を書くため（空のまま走っている判定の結果を捨てる）。SessionStart で消す欄とは別に扱う
-_COMPARED = ("state", "reason", "waits", "agents", "main", "seen", "quiet", "relay", "pending", "pending_cut_at")
+# 一覧が空のときに下ろしても時刻を書くため（空のまま走っている判定の結果を捨てる）。SessionStart で消す欄とは別に扱う。
+# nq_at（nq だけを打った時刻。次に担当へ届く入力に「前の問いは取り下げた」と添えるまで持つ）と nq_ended（そのあとに本体の
+# ターンが終わった）も、ほかが変わらない入力で消したことを書くために入れる
+_COMPARED = ("state", "reason", "waits", "agents", "main", "seen", "quiet", "relay", "pending", "pending_cut_at", "nq_at",
+             "nq_ended")
 
 
 def _finish(prev, rec, now):
@@ -276,10 +283,18 @@ def transition(prev, event, payload, now):
             rec["pending_cut_at"] = prev["pending_cut_at"]
         if payload.get("source") == "resume":
             # 判断待ちは会話の中身のもの。同じ会話を開き直したなら、まだ答えていない（SessionEnd で記録が消えたときは
-            # 呼ぶ側が残しておいた一覧を _pending で渡す。startup・clear は別の会話なので持ち越さない）
-            p = _norm_pending(prev.get("pending")) or _norm_pending(payload.get("_pending"))
+            # 呼ぶ側が残しておいた一覧を _pending で渡す。startup・clear は別の会話なので持ち越さない）。
+            # nq で取り下げた印も同じ。前の記録に印があれば、控えの一覧は取り下げた問いのものなので戻さない
+            kept = payload.get("_pending") or {}
+            withdrawn = _num(prev.get("nq_at"))
+            p = _norm_pending(prev.get("pending")) or (None if withdrawn else _norm_pending(kept))
             if p:
                 rec["pending"] = p
+            src = prev if withdrawn else kept
+            if _num(src.get("nq_at")):
+                rec["nq_at"] = src["nq_at"]
+                if src.get("nq_ended") is True:
+                    rec["nq_ended"] = True
         return _finish(prev, rec, now)
     rec = normalize(prev)
     a = _agent(payload)
@@ -322,8 +337,13 @@ def transition(prev, event, payload, now):
 
     if event == "UserPromptSubmit":
         rec["prompt_at"] = now  # 止めたターンの判定（lib/interrupted.py）が、始まったばかりのターンを見分ける
+        if a is None:
+            # 前の nq を担当に伝えるのは、この入力の 1 回だけ（呼ぶ側が、消した記録を書けたときに添える）。通知のターンでも伝える
+            rec.pop("nq_at", None)
+            rec.pop("nq_ended", None)
         new_turn()
-        if payload.get("_notice") and not rec["main"]:
+        # 文の最後に nq があれば人が打った文: 貼り付けの中に通知の印があっても、下ろしてふつうのターンとして始める
+        if payload.get("_notice") and not payload.get("_nq") and not rec["main"]:
             # 他のセッションからの通知で始まったターン: 前の状態（idle / done）のまま見せ、終わっても done にしない
             # （前のターンの手の待ちは、ほかのターンと同じくこのターンの Stop で外す）
             rec["quiet"] = True
@@ -344,6 +364,7 @@ def transition(prev, event, payload, now):
                 # 下ろした時刻より前に終わったターンの判定の結果は、届いても捨てる（pending-set の _cut_after）
                 rec.pop("pending", None)
                 rec["pending_cut_at"] = now
+                drop(lambda k, w: k == "manual" or k in (payload.get("_stale_holds") or []))
             if human and rec.get("pending"):
                 # 人が打った = 判断待ちに答えたかもしれない。このターンの間は色を出さず、Stop のあとの判定で決め直す
                 # （通知・完了の通知・他のセッションのメッセージで始まったターンでは、人はまだ答えていないので残す）
@@ -355,6 +376,8 @@ def transition(prev, event, payload, now):
             rec["quiet"] = False
     elif event in ("Stop", "StopFailure"):
         rec["main"] = False
+        if a is None and "nq_at" in rec:
+            rec["nq_ended"] = True  # nq のあとに返答が 1 回終わった: その返答で出した問いは、取り下げられていない
         if rec.get("quiet"):
             rec["quiet"] = False  # 通知のターンの終わり: 前の状態（seen）のまま
         elif payload.get("_notice_turn") and isinstance(rec.get("seen_before"), bool):
@@ -509,15 +532,40 @@ def transition(prev, event, payload, now):
         elif not rec.pop("pending", None):
             return None
     elif event == "nq-clear":
-        # その区画で nq だけを打った（入力は hook が止め、ターンは始まらない）: 一覧を下ろすだけ。手の印・relay・
-        # 作業中かどうか・見たかどうかには触れない。記録の無いセッションに記録を作らない
+        # その区画で nq だけを打った（入力は hook が止め、ターンは始まらない）: 一覧と、セッションが付けた待ち（tag なし）を
+        # 下ろす。名前つきの待ち（ツールが付け外しする）・許可・選択肢の問い・サブエージェントの待ち・relay は、取り下げても
+        # 片付かないので残す。作業中かどうか・見たかどうかには触れない。記録の無いセッションに記録を作らない
         if not prev:
             return None
         rec.pop("pending", None)
-        rec["pending_cut_at"] = now
+        rec["pending_cut_at"] = rec["nq_at"] = now
+        rec.pop("nq_ended", None)
+        drop(lambda k, w: k == "manual" or k in (payload.get("_stale_holds") or []))
     else:
         return None
     return _finish(prev, rec, now)
+
+
+def nq_changes(prev, new, dead=(), relay=True):
+    """nq で画面に出す (下ろした判断待ちの件数, 下ろした「セッションが付けた待ち」の数, 残っている待ち [(種類, 数), ...])。
+
+    処理の前後の記録を比べて、実際に消えたものだけを数える（消えていないのに「下ろした」と出さない）。本体の許可・選択肢の
+    問いが同じ入力で閉じたことは、nq の働きではないので出さない。dead（もう効かない login の印）はどちらにも出さない。
+    relay=False は、ほかの端末からの連絡を残りに出さない（同じ入力で claude-relay の hook が渡すとき）。"""
+    prev, new = normalize(prev), normalize(new)
+    before, after = (len((r.get("pending") or {}).get("items") or []) for r in (prev, new))
+    gone = [k for k, w in prev["waits"].items() if w.get("kind") == "manual" and k not in new["waits"] and k not in dead]
+    names = [_wait_name(k, w) for k, w in new["waits"].items()] + ([(6, "ほかの端末からの連絡")] if relay and new.get("relay") else [])
+    return max(0, before - after), len(gone), [(x[1], names.count(x)) for x in sorted(set(names))]
+
+
+def _wait_name(key, w):
+    """残っている待ちの (画面に出す順, 種類の名前)。"""
+    kind, tag = w.get("kind"), key.partition(":")[2]
+    if kind == "manual":
+        return ((4, "ログイン待ち") if tag in HELD_TAGS else (5, f"名前つきの待ち（{tag}）") if tag
+                else (0, "セッションが付けた待ち"))
+    return {"permission": (1, "許可の確認"), "ask": (2, "選択肢の問い")}.get(kind, (3, "入力待ちの通知"))
 
 
 def _unstale(rec):

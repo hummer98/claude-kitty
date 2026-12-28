@@ -939,6 +939,32 @@ echo done >> "{self.d}/hook.log"
         rec = self.rec()
         self.assertEqual((rec["state"], rec["waits"], rec["main"]), ("idle", {}, False))
 
+    def test_user_typed_nq(self):
+        """印を読んでから付け直すまでの間に nq で下ろした: 付け直さず、「印が外れた」とも知らせない。"""
+        out = str(self.d / "nq.out")
+        type_nq = ("import subprocess\n"
+                   f"subprocess.run([sys.executable, {str(ROOT / 'bin/claude-state')!r}, 'hook', 'UserPromptSubmit'], text=True,\n"
+                   f"               input=json.dumps({{'session_id': {self.sid['dev-a']!r}, 'prompt': 'nq'}}), stdout=open({out!r}, 'a'),\n"
+                   f"               env=dict(os.environ, KITTY_WINDOW_ID='2', KITTY_LISTEN_ON={self.sock!r}, CLAUDE_STATE_SKIP_NESTED_CHECK='1'))\n")
+        for i, at in enumerate(("before-recheck", "after-term", None)):
+            with self.subTest(at):
+                if i:
+                    self.refresh()
+                    self.version(NEWER if i == 1 else "2.9.9")
+                if at:
+                    self.hook(type_nq, at=at)
+                else:
+                    self.env.pop("CLAUDE_ROSTER_RESTART_TEST_HOOK")
+                    self.after.write_text('echo "{\\"session_id\\":\\"$sid\\",\\"prompt\\":\\"nq\\"}" | '
+                                          f"state UserPromptSubmit >> '{out}'\n")
+                self.ask()
+                self.outdated()
+                b = self.batch_end(i + 1)
+                self.assertEqual(self.status_of(b), {"dev-a": "done"}, b)
+                self.assertNotIn("印が外れた", b["line"])
+                self.assertEqual((self.rec()["waits"], "nq_at" in self.rec()), ({}, True))
+                self.assertEqual((self.d / "nq.out").read_text().count('"block"'), i + 1)
+
     def test_not_before_session_start(self):
         """SessionStart がまだなら待つ（前に付けると、SessionStart が消すため）。"""
         cmd = [sys.executable, str(ROOT / "bin/claude-state"), "remark", self.sid["dev-a"], "--since", repr(time.time() + 60)]

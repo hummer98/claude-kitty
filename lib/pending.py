@@ -439,7 +439,8 @@ def kept_path(d, sid):
 
 
 def keep(d, sid, pending, now=None):
-    """SessionEnd で消える記録から一覧を残す（同じ会話を resume したら戻す）。古いものはここで捨てる。"""
+    """SessionEnd で消える記録から、一覧（と、nq で取り下げた印 nq_at・nq_ended）を残す（同じ会話を resume したら戻す）。
+    古いものはここで捨てる。"""
     now = time.time() if now is None else now
     p = kept_path(d, sid)
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -455,7 +456,7 @@ def keep(d, sid, pending, now=None):
 
 
 def take_kept(d, sid):
-    """残した一覧を読む（無ければ None）。消すのは呼ぶ側が記録に戻してから（drop_kept）。"""
+    """残した一覧（印だけのこともある）を読む（無ければ None）。消すのは呼ぶ側が記録に戻してから（drop_kept）。"""
     try:
         v = json.loads(kept_path(d, sid).read_text())
     except (OSError, ValueError):

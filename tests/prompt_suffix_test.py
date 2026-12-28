@@ -336,11 +336,11 @@ class Nq(Base):
         env = dict(os.environ, **self.env)
         r = subprocess.run([str(BIN), "check"], input="desc 2 nq", env=env, capture_output=True, text=True, timeout=30)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("nq: 判断待ちを下ろす（文の最後。下ろしてから送る", r.stdout)
+        self.assertIn("nq: 判断待ちと、セッションが付けた待ちを下ろす（文の最後。下ろしてから送る", r.stdout)
         self.assertIn("略号 desc 2 を適用", r.stdout)
         r = subprocess.run([str(BIN), "check"], input="nq", env=env, capture_output=True, text=True, timeout=30)
         self.assertEqual(r.returncode, 1)
-        self.assertIn("nq: 判断待ちを下ろす（1 語だけ。担当には送らない", r.stdout)
+        self.assertIn("nq: 判断待ちと、セッションが付けた待ちを下ろす（1 語だけ。担当には送らない", r.stdout)
         r = subprocess.run([str(BIN), "check"], input="直して", env=env, capture_output=True, text=True, timeout=30)
         self.assertNotIn("nq:", r.stdout)
 

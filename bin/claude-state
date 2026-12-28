@@ -15,8 +15,9 @@
   claude-state pending [SESSION_ID] [--json] [--clear]  判断待ちの一覧を出す（--clear は手で下ろす。下ろした時刻より前に
                                  終わったターンの判定の結果は、あとで届いても捨てる。docs/pending.md）
   claude-state judge SESSION_ID  判断待ちの判定の待ち行列を処理する（Stop の hook が切り離して起動する。手では呼ばない）
-  claude-state remark SESSION_ID --since T   開き直しで外れた手の待ちを付け直す（claude-roster restart --outdated が呼ぶ。手では
-                                 呼ばない）。T（止め始めた時刻）のあとに人が打った・ターンが始まったなら付けない
+  claude-state remark SESSION_ID --since T [--checked T2]   開き直しで外れた手の待ちを付け直す（claude-roster restart --outdated が呼ぶ。手では
+                                 呼ばない）。T（止め始めた時刻）のあとに人が打った・ターンが始まったなら付けない。
+                                 T2（付け直すかを決める記録を読んだ時刻）からあとに nq で下ろしていても付けない
   claude-state repaint [--to SOCKET]   記録から全ペインの背景を塗り直す（kitty が設定を読み直すと色が消えるため）
   claude-state watch [--to SOCKET]... [--interval 1]   常駐。done のペインを見たら idle に戻す（systemd のユーザーサービスで動かす）。
                                  ディスクの使用率も見て、閾値を超えたら知らせる（config.json の disk_watch。lib/diskwatch.py）。
@@ -28,8 +29,9 @@ done（終わって、まだ見ていない）はごく薄い緑、idle は元�
 done → idle は `claude-state watch`（kitty の外の常駐。lib/statewatch.py）と、kitty の watcher
 （kitty/claude_state_watcher.py。設定を読み直す前からあるペインには付かない）が、ペインにフォーカスが来て続いたときに行う。
 フォーカスは動かさない。kitty の外では何もしない。
-その区画で nq とだけ打つと、UserPromptSubmit の hook が入力を止めて判断待ちを下ろす（担当には送らない）。文の最後に
-付けたら、下ろしてから送る（docs/pending.md の「nq」）。
+その区画で nq とだけ打つと、UserPromptSubmit の hook が入力を止めて、判断待ちとセッションが付けた待ち（claude-state waiting）を
+下ろす（担当には送らず、次に担当へ届く入力に「前の問いは取り下げた」と 1 行添える）。文の最後に付けたら、下ろしてから
+送る（docs/pending.md の「nq」）。
 使う kitten @ は ls・set-colors・set-tab-title だけ（close 系と send-text は使わない）。watch は ls と get-colors を
 kitty の socket で直接読む（毎秒 kitten を起こさないため）。
 """
@@ -45,7 +47,7 @@ from config import kitten_path, load_state_config  # noqa: E402
 from kstate import (Kitten, all_states, alive, load, refresh_marks, save, session_lock, state_dir,  # noqa: E402
                     state_file, state_lock, turn_origin)
 from state import (DEFAULT_BASE, background_for, claude_pid, find_window, format_list, list_rows,  # noqa: E402
-                   is_notice, merge_colors, merge_notice, merge_subagent_colors, nested_claude, normalize, paint, subagent_summary, parse_hook_input, repaint_ops, session_title_output, stale_holds, transition, valid_session_id,
+                   is_notice, merge_colors, merge_notice, merge_subagent_colors, nested_claude, normalize, nq_changes, paint, subagent_summary, parse_hook_input, repaint_ops, session_title_output, stale_holds, transition, valid_session_id,
                    viewing)
 
 KITTEN_TIMEOUT = 2.0
@@ -116,14 +118,15 @@ def session_for_window(d, wid, sock):
 PENDING_EVENTS = ("pending-set", "pending-keep", "pending-clear")
 
 
-def apply(event, payload, env, now=None, counter=None):
+def apply(event, payload, env, now=None, trace=None):
     """イベントを state に反映し、色とタブの題を変える。何をしたかを文字列で返す（テストと手での確認用）。
-    counter（リスト）を渡すと、ロックの中で読んだ前の記録の判断待ちの件数を足す（nq で下ろした件数を出すため）。"""
-    now = time.time() if now is None else now
+    trace（dict）を渡すと、ロックの中で読んだ前の記録 prev と、書いた記録 new（書いたときだけ）、もう効かない login の印
+    dead を入れる（nq で下ろしたものと残りを、実際に変わった分だけ出すため）。"""
+    given, now = now, time.time() if now is None else now
     if env.get("CLAUDE_KITTY_STATE") == "off":
         return "off"
     if event in PENDING_EVENTS:
-        return apply_pending(event, payload, env, now, counter)
+        return apply_pending(event, payload, env, now)
     p = pane(env)
     if p is None:
         return "outside kitty"
@@ -146,19 +149,24 @@ def apply(event, payload, env, now=None, counter=None):
         if not got:
             log_error(env, event, "セッションのロックを 5 秒で取れず、このイベントを捨てた")
             return "busy"
-        return _apply(event, payload, env, now, d, sid, wid, sock, counter=counter)
+        if event == "nq-clear" and given is None:
+            now = time.time()  # ロックを待つ間に終わったターンの問いも、下ろすものに入れる（時刻で比べるため）
+        return _apply(event, payload, env, now, d, sid, wid, sock, trace=trace)
 
 
 def nq_clear(event, payload, env, now=None):
-    """nq で判断待ちを下ろす（event は "nq-clear" か、payload に _nq を付けた "UserPromptSubmit"）。
-    (apply の結果, 下ろした件数)。件数は記録を書けたときだけ数える（入れ子の claude・記録が無いなどは 0）。"""
-    counter = []
-    result = apply(event, payload, env, now, counter)
-    n = counter[0] if counter and result in ("working", "waiting", "done", "idle") else 0
-    return result, n
+    """nq で待ちを下ろす（event は "nq-clear" か、payload に _nq を付けた "UserPromptSubmit"）。
+    (apply の結果, 変わったもの = state.nq_changes)。記録を書けなかったとき（入れ子の claude・記録が無いなど）は、何も
+    下ろしていないとする。"""
+    trace = {}
+    result = apply(event, payload, env, now, trace)
+    if "new" not in trace:
+        return result, (0, 0, [])
+    # 文の最後の nq では、同じ入力で claude-relay の hook が並んで連絡を渡すので、残りに出さない
+    return result, nq_changes(trace["prev"], trace["new"], trace["dead"], relay=event == "nq-clear")
 
 
-def apply_pending(event, payload, env, now, counter=None):
+def apply_pending(event, payload, env, now):
     """判断待ちのイベント（judge と claude-state pending --clear から）。hook と違って、呼んだプロセスのペインではなく、
     記録にあるペインに効かせる（統括のペインから --clear しても、そのペインの記録を書き換えないため）。"""
     sid = payload.get("session_id")
@@ -175,15 +183,16 @@ def apply_pending(event, payload, env, now, counter=None):
         wid, sock = prev.get("window"), prev.get("socket")
         if not isinstance(wid, int) or not isinstance(sock, str):
             return "no pane"
-        return _apply(event, payload, env, now, d, sid, wid, sock, hooked=False, counter=counter)
+        return _apply(event, payload, env, now, d, sid, wid, sock, hooked=False)
 
 
-def apply_remark(env, sid, since, now=None):
+def apply_remark(env, sid, since, checked=None, now=None):
     """開き直すと外れた手の待ち（tag なし）を付け直す（claude-roster restart --outdated から）。since は止め始めた時刻。
 
     apply_pending と同じく、呼んだプロセスのペインではなく、記録にあるペインに効かせる。付けるのは、開き直しの SessionStart が
     もう通っていて（通る前に付けると消される）、そのあとに何も始まっていないときだけ: 人が答えたあとや、ほかのターンが
-    終わったあとに、古い問いの印を付けないため。答え: waiting / not yet（まだ通っていない）/ moved on / busy など。"""
+    終わったあとに、古い問いの印を付けないため。checked（付け直すかを決める記録を読んだ時刻。省けば since）からあとに nq で
+    下ろしていても付けない。答え: waiting / not yet（まだ通っていない）/ moved on / moved on (nq) / busy など。"""
     now = time.time() if now is None else now
     if env.get("CLAUDE_KITTY_STATE") == "off":
         return "off"
@@ -197,6 +206,8 @@ def apply_remark(env, sid, since, now=None):
         if prev is None or (prev.get("updated") or 0) <= since:
             return "not yet"
         rec = normalize(prev)
+        if (rec.get("nq_at") or 0) >= (since if checked is None else checked):
+            return "moved on (nq)"  # 呼ぶ側が「印が外れた」と知らせないように分ける（下ろしたのは人）
         if rec["main"] or rec["waits"] or rec["agents"] or rec.get("state") == "done" or (rec.get("prompt_at") or 0) >= since:
             return "moved on"
         wid, sock = prev.get("window"), prev.get("socket")
@@ -230,17 +241,17 @@ def apply_interrupted(env, sid, sockets, now):
                       sock, hooked=False)
 
 
-def _apply(event, payload, env, now, d, sid, wid, sock, hooked=True, counter=None):
+def _apply(event, payload, env, now, d, sid, wid, sock, hooked=True, trace=None):
     path = state_file(d, sid)
     prev = load(path)
     if prev is None and not hooked:
         # hook でないものは、いまある記録だけを直す。呼ぶ側が確認したあとに /clear が入ると、消えた記録を書き戻し、
         # 同じペインの新しい会話の記録を「古い記録」として消してしまうため（/clear は別の会話の ID のロックを取る）
         return "no record"
-    if counter is not None:
-        counter.append(len((normalize(prev).get("pending") or {}).get("items") or []) if prev else 0)
-    if event == "SessionStart" and payload.get("source") == "resume" and not (prev or {}).get("pending"):
-        # SessionEnd で記録が消えるときに残した判断待ちを、同じ会話を開き直したら戻す（lib/pending.py）
+    if event == "SessionStart" and payload.get("source") == "resume" and (not (prev or {}).get("pending")
+                                                                          or (prev or {}).get("nq_at")):
+        # SessionEnd で記録が消えるときに残した判断待ちと nq の印を、同じ会話を開き直したら戻す（lib/pending.py）。
+        # 前の記録に nq の印があれば控えは使わない（transition）が、書いたあとに消すために読む
         import pending
         kept = pending.take_kept(d, sid)
         if kept:
@@ -255,6 +266,8 @@ def _apply(event, payload, env, now, d, sid, wid, sock, hooked=True, counter=Non
     dead = stale_holds(prev, now, hold_alive)
     if dead:
         payload = dict(payload, _stale_holds=dead)  # 期限切れ・付けたプロセスがいない印は、ふつうの手の待ちとして扱う
+    if trace is not None:
+        trace.update(prev=prev or {}, dead=dead)
     new = transition(prev, event, payload, now)
     if new is None and event == "SessionStart" and hooked and payload.get("source") != "compact" and prev:
         # 状態は変わらなくても先へ進む: SessionEnd が届かずに残った記録の role を、いまのペインのものに読み直すため（下）
@@ -277,11 +290,16 @@ def _apply(event, payload, env, now, d, sid, wid, sock, hooked=True, counter=Non
     kit = Kitten(kitten_path(env), sock, KITTEN_TIMEOUT)
     was_waiting = (prev or {}).get("state") == "waiting"
     if new["state"] == "end":
-        if (prev or {}).get("pending"):
-            # 記録は消えるが、判断待ちは会話の中身のもの。同じ会話を resume したら戻す（SessionStart の resume）
+        if prev:
+            # 記録は消えるが、判断待ちと nq の印は会話の中身のもの。同じ会話を resume したら戻す（SessionStart の resume）。
+            # 残すものが無ければ、前の終わりの控えを消す（片付いた問いを戻さない）。記録が無いときは分からないので触らない
             try:
                 import pending
-                pending.keep(d, sid, prev["pending"], now)
+                keep = dict(prev.get("pending") or {}, **{k: prev[k] for k in ("nq_at", "nq_ended") if k in prev})
+                if keep:
+                    pending.keep(d, sid, keep, now)
+                else:
+                    pending.drop_kept(d, sid)
             except Exception as e:  # noqa: BLE001 — 残せなくても終わりの処理は続ける
                 log_error(env, event, f"判断待ちを残せない: {type(e).__name__}: {e}")
         path.unlink(missing_ok=True)
@@ -327,6 +345,8 @@ def _apply(event, payload, env, now, d, sid, wid, sock, hooked=True, counter=Non
             state_file(d, e["session_id"]).unlink(missing_ok=True)
             note_transition(env, e["session_id"], e.get("role"), e.get("state"), "end", None, now)  # /clear の前のセッション
     save(path, new)
+    if trace is not None:
+        trace["new"] = new
     if payload.get("_pending"):
         import pending
         pending.drop_kept(d, sid)  # 記録に戻したので消す
@@ -365,20 +385,20 @@ def pane_bg(env, role, state, c):
 
 def cmd_hook(event, env):
     """hook 本体。何が起きても exit 0。stdout には、SubagentStart で agent_context の文があるときと、SessionStart で
-    設定 state.session_title によりセッションの名前を付けるとき、UserPromptSubmit で文の最後が nq のときだけ JSON を
-    1 つ出し、ほかは何も出さない（UserPromptSubmit では文脈に入るため。lib/agentcontext.py）。"""
-    payload, result, nq, n = {}, None, None, 0
+    設定 state.session_title によりセッションの名前を付けるとき、UserPromptSubmit で文の最後が nq のときと、前に打った
+    nq を担当に伝えるときだけ JSON を 1 つ出し、ほかは何も出さない（UserPromptSubmit では文脈に入るため。lib/agentcontext.py）。"""
+    payload, result, nq, changes, trace = {}, None, None, (0, 0, []), {}
     try:
         text = "" if sys.stdin is None or sys.stdin.isatty() else sys.stdin.read()  # 大きな tool_response でも切らない
         payload = parse_hook_input(text)
         nq = nq_kind_of(event, payload, env)
         if nq == "only":
-            # nq だけ: 判断待ちを下ろし、入力は止める（ターンを始めないので、ふつうの UserPromptSubmit の処理はしない）
-            result, n = nq_clear("nq-clear", payload, env)
+            # nq だけ: 待ちを下ろし、入力は止める（ターンを始めないので、ふつうの UserPromptSubmit の処理はしない）
+            result, changes = nq_clear("nq-clear", payload, env)
         elif nq == "tail":
-            result, n = nq_clear("UserPromptSubmit", dict(payload, _nq=True), env)
+            result, changes = nq_clear("UserPromptSubmit", dict(payload, _nq=True), env)
         else:
-            result = apply(event, payload, env)
+            result = apply(event, payload, env, trace=trace)
     except BaseException as e:  # noqa: BLE001 — hook は Claude Code を止めない
         log_error(env, event, f"{type(e).__name__}: {e}")
         if not nq and event == "UserPromptSubmit" and env.get("CLAUDE_KITTY_STATE") != "off" and not payload.get("agent_id"):
@@ -389,13 +409,21 @@ def cmd_hook(event, env):
             result = "error"
     if nq:
         try:
-            out = nq_output(nq, payload, env, result, n)
+            out = nq_output(nq, payload, env, result, changes)
         except BaseException as e:  # noqa: BLE001 — 1 語の nq は、何が起きても担当に送らない
             log_error(env, event, f"nq: {type(e).__name__}: {e}")
             out = NQ_BLOCK_FALLBACK if nq == "only" else None
         if out:
             sys.stdout.write(json.dumps(out))  # ASCII だけ（端末の文字コードで書けず落ちないため）
             sys.stdout.flush()
+    elif event == "UserPromptSubmit":
+        try:
+            note = nq_note(trace)
+            if note:
+                sys.stdout.write(json.dumps({"hookSpecificOutput": {"hookEventName": event, "additionalContext": note}}))
+                sys.stdout.flush()
+        except BaseException as e:  # noqa: BLE001 — 添えられなくても、入力はそのまま送る
+            log_error(env, event, f"nq: {type(e).__name__}: {e}")
     if event == "Stop":
         try:
             start_judge(payload, env, result)
@@ -450,20 +478,55 @@ NQ_CONTEXT_FAILED = ("[claude-state] ユーザーの文の最後の「nq」は�
                      "失敗し、一覧は残っている）。返答で nq に触れなくてよい。明らかに文の一部なら、文の一部として読んでよい。")
 NQ_FAILED = ("busy", "error", "nested claude")
 # 文を作るところで失敗したときの止め方（nq_output を呼ばずに出せる形で持つ）
-NQ_BLOCK_FALLBACK = {"decision": "block", "reason": "判断待ちを下ろせなかった（error）。claude-state pending --clear で下ろせる",
+NQ_FAILED_LINE = "待ちを下ろせなかった（{}）。この区画で claude-state pending --clear と claude-state waiting --clear を打つと下ろせる"
+NQ_BLOCK_FALLBACK = {"decision": "block", "reason": NQ_FAILED_LINE.format("error"),
                      "hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "suppressOriginalPrompt": True}}
 
 
-def nq_output(kind, payload, env, result, n):
+def nq_note(trace, now=None):
+    """前に nq だけを打ったあと、最初に担当へ届く入力に添える 1 行（無ければ None）。trace は apply が入れた前後の記録。
+
+    印（nq_at）が消えた記録を書けたときだけ出す: 書けなかったときは印が残り、次の入力で出る（2 回出さない・取りこぼさない）。
+    nq のあとに返答が終わっていれば（UserPromptSubmit なしで再開したターンなど）、その返答の問いは別だと断る。"""
+    prev, new = normalize(trace.get("prev")), trace.get("new")
+    if new is None or "nq_at" not in prev or "nq_at" in new:
+        return None
+    at, today = time.localtime(prev["nq_at"]), time.localtime(now)
+    when = time.strftime("%H:%M", at)
+    if at[:3] != today[:3]:
+        when = f"{at.tm_mon}/{at.tm_mday} {when}"
+    if prev.get("nq_ended"):
+        said = "その時点までの問いを取り下げた。聞き直さなくてよい。そのあとの返答で出した問いは、取り下げられていない。"
+    else:
+        said = "直前までの問い（まだ答えていない問い）を取り下げた。聞き直さなくてよい。"
+    return f"[claude-state] ユーザーは {when} に `nq` と打って、{said}返答で nq に触れなくてよい。"
+
+
+def nq_line(changes):
+    """下ろしたものと残りの 1 行。数は、判断待ちはいつも、ほかは 2 つ以上のときだけ書く（たいてい 1 つなので）。"""
+    def many(n):
+        return f"（{n} 件）" if n > 1 else ""
+    items, marks, left = changes
+    if items and marks:
+        line = f"判断待ち（{items} 件）と、セッションが付けた待ち{many(marks)}を下ろした"
+    elif items:
+        line = f"判断待ちを下ろした（{items} 件）"
+    elif marks:
+        line = f"セッションが付けた待ちを下ろした{many(marks)}"
+    else:
+        line = "下ろす待ちは無い（0 件）"
+    return line + ("。残っている待ち: " + "、".join(name + many(n) for name, n in left) if left else "")
+
+
+def nq_output(kind, payload, env, result, changes):
     """nq のときに hook が出す JSON（dict）。"only" は入力を止める（何が起きても）。"tail" は画面の 1 行と、担当への断りの 1 行。"""
     if result in NQ_FAILED:
-        line = f"判断待ちを下ろせなかった（{result}）。claude-state pending --clear で下ろせる"
-    elif n > 0:
-        line = f"判断待ちを下ろした（{n} 件）"
-    elif result in ("working", "waiting", "done", "idle") and judging(env, payload.get("session_id")):
-        line = "判断待ちは無い（0 件。判定中のターンの分も立てない）"
+        line = NQ_FAILED_LINE.format(result)
     else:
-        line = "判断待ちは無い（0 件）"
+        line = nq_line(changes)
+        if (not changes[0] and not changes[1] and result in ("working", "waiting", "done", "idle")
+                and judging(env, payload.get("session_id"))):
+            line = line.replace("（0 件）", "（0 件。判定中のターンの分も立てない）", 1)
     if kind == "only":
         return {"decision": "block", "reason": line,
                 "hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "suppressOriginalPrompt": True}}
@@ -890,6 +953,7 @@ def main(argv=None):
     p.add_argument("--clear", action="store_true", help="判断待ちを手で下ろす")
     p = sub.add_parser("judge"); p.add_argument("session")
     p = sub.add_parser("remark"); p.add_argument("session"); p.add_argument("--since", type=float, required=True)
+    p.add_argument("--checked", type=float)
     p = sub.add_parser("watch"); p.add_argument("--to", action="append", help="見る kitty の socket（何度でも。省くと設定か $XDG_RUNTIME_DIR/kitty-*）")
     p.add_argument("--interval", type=float, default=1.0); p.add_argument("--once", action="store_true", help="1 回だけ見て終わる（確認用）")
     args = ap.parse_args(argv)
@@ -943,7 +1007,7 @@ def main(argv=None):
     if args.cmd == "pending":
         return cmd_pending(env, args.session, args.json, args.clear)
     if args.cmd == "remark":
-        print(apply_remark(env, args.session, args.since))
+        print(apply_remark(env, args.session, args.since, args.checked))
         return 0
     if args.cmd == "judge":
         return cmd_judge(env, args.session)

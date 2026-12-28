@@ -29,11 +29,11 @@ CLAUDE.md に略号の意味を書いてモデルに任せるだけだと、効�
 - 大文字小文字は区別しない（`WDT` も同じ）。
 - 使える略号と文は `claude-prompt-suffix list`、ある文で拾うかは `echo 'どう思う？ wdt' | claude-prompt-suffix check`（拾えば exit 0 と足す文、拾わなければ 1。文の最後が `nq` なら、その旨の 1 行も出す）。
 
-### nq（判断待ちを下ろす）
+### nq（待ちを下ろす）
 
-文の最後の `nq` は、判断待ち（claude-state の pending）の一覧を下ろす印。受け持つのは claude-prompt-suffix ではなく `claude-state` の UserPromptSubmit hook で、claude-prompt-suffix を入れていない端末でも動く（動きは [pending.md](pending.md) の「nq」）。
+文の最後の `nq` は、判断待ち（claude-state の pending）の一覧と、セッションが付けた待ち（`claude-state waiting`）を下ろす印。受け持つのは claude-prompt-suffix ではなく `claude-state` の UserPromptSubmit hook で、claude-prompt-suffix を入れていない端末でも動く（動きは [pending.md](pending.md) の「nq」）。
 
-- `nq` の 1 語だけ: 一覧を下ろし、入力を止める（担当には送らない）。画面に `判断待ちを下ろした（N 件）`。Claude Code が止めた知らせの頭に固定の 1 行（`UserPromptSubmit operation blocked by hook:`）を付けるので、画面では 2 行になる。
+- `nq` の 1 語だけ: 待ちを下ろし、入力を止める（担当には送らず、次に担当へ届く入力に「前の問いは取り下げた」と 1 行添える）。画面に、下ろしたものと残っている待ち（`判断待ち（2 件）と、セッションが付けた待ちを下ろした。残っている待ち: 許可の確認` など）。Claude Code が止めた知らせの頭に固定の 1 行（`UserPromptSubmit operation blocked by hook:`）を付けるので、画面では 2 行になる。
 - 文の最後に付けた（`別の件です nq`）: 下ろしてから、文をそのまま送る。画面に 1 行（0 件でも）、担当には断りの 1 行。
 - 拾う決まりは、上の「混同を防ぐ決まり」と同じ（最後の語だけ）。claude-prompt-suffix は最後の `nq` を飛ばしてから略号を探すので、`どう？ wdt nq` は wdt も効く。`… nq wdt` の `nq` は最後の語でないので拾わない（並べるなら `wdt nq` の順）。
 - 略号の表には入らない（`list` に出ない）。設定の `suffixes` に `nq` を書いても、組み込みの `nq` が先に効く。`notice: false` でも、下ろしたことの 1 行は消えない。
